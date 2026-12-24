@@ -1,0 +1,179 @@
+#![windows_subsystem = "windows"]
+
+mod app;
+mod branding;
+mod config;
+mod documents;
+mod ipc_server;
+mod pdf_engine;
+mod viewer;
+mod win_pipe;
+
+use config::{Settings, WindowMode};
+use documents::Documents;
+use eframe::egui;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use serde_json::json;
+use std::{
+    path::PathBuf,
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
+use win_pipe::BrokerLock;
+use windows::Win32::{
+    Foundation::RECT,
+    UI::{
+        HiDpi::GetDpiForSystem,
+        WindowsAndMessaging::{
+            AllowSetForegroundWindow, MB_ICONERROR, MB_OK, MessageBoxW, SPI_GETWORKAREA, SystemParametersInfoW,
+        },
+    },
+};
+
+enum Startup {
+    /// Файли передано вже запущеному екземпляру.
+    Forwarded,
+    Run(Option<BrokerLock>),
+}
+
+/// Режим вкладок: або стаємо головним екземпляром, або віддаємо файли наявному.
+fn single_instance(pipe_name: &str, paths: &[PathBuf]) -> Startup {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Some(lock) = win_pipe::try_broker_lock(pipe_name) {
+            return Startup::Run(Some(lock));
+        }
+        if let Ok(pipe) = win_pipe::connect(pipe_name, Duration::from_millis(500)) {
+            // Дозволяємо наявному вікну вийти на передній план.
+            let _ = unsafe { AllowSetForegroundWindow(pipe.server_pid()) };
+            let commands: Vec<_> = if paths.is_empty() {
+                vec![json!({"cmd": "ACTIVATE"})]
+            } else {
+                paths.iter().map(|p| json!({"cmd": "OPEN_FILE", "path": p.to_string_lossy()})).collect()
+            };
+            let (tx, rx) = mpsc::channel();
+            thread::spawn(move || {
+                let retry = commands.iter().any(|c| {
+                    ipc_server::request(&pipe, c).is_none_or(|r| r["error"] == "shutting_down")
+                });
+                let _ = tx.send(!retry);
+            });
+            match rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(true) => return Startup::Forwarded,
+                Ok(false) => {} // екземпляр саме завершується
+                Err(_) => break, // завис: відкриваємо власне вікно
+            }
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    Startup::Run(None)
+}
+
+/// Позиція й розмір вмісту вікна в логічних точках, цілком у робочій області екрана.
+/// Без цього Windows каскадом зсуває високе вікно нижче краю екрана.
+fn place_window(area: [f32; 4], wanted: [f32; 2], cascade: f32) -> ([f32; 2], [f32; 2]) {
+    const FRAME: [f32; 2] = [16.0, 39.0];
+    let axis = |i: usize| {
+        let available = area[i + 2] - area[i] - FRAME[i];
+        let size = wanted[i].min(available);
+        (area[i] + ((available - size) / 2.0 + cascade).min(available - size), size)
+    };
+    let ((x, w), (y, h)) = (axis(0), axis(1));
+    ([x, y], [w, h])
+}
+
+fn work_area() -> Option<[f32; 4]> {
+    let mut r = RECT::default();
+    let scale = unsafe {
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, Some((&raw mut r).cast()), Default::default()).ok()?;
+        GetDpiForSystem() as f32 / 96.0
+    };
+    let area = [r.left, r.top, r.right, r.bottom].map(|v| v as f32 / scale);
+    (area[2] - area[0] > 500.0 && area[3] - area[1] > 400.0).then_some(area)
+}
+
+/// Без консолі паніку інакше не видно.
+fn install_panic_log() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let dir = config::user_dir().join("logs");
+        let _ = std::fs::create_dir_all(&dir);
+        let text = format!("{} {}\n{info}\n", branding::VERSION, ipc_server::now_ms());
+        let _ = std::fs::write(dir.join("panic.log"), text);
+        default(info);
+    }));
+}
+
+fn main() {
+    install_panic_log();
+    let settings = Settings::load();
+    let mut paths: Vec<PathBuf> =
+        std::env::args_os().skip(1).map(|p| std::path::absolute(&p).unwrap_or_else(|_| p.into())).collect();
+
+    let lock = match settings.window_mode {
+        WindowMode::Tabs => match single_instance(&settings.pipe_name, &paths) {
+            Startup::Forwarded => return,
+            Startup::Run(lock) => lock,
+        },
+        WindowMode::SeparateWindows => {
+            for path in paths.drain(1.min(paths.len())..) {
+                let _ = documents::spawn_window(&path);
+            }
+            None
+        }
+    };
+
+    let (docs, messages) = Documents::start(&settings, lock);
+    // Документ починає відкриватися ще до створення вікна.
+    for path in &paths {
+        docs.open(path);
+    }
+
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title(branding::APP_NAME)
+        .with_min_inner_size([480.0, 320.0])
+        .with_maximized(settings.window.maximized);
+    let mut size = [settings.window.width, settings.window.height];
+    if let Some(area) = work_area() {
+        // Окремі вікна не мають точно перекривати одне одного.
+        let cascade = match settings.window_mode {
+            WindowMode::Tabs => 0.0,
+            WindowMode::SeparateWindows => (std::process::id() / 4 % 6) as f32 * 28.0,
+        };
+        let (position, fitted) = place_window(area, size, cascade);
+        size = fitted;
+        viewport = viewport.with_position(position);
+    }
+    let options = eframe::NativeOptions { viewport: viewport.with_inner_size(size), ..Default::default() };
+    let result = eframe::run_native(
+        branding::APP_NAME,
+        options,
+        Box::new(move |cc| {
+            if let Ok(handle) = cc.window_handle()
+                && let RawWindowHandle::Win32(h) = handle.as_raw()
+            {
+                docs.attach_window(cc.egui_ctx.clone(), h.hwnd.get());
+            }
+            Ok(Box::new(app::App::new(&cc.egui_ctx, docs, messages, settings)))
+        }),
+    );
+    if let Err(e) = result {
+        let text = windows::core::HSTRING::from(format!("Не вдалося створити вікно (потрібен OpenGL 2.0+).\n\n{e}"));
+        unsafe { MessageBoxW(None, &text, &windows::core::HSTRING::from(branding::APP_NAME), MB_OK | MB_ICONERROR) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::place_window;
+
+    #[test]
+    fn window_stays_inside_work_area() {
+        let area = [0.0, 0.0, 1920.0, 1040.0];
+        for (size, cascade) in [([1200.0, 860.0], 0.0), ([1200.0, 860.0], 140.0), ([5000.0, 5000.0], 28.0)] {
+            let ([x, y], [w, h]) = place_window(area, size, cascade);
+            assert!(x >= 0.0 && y >= 0.0 && x + w + 16.0 <= 1920.0 && y + h + 39.0 <= 1040.0, "{x} {y} {w} {h}");
+        }
+    }
+}

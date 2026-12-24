@@ -1,0 +1,309 @@
+//! Запускає справжній .exe і перевіряє інваріанти IPC з боку зовнішнього автоматизатора.
+//! Кожен тест має власну директорію даних і власне ім'я каналу.
+
+#[allow(dead_code)]
+#[path = "../src/win_pipe.rs"]
+mod win_pipe;
+
+use serde_json::{Value, json};
+use std::{
+    fs::{self, OpenOptions},
+    os::windows::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+    process::{Child, Command},
+    sync::{
+        Arc,
+        mpsc::{Receiver, channel},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use win_pipe::{LineReader, Pipe};
+
+const TIMEOUT: Duration = Duration::from_secs(20);
+
+struct Env {
+    dir: PathBuf,
+    pipe: String,
+    children: Vec<Child>,
+}
+
+impl Env {
+    fn new(name: &str, mode: &str) -> Self {
+        let pipe = format!("pdfws-test-{name}-{}", std::process::id());
+        let dir = std::env::temp_dir().join(&pipe);
+        fs::create_dir_all(&dir).unwrap();
+        let settings = json!({"window_mode": mode, "pipe_name": pipe,
+            "window": {"width": 700.0, "height": 600.0, "maximized": false}});
+        fs::write(dir.join("settings.json"), settings.to_string()).unwrap();
+        Self { dir, pipe, children: Vec::new() }
+    }
+
+    fn pdf(&self, name: &str, pages: usize, size: [u32; 2]) -> PathBuf {
+        let path = self.dir.join(name);
+        fs::write(&path, make_pdf(pages, size)).unwrap();
+        path
+    }
+
+    fn launch(&mut self, args: &[&Path]) -> u32 {
+        let child = Command::new(env!("CARGO_BIN_EXE_pdf_workstation"))
+            .args(args)
+            .env("PDF_WORKSTATION_USER_DIR", &self.dir)
+            .spawn()
+            .unwrap();
+        self.children.push(child);
+        self.children.last().unwrap().id()
+    }
+
+    fn child(&mut self, pid: u32) -> &mut Child {
+        self.children.iter_mut().find(|c| c.id() == pid).unwrap()
+    }
+
+    fn wait_exit(&mut self, pid: u32) {
+        let start = Instant::now();
+        while self.child(pid).try_wait().unwrap().is_none() {
+            assert!(start.elapsed() < TIMEOUT, "процес {pid} не завершився");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn client(&self) -> Client {
+        let start = Instant::now();
+        loop {
+            if let Ok(pipe) = win_pipe::connect(&self.pipe, Duration::from_secs(1)) {
+                return Client::new(pipe);
+            }
+            assert!(start.elapsed() < TIMEOUT, "канал не з'явився");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        for c in &mut self.children {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+struct Client {
+    pipe: Arc<Pipe>,
+    lines: Receiver<Value>,
+    seen: Vec<Value>,
+}
+
+impl Client {
+    fn new(pipe: Pipe) -> Self {
+        let pipe = Arc::new(pipe);
+        let (tx, lines) = channel();
+        let reader = pipe.clone();
+        thread::spawn(move || {
+            let mut reader = LineReader::new(&reader);
+            while let Ok(text) = reader.next_line() {
+                if tx.send(serde_json::from_str(&text).unwrap()).is_err() {
+                    break;
+                }
+            }
+        });
+        Self { pipe, lines, seen: Vec::new() }
+    }
+
+    /// Перше ще не використане повідомлення, що підходить під умову.
+    fn wait(&mut self, what: &str, matches: impl Fn(&Value) -> bool) -> Value {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            if let Some(i) = self.seen.iter().position(&matches) {
+                return self.seen.remove(i);
+            }
+            match self.lines.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(v) => self.seen.push(v),
+                Err(e) => panic!("не дочекалися {what}: {e}; отримано {:#?}", self.seen),
+            }
+        }
+    }
+
+    fn event(&mut self, name: &str, path: &Path) -> Value {
+        let path = path.to_string_lossy().into_owned();
+        self.wait(name, |v| v["event"] == name && v["path"] == path.as_str())
+    }
+
+    fn send(&mut self, command: Value) -> Value {
+        self.pipe.write_all(format!("{command}\n").as_bytes(), TIMEOUT).unwrap();
+        let cmd = command["cmd"].clone();
+        self.wait("відповідь", |v| v["reply"] == cmd)
+    }
+}
+
+/// Без жодного спільного доступу: вдасться, лише якщо файл ніхто не тримає.
+fn is_unlocked(path: &Path) -> bool {
+    OpenOptions::new().read(true).write(true).share_mode(0).open(path).is_ok()
+}
+
+fn make_pdf(pages: usize, [w, h]: [u32; 2]) -> Vec<u8> {
+    let mut out = b"%PDF-1.4\n".to_vec();
+    let mut offsets = Vec::new();
+    let mut object = |out: &mut Vec<u8>, body: String| {
+        offsets.push(out.len());
+        out.extend(format!("{} 0 obj\n{body}\nendobj\n", offsets.len()).bytes());
+    };
+    let kids: String = (0..pages).map(|i| format!("{} 0 R ", 4 + i * 2)).collect();
+    object(&mut out, "<</Type/Catalog/Pages 2 0 R>>".into());
+    object(&mut out, format!("<</Type/Pages/Count {pages}/Kids[{kids}]>>"));
+    object(&mut out, "<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>".into());
+    for i in 0..pages {
+        let text = format!("BT /F1 24 Tf 40 {} Td (Page {}) Tj ET", h - 60, i + 1);
+        object(&mut out, format!(
+            "<</Type/Page/Parent 2 0 R/MediaBox[0 0 {w} {h}]/Resources<</Font<</F1 3 0 R>>>>/Contents {} 0 R>>",
+            5 + i * 2
+        ));
+        object(&mut out, format!("<</Length {}>>\nstream\n{text}\nendstream", text.len()));
+    }
+    let xref = out.len();
+    out.extend(format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len() + 1).bytes());
+    for o in &offsets {
+        out.extend(format!("{o:010} 00000 n \n").bytes());
+    }
+    out.extend(format!("trailer<</Size {}/Root 1 0 R>>\nstartxref\n{xref}\n%%EOF", offsets.len() + 1).bytes());
+    out
+}
+
+#[test]
+fn tabs_mode_lifecycle() {
+    let mut env = Env::new("tabs", "Tabs");
+    let first = env.pdf("Заява про відпустку.pdf", 300, [595, 842]);
+    let second = env.pdf("конверт.pdf", 1, [298, 420]);
+
+    let main = env.launch(&[&first]);
+    let mut client = env.client();
+    let ready = client.event("DOCUMENT_READY", &first);
+    assert_eq!((&ready["pages"], &ready["is_a6"], &ready["visible"]), (&json!(300), &json!(false), &json!(true)));
+    assert_eq!(ready["pid"], main);
+    assert_ne!(ready["hwnd"], 0);
+    assert!(!is_unlocked(&first), "відкритий документ має бути захищений від запису");
+
+    // Другий запуск передає файл першому екземпляру й завершується.
+    let helper = env.launch(&[&second]);
+    let ready2 = client.event("DOCUMENT_READY", &second);
+    assert_eq!((&ready2["pid"], &ready2["is_a6"]), (&json!(main), &json!(true)));
+    env.wait_exit(helper);
+
+    let ping = client.send(json!({"cmd": "PING", "id": 7}));
+    assert_eq!((&ping["ok"], &ping["id"]), (&json!(true), &json!(7)));
+    assert_eq!(ping["documents"].as_array().unwrap().len(), 2);
+
+    // Повторне відкриття не створює дубліката.
+    let again = client.send(json!({"cmd": "OPEN_FILE", "path": first}));
+    assert_eq!(again["doc_id"], ready["doc_id"]);
+
+    // CLOSED лише після звільнення файлу; інша вкладка лишається.
+    assert_eq!(client.send(json!({"cmd": "CLOSE_DOCUMENT", "doc_id": ready["doc_id"]}))["ok"], true);
+    let closed = client.event("DOCUMENT_CLOSED", &first);
+    assert!(is_unlocked(&first));
+    assert_eq!((&closed["doc_id"], &closed["file_unlocked"]), (&ready["doc_id"], &json!(true)));
+    let docs = client.send(json!({"cmd": "GET_OPEN_DOCUMENTS"}));
+    assert_eq!(docs["documents"].as_array().unwrap().len(), 1);
+    assert_eq!(docs["documents"][0]["doc_id"], ready2["doc_id"]);
+
+    // Закриття вікна закриває решту документів і доставляє подію до виходу процесу.
+    close_window(&ready2["hwnd"]);
+    client.event("DOCUMENT_CLOSED", &second);
+    assert!(is_unlocked(&second));
+    env.wait_exit(main);
+}
+
+#[test]
+fn simultaneous_launch_gives_one_window() {
+    let mut env = Env::new("race", "Tabs");
+    let files: Vec<_> = (0..5).map(|i| env.pdf(&format!("f{i}.pdf"), 2, [595, 842])).collect();
+    let pids: Vec<_> = files.iter().map(|f| env.launch(&[f])).collect();
+    let mut client = env.client();
+    let start = Instant::now();
+    let docs = loop {
+        let r = client.send(json!({"cmd": "GET_OPEN_DOCUMENTS"}));
+        let docs = r["documents"].as_array().unwrap().clone();
+        if docs.len() == files.len() {
+            break docs;
+        }
+        assert!(start.elapsed() < TIMEOUT, "відкрито лише {docs:?}");
+        thread::sleep(Duration::from_millis(20));
+    };
+    let owner = docs[0]["pid"].as_u64().unwrap() as u32;
+    assert!(docs.iter().all(|d| d["pid"] == owner));
+    for pid in pids.into_iter().filter(|p| *p != owner) {
+        env.wait_exit(pid);
+    }
+}
+
+#[test]
+fn separate_windows_share_one_channel() {
+    let mut env = Env::new("windows", "SeparateWindows");
+    let files: Vec<_> = (0..3).map(|i| env.pdf(&format!("w{i}.pdf"), 2, [595, 842])).collect();
+
+    let broker = env.launch(&[&files[0]]);
+    let mut client = env.client();
+    client.event("DOCUMENT_READY", &files[0]);
+    let peers = [env.launch(&[&files[1]]), env.launch(&[&files[2]])];
+    let ready1 = client.event("DOCUMENT_READY", &files[1]);
+    client.event("DOCUMENT_READY", &files[2]);
+    assert_eq!(ready1["pid"], peers[0]);
+    let docs = client.send(json!({"cmd": "GET_OPEN_DOCUMENTS"}));
+    assert_eq!(docs["documents"].as_array().unwrap().len(), 3);
+
+    // Команда доходить до чужого процесу, а його вікно закривається.
+    assert_eq!(client.send(json!({"cmd": "CLOSE_DOCUMENT", "doc_id": ready1["doc_id"]}))["ok"], true);
+    client.event("DOCUMENT_CLOSED", &files[1]);
+    assert!(is_unlocked(&files[1]));
+    env.wait_exit(peers[0]);
+
+    // Аварія брокера: роль переходить до вікна, що лишилося. Старе з'єднання навмисно не закриваємо.
+    env.child(broker).kill().unwrap();
+    env.wait_exit(broker);
+    let mut client2 = env.client();
+    let docs = client2.send(json!({"cmd": "GET_OPEN_DOCUMENTS"}));
+    assert_eq!(docs["documents"].as_array().unwrap().len(), 1);
+    assert_eq!(docs["documents"][0]["pid"], peers[1]);
+
+    // Аварія звичайного вікна: брокер повідомляє замість нього.
+    let extra = env.launch(&[&files[1]]);
+    client2.event("DOCUMENT_READY", &files[1]);
+    env.child(extra).kill().unwrap();
+    let closed = client2.event("DOCUMENT_CLOSED", &files[1]);
+    assert_eq!(closed["reason"], "process_exited");
+    assert!(is_unlocked(&files[1]));
+}
+
+#[test]
+fn errors_are_reported() {
+    let mut env = Env::new("errors", "Tabs");
+    let signed = env.dir.join("лист.pdf");
+    let mut cms = vec![0x30, 0x83, 1, 2, 3, 0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x07, 0x02];
+    cms.extend(make_pdf(1, [595, 842]));
+    fs::write(&signed, cms).unwrap();
+    let broken = env.dir.join("битий.pdf");
+    fs::write(&broken, "%PDF-1.4 сміття").unwrap();
+
+    env.launch(&[]);
+    let mut client = env.client();
+    let send = |c: &mut Client, v: Value| c.send(v)["error"].as_str().map(str::to_owned);
+    assert_eq!(send(&mut client, json!({"cmd": "OPEN_FILE", "path": "C:\\немає.pdf"})).unwrap(), "file_not_found");
+    assert_eq!(send(&mut client, json!({"cmd": "OPEN_FILE", "path": "a.pdf"})).unwrap(), "path_not_absolute");
+    assert_eq!(send(&mut client, json!({"cmd": "CLOSE_DOCUMENT", "doc_id": "x"})).unwrap(), "unknown_doc_id");
+    assert_eq!(send(&mut client, json!({"cmd": "НЕМА"})).unwrap(), "unknown_cmd");
+    for (file, reason) in [(&signed, "unsupported_type"), (&broken, "cannot_open")] {
+        client.send(json!({"cmd": "OPEN_FILE", "path": file}));
+        assert_eq!(client.event("DOCUMENT_OPEN_FAILED", file)["reason"], reason);
+        assert!(is_unlocked(file));
+    }
+}
+
+fn close_window(hwnd: &Value) {
+    use windows::Win32::{
+        Foundation::{HWND, LPARAM, WPARAM},
+        UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE},
+    };
+    let hwnd = HWND(hwnd.as_i64().unwrap() as _);
+    unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) }.unwrap();
+}

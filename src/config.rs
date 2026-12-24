@@ -1,0 +1,124 @@
+//! settings.json та розташування користувацьких даних.
+
+use crate::branding;
+use serde::{Deserialize, Serialize};
+use std::{
+    env, fs, io,
+    path::{Path, PathBuf},
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WindowMode {
+    /// Один процес, документи у вкладках.
+    Tabs,
+    /// Кожен документ у власному процесі та вікні.
+    SeparateWindows,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WindowGeometry {
+    pub width: f32,
+    pub height: f32,
+    pub maximized: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub window_mode: WindowMode,
+    pub pipe_name: String,
+    pub texture_cache_mb: usize,
+    pub window: WindowGeometry,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            window_mode: WindowMode::Tabs,
+            pipe_name: branding::DEFAULT_PIPE_NAME.into(),
+            texture_cache_mb: 256,
+            window: WindowGeometry { width: 1200.0, height: 860.0, maximized: false },
+        }
+    }
+}
+
+/// Перевизначення для тестів -> портативна `user_data/` -> `%APPDATA%`.
+pub fn user_dir() -> PathBuf {
+    if let Some(dir) = env::var_os(branding::USER_DIR_ENV) {
+        return dir.into();
+    }
+    if let Some(dir) = exe_dir()
+        && dir.join("portable.mode").exists()
+    {
+        return dir.join("user_data");
+    }
+    env::var_os("APPDATA").map_or_else(env::temp_dir, PathBuf::from).join(branding::APP_DATA_DIR)
+}
+
+pub fn exe_dir() -> Option<PathBuf> {
+    env::current_exe().ok()?.parent().map(Path::to_path_buf)
+}
+
+impl Settings {
+    pub fn load() -> Self {
+        Self::load_from(&user_dir())
+    }
+
+    fn load_from(dir: &Path) -> Self {
+        let path = dir.join("settings.json");
+        let Ok(text) = fs::read_to_string(&path) else { return Self::default() };
+        serde_json::from_str(&text).unwrap_or_else(|_| {
+            // Пошкоджений файл не затираємо мовчки: лишаємо копію.
+            let _ = fs::copy(&path, dir.join("settings.json.bad"));
+            Self::default()
+        })
+    }
+
+    /// Перечитує файл перед зміною: у режимі окремих вікон його пишуть кілька процесів.
+    pub fn update(change: impl FnOnce(&mut Self)) -> io::Result<Self> {
+        Self::update_in(&user_dir(), change)
+    }
+
+    fn update_in(dir: &Path, change: impl FnOnce(&mut Self)) -> io::Result<Self> {
+        let old = Self::load_from(dir);
+        let mut new = old.clone();
+        change(&mut new);
+        if new != old || !dir.join("settings.json").exists() {
+            fs::create_dir_all(dir)?;
+            let tmp = dir.join(format!("settings.{}.tmp", std::process::id()));
+            fs::write(&tmp, serde_json::to_string_pretty(&new)?)?;
+            fs::rename(&tmp, dir.join("settings.json"))?;
+        }
+        Ok(new)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = env::temp_dir().join(format!("pdfws-cfg-{name}-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn update_roundtrip_and_partial_file() {
+        let dir = temp("roundtrip");
+        fs::write(dir.join("settings.json"), r#"{"pipe_name":"X"}"#).unwrap();
+        Settings::update_in(&dir, |s| s.window_mode = WindowMode::SeparateWindows).unwrap();
+        let s = Settings::load_from(&dir);
+        assert_eq!((s.window_mode, s.pipe_name.as_str(), s.texture_cache_mb), (WindowMode::SeparateWindows, "X", 256));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn corrupt_file_is_backed_up() {
+        let dir = temp("corrupt");
+        fs::write(dir.join("settings.json"), "{oops").unwrap();
+        assert_eq!(Settings::load_from(&dir), Settings::default());
+        assert_eq!(fs::read_to_string(dir.join("settings.json.bad")).unwrap(), "{oops");
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

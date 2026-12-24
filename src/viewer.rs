@@ -1,0 +1,558 @@
+//! Область перегляду: безперервна стрічка сторінок, зум, прокручування, кеш текстур.
+
+use crate::pdf_engine::{DocId, PageSize, RenderRequest, RenderedImage};
+use eframe::egui::{
+    self, Color32, ColorImage, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, pos2,
+    vec2,
+};
+use std::{collections::HashMap, sync::Arc};
+
+/// Точок інтерфейсу на пункт PDF за масштабу 100%.
+const POINTS_PER_PT: f64 = 96.0 / 72.0;
+pub const MIN_ZOOM: f64 = 0.1;
+pub const MAX_ZOOM: f64 = 16.0;
+const GAP: f64 = 12.0;
+const BAR: f32 = 12.0;
+/// Найдовша сторона текстури цілої сторінки. Для більшого зуму різку картинку
+/// дає окрема текстура лише видимої ділянки.
+const MAX_WHOLE_PAGE: f64 = 3000.0;
+const DETAIL_GRID: f64 = 256.0;
+const PREFETCH: usize = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Zoom {
+    /// По ширині, але не більше 140%.
+    Auto,
+    FitWidth,
+    FitPage,
+    Custom(f64),
+}
+
+/// Геометрія стрічки сторінок. Координати в точках інтерфейсу, f64: на великому
+/// зумі тисячі сторінок f32 уже втрачає цілі пікселі.
+struct Layout {
+    sizes: Arc<[PageSize]>,
+    /// Сума висот усіх попередніх сторінок у пунктах.
+    offsets: Vec<f64>,
+    max_width: f64,
+}
+
+impl Layout {
+    fn new(sizes: Arc<[PageSize]>) -> Self {
+        let mut sum = 0.0;
+        let mut offsets = Vec::with_capacity(sizes.len() + 1);
+        for s in sizes.iter() {
+            offsets.push(sum);
+            sum += f64::from(s[1]);
+        }
+        offsets.push(sum);
+        let max_width = sizes.iter().map(|s| f64::from(s[0])).fold(1.0, f64::max);
+        Self { sizes, offsets, max_width }
+    }
+
+    fn top(&self, page: usize, scale: f64) -> f64 {
+        self.offsets[page] * scale + GAP * (page + 1) as f64
+    }
+
+    fn height(&self, page: usize, scale: f64) -> f64 {
+        f64::from(self.sizes[page][1]) * scale
+    }
+
+    fn total(&self, scale: f64) -> Vec2F64 {
+        let n = self.sizes.len();
+        Vec2F64 { x: self.max_width * scale + 2.0 * GAP, y: self.offsets[n] * scale + GAP * (n + 1) as f64 }
+    }
+
+    /// Сторінка, що містить `y` (або найближча вище).
+    fn page_at(&self, y: f64, scale: f64) -> usize {
+        let (mut lo, mut hi) = (0, self.sizes.len());
+        while hi - lo > 1 {
+            let mid = usize::midpoint(lo, hi);
+            if self.top(mid, scale) <= y { lo = mid } else { hi = mid }
+        }
+        lo
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Vec2F64 {
+    x: f64,
+    y: f64,
+}
+
+pub struct View {
+    layout: Layout,
+    pub zoom: Zoom,
+    /// Точок інтерфейсу на пункт PDF; 0 до першого показу.
+    scale: f64,
+    scroll: Vec2F64,
+    viewport: Vec2F64,
+}
+
+impl View {
+    pub fn new(sizes: Arc<[PageSize]>) -> Self {
+        Self {
+            layout: Layout::new(sizes),
+            zoom: Zoom::Auto,
+            scale: 0.0,
+            scroll: Vec2F64::default(),
+            viewport: Vec2F64::default(),
+        }
+    }
+
+    pub fn page_count(&self) -> usize {
+        self.layout.sizes.len()
+    }
+
+    pub fn page_size(&self, page: usize) -> PageSize {
+        self.layout.sizes[page]
+    }
+
+    pub fn zoom_factor(&self) -> f64 {
+        self.scale / POINTS_PER_PT
+    }
+
+    pub fn current_page(&self) -> usize {
+        self.layout.page_at(self.scroll.y + self.viewport.y * 0.4, self.scale)
+    }
+
+    pub fn go_to(&mut self, page: usize) {
+        let page = page.min(self.page_count() - 1);
+        self.scroll.y = self.layout.top(page, self.scale) - GAP;
+    }
+
+    pub fn scroll_by(&mut self, x: f64, y: f64) {
+        self.scroll.x += x;
+        self.scroll.y += y;
+    }
+
+    pub fn scroll_screen(&mut self, screens: f64) {
+        self.scroll.y += screens * (self.viewport.y - 40.0).max(20.0);
+    }
+
+    pub fn scroll_to_end(&mut self) {
+        self.scroll.y = f64::MAX;
+    }
+
+    pub fn zoom_by(&mut self, factor: f64) {
+        self.zoom = Zoom::Custom((self.zoom_factor() * factor).clamp(MIN_ZOOM, MAX_ZOOM));
+    }
+
+    fn target_scale(&self) -> f64 {
+        let width = (self.viewport.x - 2.0 * GAP).max(50.0) / self.layout.max_width;
+        let zoom = match self.zoom {
+            Zoom::FitWidth => width / POINTS_PER_PT,
+            Zoom::Auto => (width / POINTS_PER_PT).min(1.4),
+            Zoom::FitPage => {
+                let page = if self.scale > 0.0 { self.current_page() } else { 0 };
+                let [w, h] = self.layout.sizes[page].map(f64::from);
+                let fit = ((self.viewport.x - 2.0 * GAP) / w).min((self.viewport.y - 2.0 * GAP) / h);
+                fit / POINTS_PER_PT
+            }
+            Zoom::Custom(z) => z,
+        };
+        zoom.clamp(MIN_ZOOM, MAX_ZOOM) * POINTS_PER_PT
+    }
+
+    /// Змінює масштаб так, щоб точка документа під `anchor` лишилася на місці.
+    fn apply_scale(&mut self, new: f64, anchor: Vec2F64) {
+        let old = self.scale;
+        self.scale = new;
+        if old <= 0.0 || old == new {
+            return;
+        }
+        let y = self.scroll.y + anchor.y;
+        let page = self.layout.page_at(y, old);
+        let inside = (y - self.layout.top(page, old)) / self.layout.height(page, old);
+        self.scroll.y = self.layout.top(page, new) + inside * self.layout.height(page, new) - anchor.y;
+        // По горизонталі стрічка відцентрована, тому рахуємо від її середини.
+        let center = |scale: f64| self.layout.total(scale).x.max(self.viewport.x) / 2.0;
+        let from_center = (self.scroll.x + anchor.x - center(old)) / old;
+        self.scroll.x = from_center * new + center(new) - anchor.x;
+    }
+
+    fn clamp_scroll(&mut self) {
+        let total = self.layout.total(self.scale);
+        self.scroll.x = self.scroll.x.clamp(0.0, (total.x - self.viewport.x).max(0.0));
+        self.scroll.y = self.scroll.y.clamp(0.0, (total.y - self.viewport.y).max(0.0));
+    }
+
+    /// Малює документ. Додає у `wanted` потрібні рендери (спершу видиме).
+    /// Повертає `true`, якщо намальовано справжнє зображення першої сторінки.
+    pub fn show(&mut self, ui: &mut Ui, doc: &DocId, cache: &mut TextureCache, wanted: &mut Vec<RenderRequest>) -> bool {
+        let outer = ui.available_rect_before_wrap();
+        let area = Rect::from_min_max(outer.min, outer.max - vec2(BAR, BAR));
+        let response = ui.interact(area, ui.scope_id().with("pages"), Sense::click_and_drag());
+        self.viewport = Vec2F64 { x: f64::from(area.width()), y: f64::from(area.height()) };
+
+        let hover = ui.input(|i| i.pointer.hover_pos()).filter(|p| response.contains_pointer() && area.contains(*p));
+        let mut anchor = Vec2F64::default();
+        if let Some(p) = hover {
+            let (zoom, scroll) = ui.input(|i| (f64::from(i.zoom_delta()), i.smooth_scroll_delta()));
+            if zoom != 1.0 {
+                self.zoom_by(zoom);
+                anchor = Vec2F64 { x: f64::from(p.x - area.min.x), y: f64::from(p.y - area.min.y) };
+            } else {
+                self.scroll_by(-f64::from(scroll.x), -f64::from(scroll.y));
+            }
+        }
+        // Ліва кнопка без пробілу зарезервована під виділення тексту.
+        let space = ui.input(|i| i.key_down(egui::Key::Space)) && !ui.ctx().egui_wants_keyboard_input();
+        if response.dragged_by(egui::PointerButton::Middle) || (space && response.dragged()) {
+            let d = response.drag_delta();
+            self.scroll_by(-f64::from(d.x), -f64::from(d.y));
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        } else if space && hover.is_some() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+        }
+
+        let target = self.target_scale();
+        self.apply_scale(target, anchor);
+        self.clamp_scroll();
+        self.scrollbars(ui, outer, area);
+
+        let painter = ui.painter_at(area);
+        let ppp = f64::from(ui.ctx().pixels_per_point());
+        let total = self.layout.total(self.scale);
+        let left = (self.viewport.x.max(total.x)) / 2.0 - self.scroll.x;
+        let first = self.layout.page_at(self.scroll.y, self.scale);
+        let mut last = first;
+        let mut details = Vec::new();
+        let mut painted_first = false;
+
+        for page in first..self.page_count() {
+            let top = self.layout.top(page, self.scale) - self.scroll.y;
+            if top > self.viewport.y {
+                break;
+            }
+            last = page;
+            let w = f64::from(self.layout.sizes[page][0]) * self.scale;
+            let h = self.layout.height(page, self.scale);
+            // Прив'язка до фізичних пікселів, щоб текст не розмивався.
+            let snap = |v: f64| (v * ppp).round() / ppp;
+            let min = pos2(
+                snap(f64::from(area.min.x) + left - w / 2.0) as f32,
+                snap(f64::from(area.min.y) + top) as f32,
+            );
+            let full = [(w * ppp).round().max(1.0), (h * ppp).round().max(1.0)];
+            let rect = Rect::from_min_size(min, vec2((full[0] / ppp) as f32, (full[1] / ppp) as f32));
+
+            painter.rect_filled(rect, 0.0, Color32::WHITE);
+            let whole = whole_page_request(doc, page, full);
+            let textures = cache.touch(doc, page);
+            if let Some(t) = &textures.whole {
+                painter.image(t.handle.id(), rect, UNIT_UV, Color32::WHITE);
+                painted_first |= page == 0;
+            }
+            let sharp = textures.whole.as_ref().is_some_and(|t| t.request == whole);
+
+            let full_px = full.map(|v| v as u32);
+            if whole.full != full_px {
+                let visible = rect.intersect(area);
+                let to_px = |p: Pos2| [f64::from(p.x - rect.min.x) * ppp, f64::from(p.y - rect.min.y) * ppp];
+                let (a, b) = (to_px(visible.min), to_px(visible.max));
+                let fits = textures.detail.as_ref().filter(|t| t.request.full == full_px);
+                if let Some(t) = fits {
+                    let c = t.request.crop.map(|v| (f64::from(v) / ppp) as f32);
+                    let at = Rect::from_min_size(rect.min + vec2(c[0], c[1]), vec2(c[2], c[3]));
+                    painter.image(t.handle.id(), at, UNIT_UV, Color32::WHITE);
+                }
+                let covered = fits.is_some_and(|t| {
+                    let c = t.request.crop.map(f64::from);
+                    c[0] <= a[0] + 0.5 && c[1] <= a[1] + 0.5 && c[0] + c[2] >= b[0] - 0.5 && c[1] + c[3] >= b[1] - 0.5
+                });
+                if !covered && visible.is_positive() {
+                    details.push(detail_request(doc, page, full_px, a, b));
+                }
+            }
+            if !sharp {
+                wanted.push(whole);
+            }
+            painter.rect_stroke(rect, 0.0, Stroke::new(1.0, Color32::from_black_alpha(60)), StrokeKind::Outside);
+        }
+
+        wanted.append(&mut details);
+        for distance in 1..=PREFETCH {
+            for page in [last.checked_add(distance), first.checked_sub(distance)].into_iter().flatten() {
+                if page < self.page_count() {
+                    let [w, h] = self.layout.sizes[page].map(|v| (f64::from(v) * self.scale * ppp).round().max(1.0));
+                    let request = whole_page_request(doc, page, [w, h]);
+                    if cache.touch(doc, page).whole.as_ref().is_none_or(|t| t.request != request) {
+                        wanted.push(request);
+                    }
+                }
+            }
+        }
+        painted_first
+    }
+
+    fn scrollbars(&mut self, ui: &mut Ui, outer: Rect, area: Rect) {
+        let total = self.layout.total(self.scale);
+        let vertical = Rect::from_min_max(pos2(area.max.x, outer.min.y), pos2(outer.max.x, area.max.y));
+        let horizontal = Rect::from_min_max(pos2(outer.min.x, area.max.y), pos2(area.max.x, outer.max.y));
+        scrollbar(ui, vertical, true, &mut self.scroll.y, total.y, self.viewport.y);
+        scrollbar(ui, horizontal, false, &mut self.scroll.x, total.x, self.viewport.x);
+    }
+}
+
+const UNIT_UV: Rect = Rect { min: Pos2::ZERO, max: pos2(1.0, 1.0) };
+
+fn whole_page_request(doc: &DocId, page: usize, full: [f64; 2]) -> RenderRequest {
+    let shrink = (MAX_WHOLE_PAGE / full[0].max(full[1])).min(1.0);
+    let size = full.map(|v| (v * shrink).round().max(1.0) as u32);
+    RenderRequest { doc: doc.clone(), page, full: size, crop: [0, 0, size[0], size[1]] }
+}
+
+/// Видима ділянка `a..b` із запасом, вирівняна по сітці, щоб не рендерити на кожен піксель прокручування.
+fn detail_request(doc: &DocId, page: usize, full: [u32; 2], a: [f64; 2], b: [f64; 2]) -> RenderRequest {
+    let axis = |i: usize| {
+        let lo = (((a[i] - DETAIL_GRID / 2.0) / DETAIL_GRID).floor() * DETAIL_GRID).max(0.0) as u32;
+        let hi = (((b[i] + DETAIL_GRID / 2.0) / DETAIL_GRID).ceil() * DETAIL_GRID) as u32;
+        (lo, hi.min(full[i]).max(lo + 1) - lo)
+    };
+    let ((x, w), (y, h)) = (axis(0), axis(1));
+    RenderRequest { doc: doc.clone(), page, full, crop: [x, y, w, h] }
+}
+
+fn scrollbar(ui: &mut Ui, track: Rect, vertical: bool, scroll: &mut f64, total: f64, view: f64) {
+    let max = total - view;
+    if max <= 0.5 {
+        return;
+    }
+    let axis = usize::from(vertical);
+    let length = f64::from(track.size()[axis]);
+    let handle_len = (length * view / total).max(28.0).min(length);
+    let travel = (length - handle_len).max(1.0);
+
+    let response = ui.interact(track, ui.scope_id().with(("scrollbar", vertical)), Sense::click_and_drag());
+    let start = |scroll: f64| scroll / max * travel;
+    if let Some(p) = response.interact_pointer_pos() {
+        let at = f64::from(p[axis] - track.min[axis]);
+        if response.drag_started() || response.clicked() {
+            // Клік повз повзунок переносить його під курсор.
+            let origin = ui.input(|i| i.pointer.press_origin()).map_or(at, |o| f64::from(o[axis] - track.min[axis]));
+            if !(start(*scroll)..=start(*scroll) + handle_len).contains(&origin) {
+                *scroll = ((at - handle_len / 2.0) / travel * max).clamp(0.0, max);
+            }
+        }
+        *scroll = (*scroll + f64::from(response.drag_delta()[axis]) / travel * max).clamp(0.0, max);
+    }
+
+    let mut handle = track.shrink(2.0);
+    handle.min[axis] = track.min[axis] + start(*scroll) as f32;
+    handle.max[axis] = handle.min[axis] + handle_len as f32;
+    let visuals = ui.style().interact(&response);
+    ui.painter().rect_filled(handle, 4.0, visuals.fg_stroke.color.gamma_multiply(0.45));
+}
+
+struct Texture {
+    handle: TextureHandle,
+    request: RenderRequest,
+    bytes: usize,
+}
+
+#[derive(Default)]
+struct PageTextures {
+    whole: Option<Texture>,
+    detail: Option<Texture>,
+    last_used: u64,
+}
+
+impl PageTextures {
+    fn bytes(&self) -> usize {
+        [&self.whole, &self.detail].into_iter().flatten().map(|t| t.bytes).sum()
+    }
+}
+
+/// LRU-кеш текстур із лімітом пам'яті. Сторінки, потрібні в поточному кадрі, не витісняються.
+pub struct TextureCache {
+    pages: HashMap<(DocId, usize), PageTextures>,
+    frame: u64,
+    limit: usize,
+}
+
+impl TextureCache {
+    pub fn new(limit_mb: usize) -> Self {
+        Self { pages: HashMap::new(), frame: 0, limit: limit_mb.max(32) * 1024 * 1024 }
+    }
+
+    pub fn begin_frame(&mut self) {
+        self.frame += 1;
+    }
+
+    fn touch(&mut self, doc: &DocId, page: usize) -> &PageTextures {
+        let entry = self.pages.entry((doc.clone(), page)).or_default();
+        entry.last_used = self.frame;
+        entry
+    }
+
+    pub fn insert(&mut self, ctx: &egui::Context, image: RenderedImage) {
+        let RenderedImage { request, rgba } = image;
+        let size = [request.crop[2] as usize, request.crop[3] as usize];
+        let color = if rgba.is_empty() {
+            // Пошкоджена сторінка: біла заглушка, щоб не запитувати її без кінця.
+            ColorImage::filled([1, 1], Color32::WHITE)
+        } else {
+            ColorImage::from_rgba_premultiplied(size, &rgba)
+        };
+        let bytes = rgba.len();
+        let whole = request.is_whole_page();
+        let handle = ctx.load_texture("page", color, TextureOptions::LINEAR);
+        let entry = self.pages.entry((request.doc.clone(), request.page)).or_default();
+        let slot = if whole { &mut entry.whole } else { &mut entry.detail };
+        *slot = Some(Texture { handle, request, bytes });
+    }
+
+    pub fn forget(&mut self, doc: &DocId) {
+        self.pages.retain(|(d, _), _| d != doc);
+    }
+
+    pub fn end_frame(&mut self) {
+        let mut used: usize = self.pages.values().map(PageTextures::bytes).sum();
+        let frame = self.frame;
+        self.pages.retain(|_, p| p.last_used == frame || p.bytes() > 0);
+        while used > self.limit {
+            let oldest = self
+                .pages
+                .iter()
+                .filter(|(_, p)| p.last_used != frame)
+                .min_by_key(|(_, p)| p.last_used)
+                .map(|(k, _)| k.clone());
+            let Some(key) = oldest else { break };
+            used -= self.pages.remove(&key).map_or(0, |p| p.bytes());
+        }
+    }
+}
+
+/// Те, що `View::show` попросить для першої сторінки в області розміром `outer`.
+pub fn first_request(doc: &DocId, sizes: Arc<[PageSize]>, outer: [f32; 2], ppp: f32) -> RenderRequest {
+    let mut view = View::new(sizes);
+    let [x, y] = outer.map(|v| f64::from(v - BAR));
+    view.viewport = Vec2F64 { x, y };
+    let scale = view.target_scale() * f64::from(ppp);
+    whole_page_request(doc, 0, view.page_size(0).map(|v| (f64::from(v) * scale).round().max(1.0)))
+}
+
+/// Невеликий рендер першої сторінки для вкладки, яку ще не показували.
+pub fn background_request(doc: &DocId, size: PageSize) -> RenderRequest {
+    whole_page_request(doc, 0, size.map(|v| (f64::from(v) * POINTS_PER_PT).round().max(1.0)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn view(n: usize) -> View {
+        let mut v = View::new(vec![[600.0, 800.0]; n].into());
+        v.viewport = Vec2F64 { x: 1000.0, y: 700.0 };
+        v.scale = v.target_scale();
+        v
+    }
+
+    #[test]
+    fn page_lookup_matches_tops() {
+        let v = view(500);
+        for p in [0, 1, 250, 499] {
+            let top = v.layout.top(p, v.scale);
+            assert_eq!(v.layout.page_at(top + 0.01, v.scale), p);
+        }
+        assert_eq!(v.layout.page_at(-5.0, v.scale), 0);
+        assert_eq!(v.layout.page_at(f64::MAX, v.scale), 499);
+    }
+
+    #[test]
+    fn zoom_keeps_point_under_cursor() {
+        let mut v = view(300);
+        v.zoom = Zoom::Custom(1.0);
+        v.scale = v.target_scale();
+        v.go_to(150);
+        v.scroll.y += 123.0;
+        let anchor = Vec2F64 { x: 700.0, y: 300.0 };
+        let locate = |v: &View| {
+            let y = v.scroll.y + anchor.y;
+            let p = v.layout.page_at(y, v.scale);
+            (p, (y - v.layout.top(p, v.scale)) / v.scale)
+        };
+        let before = locate(&v);
+        v.zoom_by(2.5);
+        let s = v.target_scale();
+        v.apply_scale(s, anchor);
+        let after = locate(&v);
+        assert_eq!(before.0, after.0);
+        assert!((before.1 - after.1).abs() < 1e-6);
+    }
+
+    #[test]
+    fn detail_covers_visible_part_and_stays_inside_page() {
+        let doc: DocId = "d".into();
+        let r = detail_request(&doc, 0, [5000, 7000], [4000.0, 100.0], [5000.0, 900.0]);
+        let [x, y, w, h] = r.crop;
+        assert!(x <= 4000 && y <= 100 && x + w == 5000 && y + h >= 900 && y + h <= 7000);
+        assert!(whole_page_request(&doc, 0, [5000.0, 7000.0]).full[1] == 3000);
+    }
+
+    /// Кадр справжнього egui без вікна: миша над документом + події.
+    fn frame(ctx: &egui::Context, v: &mut View, cache: &mut TextureCache, events: Vec<egui::Event>) -> Vec<RenderRequest> {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 700.0))),
+            events: [vec![egui::Event::PointerMoved(pos2(500.0, 350.0))], events].concat(),
+            ..Default::default()
+        };
+        let mut wanted = Vec::new();
+        cache.begin_frame();
+        let mut output = ctx.run_ui(input, |ui| {
+            v.show(ui, &"d".into(), cache, &mut wanted);
+        });
+        output.textures_delta.clear();
+        cache.end_frame();
+        wanted
+    }
+
+    #[test]
+    fn wheel_scrolls_and_ctrl_wheel_requests_sharp_detail() {
+        let ctx = egui::Context::default();
+        let mut cache = TextureCache::new(256);
+        let mut v = View::new(vec![[600.0, 800.0]; 100].into());
+        let wheel = |y: f32, modifiers| egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: vec2(0.0, y),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers,
+        };
+        frame(&ctx, &mut v, &mut cache, vec![]);
+        let first = frame(&ctx, &mut v, &mut cache, vec![]);
+        assert!(first[0].page == 0 && first[0].is_whole_page());
+
+        for _ in 0..40 {
+            frame(&ctx, &mut v, &mut cache, vec![wheel(-3.0, egui::Modifiers::NONE)]);
+        }
+        assert!(v.current_page() >= 2, "прокручено лише до {}", v.current_page());
+
+        let (zoom, page) = (v.zoom_factor(), v.current_page());
+        let mut wanted = Vec::new();
+        for _ in 0..60 {
+            wanted = frame(&ctx, &mut v, &mut cache, vec![wheel(1.0, egui::Modifiers::CTRL)]);
+        }
+        assert!(v.zoom_factor() > zoom * 2.0, "{zoom} -> {}", v.zoom_factor());
+        assert!(v.current_page().abs_diff(page) <= 1);
+        let detail = wanted.iter().find(|r| !r.is_whole_page()).expect("на великому зумі потрібна різка ділянка");
+        assert!(detail.crop[2] < 2000 && detail.crop[3] < 2000, "{detail:?}");
+    }
+
+    #[test]
+    fn cache_respects_limit_but_keeps_visible_pages() {
+        let ctx = egui::Context::default();
+        let mut cache = TextureCache::new(32);
+        let doc: DocId = "d".into();
+        for page in 0..12 {
+            cache.begin_frame();
+            cache.touch(&doc, page);
+            let request = whole_page_request(&doc, page, [1000.0, 1500.0]);
+            cache.insert(&ctx, RenderedImage { request, rgba: vec![255; 1000 * 1500 * 4] });
+            cache.end_frame();
+        }
+        let used: usize = cache.pages.values().map(PageTextures::bytes).sum();
+        assert!(used <= 32 * 1024 * 1024 && cache.pages.contains_key(&(doc, 11)));
+    }
+}

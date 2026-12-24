@@ -1,0 +1,168 @@
+//! Мінімальні FFI-біндинги до pdfium.dll (збірка chromium/8179, заголовок fpdfview.h).
+//!
+//! PDFium не є потокобезпечним: усі виклики робить лише потік рушія (`super::Engine`).
+
+#![allow(non_snake_case)]
+
+use libloading::Library;
+use std::{
+    ffi::{c_char, c_int, c_uint, c_ulong, c_void},
+    path::Path,
+    ptr,
+};
+
+pub type Document = *mut c_void;
+pub type Page = *mut c_void;
+pub type Bitmap = *mut c_void;
+pub type Form = *mut c_void;
+
+pub const ERR_PASSWORD: c_ulong = 4;
+pub const ERR_SECURITY: c_ulong = 5;
+pub const FORM_TYPE_NONE: c_int = 0;
+pub const BITMAP_BGRX: c_int = 3;
+pub const FLAG_ANNOT: c_int = 0x01;
+/// Вихід у порядку RGBx замість BGRx.
+pub const FLAG_REVERSE_BYTE_ORDER: c_int = 0x10;
+
+#[repr(C)]
+#[derive(Default)]
+pub struct SizeF {
+    pub width: f32,
+    pub height: f32,
+}
+
+#[repr(C)]
+pub struct FileAccess {
+    pub len: c_ulong,
+    pub get_block: unsafe extern "C" fn(*mut c_void, c_ulong, *mut u8, c_ulong) -> c_int,
+    pub param: *mut c_void,
+}
+
+#[repr(C)]
+pub struct SystemTime([u16; 8]);
+
+type This = *mut FormFillInfo;
+
+/// FPDF_FORMFILLINFO версії 1 (збірка без XFA та JavaScript).
+///
+/// Модуль форм потрібен лише для малювання полів, тому обов'язкові колбеки порожні.
+#[repr(C)]
+pub struct FormFillInfo {
+    version: c_int,
+    release: *const c_void,
+    invalidate: extern "C" fn(This, Page, f64, f64, f64, f64),
+    output_selected_rect: *const c_void,
+    set_cursor: extern "C" fn(This, c_int),
+    set_timer: extern "C" fn(This, c_int, *const c_void) -> c_int,
+    kill_timer: extern "C" fn(This, c_int),
+    get_local_time: extern "C" fn(This) -> SystemTime,
+    on_change: *const c_void,
+    get_page: extern "C" fn(This, Document, c_int) -> Page,
+    get_current_page: extern "C" fn(This, Document) -> Page,
+    get_rotation: extern "C" fn(This, Page) -> c_int,
+    execute_named_action: extern "C" fn(This, *const c_char),
+    set_text_field_focus: *const c_void,
+    do_uri_action: *const c_void,
+    do_go_to_action: *const c_void,
+    js_platform: *const c_void,
+    /// Поля версії 2; PDFium їх не читає за version = 1.
+    unused: [*const c_void; 24],
+}
+
+impl FormFillInfo {
+    pub fn new() -> Self {
+        extern "C" fn invalidate(_: This, _: Page, _: f64, _: f64, _: f64, _: f64) {}
+        extern "C" fn set_cursor(_: This, _: c_int) {}
+        extern "C" fn set_timer(_: This, _: c_int, _: *const c_void) -> c_int {
+            0
+        }
+        extern "C" fn kill_timer(_: This, _: c_int) {}
+        extern "C" fn get_local_time(_: This) -> SystemTime {
+            SystemTime([0; 8])
+        }
+        extern "C" fn get_page(_: This, _: Document, _: c_int) -> Page {
+            ptr::null_mut()
+        }
+        extern "C" fn get_current_page(_: This, _: Document) -> Page {
+            ptr::null_mut()
+        }
+        extern "C" fn get_rotation(_: This, _: Page) -> c_int {
+            0
+        }
+        extern "C" fn execute_named_action(_: This, _: *const c_char) {}
+        Self {
+            version: 1,
+            release: ptr::null(),
+            invalidate,
+            output_selected_rect: ptr::null(),
+            set_cursor,
+            set_timer,
+            kill_timer,
+            get_local_time,
+            on_change: ptr::null(),
+            get_page,
+            get_current_page,
+            get_rotation,
+            execute_named_action,
+            set_text_field_focus: ptr::null(),
+            do_uri_action: ptr::null(),
+            do_go_to_action: ptr::null(),
+            js_platform: ptr::null(),
+            unused: [ptr::null(); 24],
+        }
+    }
+}
+
+macro_rules! pdfium_api {
+    ($(fn $name:ident($($arg:ty),*) $(-> $ret:ty)?;)*) => {
+        pub struct Pdfium {
+            $(pub $name: unsafe extern "C" fn($($arg),*) $(-> $ret)?,)*
+            // Вказівники дійсні, доки завантажена бібліотека.
+            _lib: Library,
+        }
+
+        impl Pdfium {
+            fn bind(lib: Library) -> Result<Self, libloading::Error> {
+                // SAFETY: сигнатури відповідають fpdfview.h.
+                unsafe {
+                    $(let $name = *lib.get::<unsafe extern "C" fn($($arg),*) $(-> $ret)?>(
+                        concat!(stringify!($name), "\0").as_bytes(),
+                    )?;)*
+                    Ok(Self { $($name,)* _lib: lib })
+                }
+            }
+        }
+    };
+}
+
+pdfium_api! {
+    fn FPDF_InitLibrary();
+    fn FPDF_GetLastError() -> c_ulong;
+    fn FPDF_LoadCustomDocument(*mut FileAccess, *const c_char) -> Document;
+    fn FPDF_CloseDocument(Document);
+    fn FPDF_GetPageCount(Document) -> c_int;
+    fn FPDF_GetPageSizeByIndexF(Document, c_int, *mut SizeF) -> c_int;
+    fn FPDF_LoadPage(Document, c_int) -> Page;
+    fn FPDF_ClosePage(Page);
+    fn FPDFBitmap_CreateEx(c_int, c_int, c_int, *mut c_void, c_int) -> Bitmap;
+    fn FPDFBitmap_FillRect(Bitmap, c_int, c_int, c_int, c_int, c_uint) -> c_int;
+    fn FPDFBitmap_Destroy(Bitmap);
+    fn FPDF_RenderPageBitmap(Bitmap, Page, c_int, c_int, c_int, c_int, c_int, c_int);
+    fn FPDF_GetFormType(Document) -> c_int;
+    fn FPDFDOC_InitFormFillEnvironment(Document, *mut FormFillInfo) -> Form;
+    fn FPDFDOC_ExitFormFillEnvironment(Form);
+    fn FORM_OnAfterLoadPage(Page, Form);
+    fn FORM_OnBeforeClosePage(Page, Form);
+    fn FPDF_FFLDraw(Form, Bitmap, Page, c_int, c_int, c_int, c_int, c_int, c_int);
+}
+
+impl Pdfium {
+    pub fn load(path: &Path) -> Result<Self, String> {
+        // SAFETY: завантажуємо лише власну pdfium.dll за абсолютним шляхом.
+        let api = unsafe { Library::new(path) }
+            .and_then(Self::bind)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        unsafe { (api.FPDF_InitLibrary)() };
+        Ok(api)
+    }
+}

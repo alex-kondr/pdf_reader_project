@@ -7,7 +7,11 @@
 use crate::{
     config::{self, Settings, WindowMode},
     ipc_server::{DocInfo, Handler, Node, now_ms},
-    pdf_engine::{DocId, Engine, EngineEvent, OpenError, PageSize, RenderRequest, RenderedImage},
+    ocr_lasso::{self, Gemini},
+    pdf_engine::{
+        DocId, Engine, EngineEvent, Extracted, OpenError, PageSize, Part, RenderRequest, RenderedImage, Source,
+        text_layer::PageText,
+    },
     viewer,
     win_pipe::BrokerLock,
 };
@@ -40,6 +44,11 @@ pub enum UiMessage {
     OpenFailed { id: DocId, error: OpenError },
     Closed(DocId),
     Rendered(RenderedImage),
+    Text { id: DocId, page: usize, text: Arc<PageText> },
+    /// Текст для буфера обміну; `token` - з `Documents::extract`.
+    Copied { token: u64, result: Result<String, String> },
+    /// Стільки сторінок із битим шрифтом лишилися нерозпізнаними.
+    Skipped { token: u64, pages: usize },
 }
 
 struct Entry {
@@ -53,6 +62,7 @@ struct Entry {
 
 pub struct Documents {
     engine: OnceLock<Engine>,
+    ocr: OnceLock<ocr_lasso::Service>,
     node: OnceLock<Arc<Node>>,
     entries: Mutex<Vec<Entry>>,
     entries_changed: Condvar,
@@ -84,6 +94,7 @@ impl Documents {
         let (tx, rx) = channel();
         let docs = Arc::new(Self {
             engine: OnceLock::new(),
+            ocr: OnceLock::new(),
             node: OnceLock::new(),
             entries: Mutex::default(),
             entries_changed: Condvar::new(),
@@ -94,7 +105,14 @@ impl Documents {
             viewport: Mutex::new(None),
         });
         let weak = Arc::downgrade(&docs);
-        let dll = config::exe_dir().unwrap_or_default().join("pdfium.dll");
+        let dir = config::exe_dir().unwrap_or_default();
+        let dll = dir.join("pdfium.dll");
+        let ocr_docs = weak.clone();
+        let _ = docs.ocr.set(ocr_lasso::Service::start(dir, move |token, result| {
+            if let Some(docs) = ocr_docs.upgrade() {
+                docs.notify(UiMessage::Copied { token, result });
+            }
+        }));
         let engine = Engine::start(dll, move |event| {
             if let Some(docs) = weak.upgrade() {
                 docs.on_engine_event(event);
@@ -197,6 +215,43 @@ impl Documents {
         self.engine().set_wanted(wanted);
     }
 
+    pub fn load_text(&self, id: &DocId, page: usize) {
+        self.engine().load_text(id.clone(), page);
+    }
+
+    /// Готує офлайн OCR заздалегідь, поки користувач ще обводить фрагмент.
+    pub fn warm_ocr(&self) {
+        if let Some(ocr) = self.ocr.get() {
+            ocr.warm();
+        }
+    }
+
+    /// Дістає текст; результат - `UiMessage::Copied` із тим самим `token`.
+    pub fn extract(&self, id: &DocId, source: Source, token: u64, ai: bool) {
+        self.engine().extract(id.clone(), source, token, ai);
+    }
+
+    fn on_extracted(&self, Extracted { token, ai, parts, skipped }: Extracted) {
+        if skipped > 0 {
+            self.notify(UiMessage::Skipped { token, pages: skipped });
+        }
+        let ocr = self.ocr.get().filter(|_| parts.iter().any(|p| matches!(p, Part::Image(_))));
+        match ocr {
+            None => {
+                let result = ocr_lasso::join(parts, |_| Err("OCR недоступний.".into()));
+                self.notify(UiMessage::Copied { token, result });
+            }
+            Some(ocr) if ai => match config::gemini_key() {
+                Some(key) => ocr.recognize_with_ai(token, parts, Gemini { key, model: Settings::load().gemini_model }),
+                None => {
+                    let text = "Для ШІ-OCR додайте ключ Gemini в «Налаштування».".to_owned();
+                    self.notify(UiMessage::Copied { token, result: Err(text) });
+                }
+            },
+            Some(ocr) => ocr.recognize(token, parts),
+        }
+    }
+
     /// Перша сторінка на екрані (`visible`) або готова у фоновій вкладці чи згорнутому вікні.
     pub fn mark_ready(&self, id: &str, visible: bool) {
         let mut entries = self.entries.lock().unwrap();
@@ -259,6 +314,8 @@ impl Documents {
                 self.notify(UiMessage::Closed(id));
             }
             EngineEvent::Rendered(image) => self.notify(UiMessage::Rendered(image)),
+            EngineEvent::Text { id, page, text } => self.notify(UiMessage::Text { id, page, text }),
+            EngineEvent::Extracted(extracted) => self.on_extracted(extracted),
         }
     }
 

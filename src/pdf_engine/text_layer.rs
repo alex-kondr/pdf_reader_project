@@ -1,0 +1,195 @@
+//! Текстовий шар сторінки: пошук символу під мишею, підсвічування, перевірка шрифтів.
+
+use std::ops::Range;
+
+/// `[x0, y0, x1, y1]` у пунктах від верхнього лівого кута показаної сторінки.
+pub type PtRect = [f32; 4];
+
+pub struct RawChar {
+    pub unicode: u32,
+    pub map_error: bool,
+    pub rect: PtRect,
+}
+
+#[derive(Default)]
+pub struct PageText {
+    chars: Vec<char>,
+    rects: Vec<PtRect>,
+    broken: Vec<bool>,
+}
+
+impl PageText {
+    pub fn new(raw: Vec<RawChar>) -> Self {
+        let mut text = Self::default();
+        let mojibake = is_mojibake(&raw);
+        for c in raw {
+            let mut char = char::from_u32(c.unicode).unwrap_or('\u{fffd}');
+            if mojibake {
+                char = cp1251(char);
+            }
+            let control = char.is_control() && !matches!(char, '\t' | '\r' | '\n' | '\u{2}');
+            let private = matches!(char, '\u{e000}'..='\u{f8ff}');
+            text.broken.push(char == '\u{fffd}' || control || private || c.map_error);
+            text.chars.push(char);
+            text.rects.push(c.rect);
+        }
+        text
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.chars.is_empty()
+    }
+
+    fn visible(&self, i: usize) -> bool {
+        let [x0, y0, x1, y1] = self.rects[i];
+        !matches!(self.chars[i], '\r' | '\n') && x1 > x0 && y1 > y0
+    }
+
+    /// Найближчий символ: спершу за рядком, потім за відстанню в рядку.
+    fn nearest(&self, [x, y]: [f32; 2]) -> Option<usize> {
+        let distance = |i: &usize| {
+            let r = self.rects[*i];
+            let dx = (r[0] - x).max(x - r[2]).max(0.0);
+            let dy = (r[1] - y).max(y - r[3]).max(0.0);
+            dy * 10.0 + dx
+        };
+        (0..self.chars.len()).filter(|i| self.visible(*i)).min_by(|a, b| distance(a).total_cmp(&distance(b)))
+    }
+
+    /// Позиція між символами, найближча до точки.
+    pub fn caret_at(&self, p: [f32; 2]) -> usize {
+        self.nearest(p).map_or(0, |i| i + usize::from(p[0] > (self.rects[i][0] + self.rects[i][2]) / 2.0))
+    }
+
+    pub fn is_over(&self, [x, y]: [f32; 2]) -> bool {
+        self.nearest([x, y]).is_some_and(|i| {
+            let r = self.rects[i];
+            x >= r[0] && x <= r[2] && y >= r[1] && y <= r[3]
+        })
+    }
+
+    pub fn word_at(&self, p: [f32; 2]) -> Range<usize> {
+        self.expand(p, |c| c.is_alphanumeric() || matches!(c, '\'' | '’' | 'ʼ' | '-' | '/'))
+    }
+
+    pub fn line_at(&self, p: [f32; 2]) -> Range<usize> {
+        self.expand(p, |c| !matches!(c, '\r' | '\n'))
+    }
+
+    fn expand(&self, p: [f32; 2], inside: impl Fn(char) -> bool) -> Range<usize> {
+        let Some(at) = self.nearest(p) else { return 0..0 };
+        let start = self.chars[..at].iter().rposition(|c| !inside(*c)).map_or(0, |i| i + 1);
+        let end = self.chars[at..].iter().position(|c| !inside(*c)).map_or(self.chars.len(), |i| at + i);
+        start..end.max(at + 1)
+    }
+
+    pub fn clamp(&self, range: Range<usize>) -> Range<usize> {
+        let end = range.end.min(self.chars.len());
+        range.start.min(end)..end
+    }
+
+    /// Прямокутники виділення: сусідні символи одного рядка злиті.
+    pub fn rects(&self, range: Range<usize>) -> Vec<PtRect> {
+        let mut out: Vec<PtRect> = Vec::new();
+        for i in self.clamp(range).filter(|i| self.visible(*i)) {
+            let r = self.rects[i];
+            if let Some(last) = out.last_mut() {
+                let height = (r[3] - r[1]).min(last[3] - last[1]);
+                let overlap = r[3].min(last[3]) - r[1].max(last[1]);
+                if overlap > height * 0.5 && r[0] >= last[0] - height && r[0] - last[2] < height * 1.5 {
+                    *last = [last[0].min(r[0]), last[1].min(r[1]), last[2].max(r[2]), last[3].max(r[3])];
+                    continue;
+                }
+            }
+            out.push(r);
+        }
+        out
+    }
+
+    pub fn text(&self, range: Range<usize>) -> String {
+        self.clamp(range).filter(|i| !self.broken[*i]).map(|i| self.chars[i]).collect()
+    }
+
+    /// Чи пошкоджена таблиця шрифту: понад п'яту частину символів прочитати не можна.
+    pub fn is_broken(&self, range: Range<usize>) -> bool {
+        let (mut total, mut bad) = (0, 0);
+        for i in self.clamp(range).filter(|i| self.broken[*i] || !self.chars[*i].is_whitespace()) {
+            total += 1;
+            bad += usize::from(self.broken[i]);
+        }
+        bad * 5 > total
+    }
+}
+
+/// Кирилиця у cp1251, яку PDF видає за Latin-1: `Äèðåêòîð` замість `Директор`.
+/// У жодній європейській мові літери з діакритикою не переважають.
+fn is_mojibake(raw: &[RawChar]) -> bool {
+    let (mut latin1, mut letters) = (0, 0);
+    for c in raw {
+        latin1 += usize::from((0xC0..=0xFF).contains(&c.unicode));
+        letters += usize::from(char::from_u32(c.unicode).is_some_and(char::is_alphabetic));
+    }
+    latin1 >= 6 && latin1 * 10 >= letters * 6
+}
+
+fn cp1251(c: char) -> char {
+    match c {
+        '\u{c0}'..='\u{ff}' => char::from_u32(c as u32 - 0xC0 + 0x410).unwrap_or(c),
+        '\u{a5}' => 'Ґ',
+        '\u{b4}' => 'ґ',
+        '\u{a8}' => 'Ё',
+        '\u{b8}' => 'ё',
+        '\u{aa}' => 'Є',
+        '\u{ba}' => 'є',
+        '\u{af}' => 'Ї',
+        '\u{bf}' => 'ї',
+        '\u{b2}' => 'І',
+        '\u{b3}' => 'і',
+        '\u{b9}' => '№',
+        _ => c,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Моноширинний текст 10 x 20 пт на символ.
+    fn page(text: &str) -> PageText {
+        let (mut x, mut y) = (0.0, 0.0);
+        PageText::new(
+            text.chars()
+                .map(|c| {
+                    let rect = [x, y, x + 10.0, y + 20.0];
+                    x += 10.0;
+                    if c == '\n' {
+                        (x, y) = (0.0, y + 30.0);
+                    }
+                    RawChar { unicode: c.into(), map_error: false, rect }
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn hit_testing_and_highlight() {
+        let p = page("Номер 157/26-Вх\nдата");
+        assert_eq!((p.caret_at([12.0, 5.0]), p.caret_at([18.0, 5.0])), (1, 2));
+        assert_eq!(p.caret_at([500.0, 40.0]), 20);
+        assert_eq!(p.text(p.word_at([75.0, 10.0])), "157/26-Вх");
+        assert_eq!(p.text(p.line_at([5.0, 35.0])), "дата");
+        assert_eq!(p.rects(3..18), vec![[30.0, 0.0, 150.0, 20.0], [0.0, 30.0, 20.0, 50.0]]);
+        assert_eq!(p.text(0..usize::MAX), "Номер 157/26-Вх\nдата");
+        assert!(PageText::default().rects(0..9).is_empty() && PageText::default().caret_at([0.0, 0.0]) == 0);
+    }
+
+    #[test]
+    fn broken_fonts_are_detected() {
+        assert!(page("\u{fffd}\u{fffd}\u{1} а").is_broken(0..9));
+        assert!(!page("\u{f0b7} пункт списку").is_broken(0..99));
+        assert!(!page("").is_broken(0..9));
+        let fixed = page("Äèðåêòîðó, ï³äïèñ ¹ 5");
+        assert_eq!(fixed.text(0..99), "Директору, підпис № 5");
+        assert_eq!(page("été déjà vu, garçon").text(0..99), "été déjà vu, garçon");
+    }
+}

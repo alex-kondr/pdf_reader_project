@@ -2,12 +2,12 @@
 Встановіть Git, Rust і Visual Studio Build Tools з компонентом «Desktop development with C++».
 Завантажте проєкт:
 
-git clone -b stage-1-viewer https://github.com/alex-kondr/pdf_reader_project.git
+git clone -b stage-2-text-ocr https://github.com/alex-kondr/pdf_reader_project.git
 Відкрийте папку в Claude Code й напишіть:
 
-Прочитай docs/STATUS.md, README.md, IMPLEMENTATION_PLAN.md і STAMP_SPEC.md та продовж з Етапу 2.
+Прочитай docs/STATUS.md, README.md, IMPLEMENTATION_PLAN.md і STAMP_SPEC.md та продовж з Етапу 3.
 Історія цієї розмови на новий пристрій може не перейти, тому все потрібне я записав у docs/STATUS.md: що зроблено, результати замірів, що ще перевірити вручну та на що зважати далі. Там є й те, що захищеними паролем PDF ви не користуєтеся.
 
 Не перенесуться лише налаштування самої програми, зокрема вибір між вкладками й окремими вікнами. Їх доведеться виставити заново.
 
-Наступний крок — етап 2: виділення й копіювання тексту та Ласо-OCR.
+Наступний крок — етап 3: панель мініатюр, редактор сторінок та MS Word.

@@ -3,13 +3,16 @@
 //! PDFium не дозволяє паралельних викликів у межах процесу, тому замість пулу потоків
 //! тут один потік із пріоритетами: спершу команди (відкрити/закрити), потім рендер.
 //! Список бажаних рендерів UI щокадру замінює повністю, тож застарілі запити
-//! після прокручування чи зуму просто не виконуються.
+//! після прокручування чи зуму просто не виконуються. Копіювання великого виділення
+//! йде по сторінці за раз, упереміш із рендером.
 
 mod ffi;
 pub mod sniffer;
+pub mod text_layer;
 
 use ffi::Pdfium;
 use sniffer::FileKind;
+use text_layer::{PageText, PtRect, RawChar};
 use std::{
     collections::{HashMap, VecDeque},
     ffi::{CString, c_int, c_ulong, c_void},
@@ -48,6 +51,45 @@ pub struct RenderedImage {
     pub rgba: Vec<u8>,
 }
 
+/// Позиція в тексті документа: сторінка та номер символу.
+pub type TextPos = (usize, usize);
+
+/// Звідки взяти текст.
+#[derive(Clone, Debug)]
+pub enum Source {
+    /// Текстовий шар; ділянки з битими шрифтами повертаються зображеннями.
+    Range { from: TextPos, to: TextPos },
+    /// Прямокутник сторінки, завжди зображення.
+    Area { page: usize, rect: PtRect },
+}
+
+/// Фрагмент сторінки для OCR, непрозорий RGBA.
+pub struct Snapshot {
+    pub size: [u32; 2],
+    pub rgba: Vec<u8>,
+    pub dpi: u32,
+}
+
+pub enum Part {
+    Text(String),
+    Image(Snapshot),
+}
+
+pub struct Extracted {
+    pub token: u64,
+    /// Розпізнавати через Gemini, а не офлайн.
+    pub ai: bool,
+    pub parts: Vec<Part>,
+    /// Сторінки з битим шрифтом понад ліміт `MAX_IMAGES`.
+    pub skipped: usize,
+}
+
+const OCR_DPI: f32 = 300.0;
+/// Для великих форматів DPI зменшується, щоб сторона не перевищила цього розміру.
+const OCR_MAX_SIDE: f32 = 5000.0;
+const OCR_PADDING: f32 = 6.0;
+const MAX_IMAGES: usize = 20;
+
 #[derive(Debug, Clone)]
 pub enum OpenError {
     /// Потрібен пароль; `wrong` - попередній не підійшов.
@@ -63,11 +105,21 @@ pub enum EngineEvent {
     /// Документ закрито, дескриптор файлу вже звільнено.
     Closed { id: DocId },
     Rendered(RenderedImage),
+    Text { id: DocId, page: usize, text: Arc<PageText> },
+    Extracted(Extracted),
 }
 
 enum Command {
     Open { id: DocId, path: PathBuf, password: Option<String> },
     Close { id: DocId },
+    Text { id: DocId, page: usize },
+    Extract(Job),
+}
+
+struct Job {
+    doc: DocId,
+    source: Source,
+    out: Extracted,
 }
 
 #[derive(Default)]
@@ -109,6 +161,17 @@ impl Engine {
         self.push(Command::Close { id });
     }
 
+    /// Текстовий шар сторінки; відповідь - `EngineEvent::Text`.
+    pub fn load_text(&self, id: DocId, page: usize) {
+        self.push(Command::Text { id, page });
+    }
+
+    /// Відповідь - `EngineEvent::Extracted` із тим самим `token`.
+    pub fn extract(&self, doc: DocId, source: Source, token: u64, ai: bool) {
+        let out = Extracted { token, ai, parts: Vec::new(), skipped: 0 };
+        self.push(Command::Extract(Job { doc, source, out }));
+    }
+
     /// Замінює чергу рендеру; перший елемент має найвищий пріоритет.
     pub fn set_wanted(&self, wanted: Vec<RenderRequest>) {
         let mut queue = self.shared.0.lock().unwrap();
@@ -122,11 +185,15 @@ impl Engine {
 enum Task {
     Command(Command),
     Render(RenderRequest),
+    Extract(Job),
 }
 
 fn run(dll: &Path, shared: &Shared, on_event: impl Fn(EngineEvent)) {
     let pdfium = Pdfium::load(dll);
     let mut docs: HashMap<DocId, OpenDocument> = HashMap::new();
+    // Нове копіювання замінює незакінчене старе.
+    let mut job: Option<Job> = None;
+    let mut job_turn = true;
 
     loop {
         let task = {
@@ -135,6 +202,13 @@ fn run(dll: &Path, shared: &Shared, on_event: impl Fn(EngineEvent)) {
                 if let Some(c) = queue.commands.pop_front() {
                     break Task::Command(c);
                 }
+                if (job_turn || queue.wanted.is_empty())
+                    && let Some(j) = job.take()
+                {
+                    job_turn = false;
+                    break Task::Extract(j);
+                }
+                job_turn = true;
                 if let Some(r) = queue.wanted.pop_front() {
                     queue.rendering = Some(r.clone());
                     break Task::Render(r);
@@ -163,6 +237,27 @@ fn run(dll: &Path, shared: &Shared, on_event: impl Fn(EngineEvent)) {
                     doc.close(api);
                 }
                 on_event(EngineEvent::Closed { id });
+            }
+            Task::Command(Command::Text { id, page }) => {
+                if let (Some(doc), Ok(api)) = (docs.get_mut(&id), &pdfium) {
+                    let text = Arc::new(doc.text(api, page));
+                    on_event(EngineEvent::Text { id, page, text });
+                }
+            }
+            Task::Command(Command::Extract(new)) => {
+                job = Some(new);
+                job_turn = true;
+            }
+            Task::Extract(mut current) => {
+                let finished = match (docs.get_mut(&current.doc), &pdfium) {
+                    (Some(doc), Ok(api)) => doc.extract_step(api, &mut current),
+                    _ => true,
+                };
+                if finished {
+                    on_event(EngineEvent::Extracted(current.out));
+                } else {
+                    job = Some(current);
+                }
             }
             Task::Render(request) => {
                 if let (Some(doc), Ok(api)) = (docs.get_mut(&request.doc), &pdfium) {
@@ -376,6 +471,111 @@ impl OpenDocument {
         Some(rgba)
     }
 
+    fn text(&mut self, api: &Pdfium, index: usize) -> PageText {
+        let Some(page) = self.page(api, index) else { return PageText::default() };
+        // Уявний «екран» зі 100 точок на пункт: PDFium сам врахує CropBox і Rotate.
+        const PRECISION: f32 = 100.0;
+        let [w, h] = self.sizes[index].map(|v| (v * PRECISION) as c_int);
+        let to_view = |x: f32, y: f32| {
+            let (mut dx, mut dy) = (0, 0);
+            unsafe { (api.FPDF_PageToDevice)(page, 0, 0, w, h, 0, x.into(), y.into(), &mut dx, &mut dy) };
+            [dx as f32 / PRECISION, dy as f32 / PRECISION]
+        };
+        // SAFETY: сторінка завантажена, текстова сторінка закривається тут же.
+        unsafe {
+            let text = (api.FPDFText_LoadPage)(page);
+            if text.is_null() {
+                return PageText::default();
+            }
+            let chars = (0..(api.FPDFText_CountChars)(text))
+                .map(|i| {
+                    let mut r = ffi::RectF::default();
+                    (api.FPDFText_GetLooseCharBox)(text, i, &mut r);
+                    let (a, b) = (to_view(r.left, r.top), to_view(r.right, r.bottom));
+                    RawChar {
+                        unicode: (api.FPDFText_GetUnicode)(text, i),
+                        map_error: (api.FPDFText_HasUnicodeMapError)(text, i) == 1,
+                        rect: [a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1])],
+                    }
+                })
+                .collect();
+            (api.FPDFText_ClosePage)(text);
+            PageText::new(chars)
+        }
+    }
+
+    /// Обробляє одну сторінку завдання. `true` - завдання виконано.
+    fn extract_step(&mut self, api: &Pdfium, job: &mut Job) -> bool {
+        match &mut job.source {
+            Source::Area { page, rect } => {
+                job.out.parts.extend(self.snapshot(api, *page, *rect).map(Part::Image));
+                true
+            }
+            Source::Range { from, to } => {
+                let page = from.0;
+                let last = page >= to.0.min(self.sizes.len() - 1);
+                let text = self.text(api, page);
+                let range = from.1..if last { to.1 } else { usize::MAX };
+                if !text.is_broken(range.clone()) {
+                    job.out.parts.push(Part::Text(text.text(range)));
+                } else if job.out.parts.iter().filter(|p| matches!(p, Part::Image(_))).count() < MAX_IMAGES {
+                    let rects = text.rects(range);
+                    job.out.parts.extend(self.snapshot_of(api, page, &rects).map(Part::Image));
+                } else {
+                    job.out.skipped += 1;
+                }
+                *from = (page + 1, 0);
+                last
+            }
+        }
+    }
+
+    fn snapshot(&mut self, api: &Pdfium, page: usize, rect: PtRect) -> Option<Snapshot> {
+        let [w, h] = *self.sizes.get(page)?;
+        let side = (rect[2] - rect[0]).max(rect[3] - rect[1]).max(1.0);
+        let scale = (OCR_DPI / 72.0).min(OCR_MAX_SIDE / side);
+        let full = [w, h].map(|v| (v * scale).round().max(1.0));
+        let lo = |v: f32| (v * scale - OCR_PADDING).floor().max(0.0) as u32;
+        let hi = |v: f32, max: f32| (v * scale + OCR_PADDING).ceil().min(max) as u32;
+        let (x, y) = (lo(rect[0]), lo(rect[1]));
+        let size = [hi(rect[2], full[0]).checked_sub(x)?, hi(rect[3], full[1]).checked_sub(y)?];
+        let request = RenderRequest {
+            doc: "".into(),
+            page,
+            full: full.map(|v| v as u32),
+            crop: [x, y, size[0], size[1]],
+        };
+        let rgba = self.render(api, &request)?;
+        Some(Snapshot { size, rgba, dpi: (scale * 72.0).round() as u32 })
+    }
+
+    /// Знімок лише вказаних рядків: усе інше в межах спільного прямокутника зафарбовано білим.
+    fn snapshot_of(&mut self, api: &Pdfium, page: usize, rects: &[PtRect]) -> Option<Snapshot> {
+        let all = rects.iter().copied().reduce(|a, b| {
+            [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
+        })?;
+        let mut image = self.snapshot(api, page, all)?;
+        let scale = image.dpi as f32 / 72.0;
+        let origin = [all[0], all[1]].map(|v| (v * scale - OCR_PADDING).floor().max(0.0));
+        let width = image.size[0] as usize;
+        let mut keep = vec![false; image.rgba.len() / 4];
+        for r in rects {
+            let span = |axis: usize, max: usize| {
+                let lo = (r[axis] * scale - origin[axis] - 2.0).max(0.0) as usize;
+                let hi = (r[axis + 2] * scale - origin[axis] + 2.0).max(0.0) as usize;
+                lo.min(max)..hi.min(max)
+            };
+            let columns = span(0, width);
+            for y in span(1, image.size[1] as usize) {
+                keep[y * width + columns.start..y * width + columns.end].fill(true);
+            }
+        }
+        for (pixel, _) in image.rgba.as_chunks_mut::<4>().0.iter_mut().zip(keep).filter(|(_, k)| !k) {
+            pixel.fill(255);
+        }
+        Some(image)
+    }
+
     fn close(mut self, api: &Pdfium) {
         for (_, page) in std::mem::take(&mut self.pages) {
             self.close_page(api, page);
@@ -396,14 +596,18 @@ impl OpenDocument {
     }
 }
 
+/// PDFium один на процес, а тести виконуються паралельно.
+#[cfg(test)]
+pub static PDFIUM_TESTS: Mutex<()> = Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     /// Зашифрований (AES-256) документ: поле форми на 1-й сторінці, 2-га повернута на 90°.
-    /// PDFium однопотоковий, тому все в одному тесті.
     #[test]
     fn password_form_fields_and_crop() {
+        let _guard = PDFIUM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let api = Pdfium::load(&root.join("libs/pdfium.dll")).unwrap();
         let path = root.join("tests/fixtures/locked_form.pdf");
@@ -430,6 +634,41 @@ mod tests {
             crop[y * 220 * 4..(y + 1) * 220 * 4] == whole[at..at + 220 * 4]
         });
         assert!(same);
+        doc.close(&api);
+    }
+
+    #[test]
+    fn text_layer_positions_and_broken_fonts() {
+        let _guard = PDFIUM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let api = Pdfium::load(&root.join("libs/pdfium.dll")).unwrap();
+        let mut doc = OpenDocument::open(&api, &root.join("tests/fixtures/text_and_scan.pdf"), None).ok().unwrap();
+        let mut extract = |source| {
+            let out = Extracted { token: 0, ai: false, parts: Vec::new(), skipped: 0 };
+            let mut job = Job { doc: "d".into(), source, out };
+            while !doc.extract_step(&api, &mut job) {}
+            job.out.parts
+        };
+        // Сторінка 1: кирилиця, збережена як Latin-1, відновлюється без OCR.
+        let parts = extract(Source::Range { from: (0, 0), to: (0, usize::MAX) });
+        let [Part::Text(text)] = &parts[..] else { panic!("очікувався текст") };
+        assert_eq!(crate::text_clean::clean(text), "Директору підприємства\nЗаява № 15");
+
+        // Увесь документ: текст, знімок битої сторінки, порожній текст скану.
+        let parts = extract(Source::Range { from: (0, 0), to: (2, usize::MAX) });
+        assert!(matches!(&parts[..], [Part::Text(_), Part::Image(_), Part::Text(t)] if t.is_empty()));
+
+        // Рядок з базовою лінією y = 740 пт лежить за ~102 пт від верху, починаючи з x = 60.
+        let first = doc.text(&api, 0);
+        let r = first.rects(0..5)[0];
+        assert!((r[0] - 60.0).abs() < 3.0 && r[1] < 100.0 && r[3] > 100.0 && r[3] < 112.0, "{r:?}");
+        // Сторінка 2 альбомна через /Rotate 90; на екрані текст рівний, перший рядок на 100 пт від верху.
+        let second = doc.text(&api, 1);
+        assert!(second.is_broken(0..usize::MAX));
+        let rects = second.rects(0..usize::MAX);
+        let [a, b] = rects[..] else { panic!("{rects:?}") };
+        assert!((a[0] - 60.0).abs() < 3.0 && a[2] > 300.0 && a[1] < 100.0 && a[3] > 100.0 && a[3] < 112.0, "{a:?}");
+        assert!(b[1] > a[1] + 30.0, "{b:?}");
         doc.close(&api);
     }
 }

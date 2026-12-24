@@ -14,6 +14,7 @@ use std::{
 pub type Document = *mut c_void;
 pub type Page = *mut c_void;
 pub type Bitmap = *mut c_void;
+pub type TextPage = *mut c_void;
 pub type Form = *mut c_void;
 
 pub const ERR_PASSWORD: c_ulong = 4;
@@ -29,6 +30,16 @@ pub const FLAG_REVERSE_BYTE_ORDER: c_int = 0x10;
 pub struct SizeF {
     pub width: f32,
     pub height: f32,
+}
+
+/// FS_RECTF: координати сторінки, вісь Y знизу вгору.
+#[repr(C)]
+#[derive(Default)]
+pub struct RectF {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
 }
 
 #[repr(C)]
@@ -154,6 +165,13 @@ pdfium_api! {
     fn FORM_OnAfterLoadPage(Page, Form);
     fn FORM_OnBeforeClosePage(Page, Form);
     fn FPDF_FFLDraw(Form, Bitmap, Page, c_int, c_int, c_int, c_int, c_int, c_int);
+    fn FPDF_PageToDevice(Page, c_int, c_int, c_int, c_int, c_int, f64, f64, *mut c_int, *mut c_int) -> c_int;
+    fn FPDFText_LoadPage(Page) -> TextPage;
+    fn FPDFText_ClosePage(TextPage);
+    fn FPDFText_CountChars(TextPage) -> c_int;
+    fn FPDFText_GetUnicode(TextPage, c_int) -> c_uint;
+    fn FPDFText_HasUnicodeMapError(TextPage, c_int) -> c_int;
+    fn FPDFText_GetLooseCharBox(TextPage, c_int, *mut RectF) -> c_int;
 }
 
 impl Pdfium {

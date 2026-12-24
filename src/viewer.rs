@@ -1,6 +1,9 @@
 //! Область перегляду: безперервна стрічка сторінок, зум, прокручування, кеш текстур.
 
-use crate::pdf_engine::{DocId, PageSize, RenderRequest, RenderedImage};
+use crate::{
+    pdf_engine::{DocId, PageSize, RenderRequest, RenderedImage, text_layer::PtRect},
+    selection::{Lasso, Place, Selection, Unit},
+};
 use eframe::egui::{
     self, Color32, ColorImage, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, pos2,
     vec2,
@@ -80,6 +83,22 @@ struct Vec2F64 {
     y: f64,
 }
 
+/// Що документ просить зробити після кадру.
+#[derive(Debug, PartialEq)]
+pub enum Action {
+    LoadText(usize),
+    LassoStarted,
+    Lasso { page: usize, rect: PtRect, ai: bool },
+    /// Користувач намагався виділити текст на сторінці без текстового шару.
+    NoText,
+}
+
+#[derive(Clone, Copy)]
+enum Drag {
+    Select { from: Place, unit: Unit },
+    Lasso(Lasso),
+}
+
 pub struct View {
     layout: Layout,
     pub zoom: Zoom,
@@ -87,6 +106,9 @@ pub struct View {
     scale: f64,
     scroll: Vec2F64,
     viewport: Vec2F64,
+    pub selection: Selection,
+    drag: Option<Drag>,
+    pub actions: Vec<Action>,
 }
 
 impl View {
@@ -97,6 +119,9 @@ impl View {
             scale: 0.0,
             scroll: Vec2F64::default(),
             viewport: Vec2F64::default(),
+            selection: Selection::default(),
+            drag: None,
+            actions: Vec::new(),
         }
     }
 
@@ -177,9 +202,112 @@ impl View {
         self.scroll.y = self.scroll.y.clamp(0.0, (total.y - self.viewport.y).max(0.0));
     }
 
+    /// Лівий край сторінки відносно області перегляду.
+    fn page_left(&self, page: usize) -> f64 {
+        let center = self.viewport.x.max(self.layout.total(self.scale).x) / 2.0 - self.scroll.x;
+        center - f64::from(self.layout.sizes[page][0]) * self.scale / 2.0
+    }
+
+    /// Точка екрана в координатах найближчої сторінки (або заданої).
+    fn locate(&self, area: Rect, p: Pos2, page: Option<usize>) -> Place {
+        let y = f64::from(p.y - area.min.y) + self.scroll.y;
+        let page = page.unwrap_or_else(|| self.layout.page_at(y, self.scale));
+        let x = f64::from(p.x - area.min.x) - self.page_left(page);
+        Place { page, at: [(x / self.scale) as f32, ((y - self.layout.top(page, self.scale)) / self.scale) as f32] }
+    }
+
+    pub fn cancel_lasso(&mut self) -> bool {
+        let active = matches!(self.drag, Some(Drag::Lasso(_)));
+        if active {
+            self.drag = None;
+        }
+        active
+    }
+
+    /// Виділення тексту (ліва кнопка) і ласо (права, Shift/Alt + ліва або ліва з увімкненим інструментом).
+    fn select_with_mouse(&mut self, ui: &Ui, area: Rect, response: &egui::Response, lasso_tool: bool, panning: bool) {
+        let (pointer, origin, modifiers) =
+            ui.input(|i| (i.pointer.interact_pos(), i.pointer.press_origin(), i.modifiers));
+        if response.drag_started()
+            && let Some(origin) = origin
+        {
+            let from = self.locate(area, origin, None);
+            let left = response.drag_started_by(egui::PointerButton::Primary) && !panning;
+            let right = response.drag_started_by(egui::PointerButton::Secondary);
+            if right || (left && (lasso_tool || modifiers.shift || modifiers.alt)) {
+                self.drag = Some(Drag::Lasso(Lasso { from, to: from.at, ai: modifiers.alt }));
+                self.selection.clear();
+                self.actions.push(Action::LassoStarted);
+            } else if left {
+                self.drag = Some(Drag::Select { from, unit: Unit::Char });
+            }
+        }
+        if let (Some(p), true) = (pointer, response.dragged() || response.drag_stopped()) {
+            match self.drag {
+                Some(Drag::Select { from, unit }) => {
+                    // За краєм області документ прокручується сам.
+                    let beyond = (p.y - area.max.y).max(0.0) + (p.y - area.min.y).min(0.0);
+                    if beyond != 0.0 && response.dragged() {
+                        self.scroll_by(0.0, f64::from(beyond * 0.3));
+                        ui.ctx().request_repaint();
+                    }
+                    let to = self.locate(area, p, None);
+                    self.selection.select(from, to, unit);
+                }
+                Some(Drag::Lasso(lasso)) => {
+                    let to = self.locate(area, p, Some(lasso.from.page)).at;
+                    self.drag = Some(Drag::Lasso(Lasso { to, ..lasso }));
+                }
+                None => {}
+            }
+        }
+        if response.drag_stopped() {
+            match self.drag.take() {
+                Some(Drag::Lasso(lasso)) => {
+                    let page = lasso.from.page;
+                    if let Some(rect) = lasso.rect(self.page_size(page)) {
+                        self.actions.push(Action::Lasso { page, rect, ai: lasso.ai });
+                    }
+                }
+                Some(Drag::Select { from, .. }) if self.selection.text(from.page).is_some_and(|t| t.is_empty()) => {
+                    self.actions.push(Action::NoText);
+                }
+                _ => {}
+            }
+        } else if self.drag.is_none()
+            && response.clicked()
+            && let Some(p) = pointer
+        {
+            let at = self.locate(area, p, None);
+            if response.triple_clicked() {
+                self.selection.select(at, at, Unit::Line);
+            } else if response.double_clicked() {
+                self.selection.select(at, at, Unit::Word);
+            } else {
+                self.selection.clear();
+            }
+        }
+        for page in self.selection.pending_pages() {
+            self.request_text(page);
+        }
+    }
+
+    fn request_text(&mut self, page: usize) {
+        if self.selection.need_text(page) {
+            self.actions.push(Action::LoadText(page));
+        }
+    }
+
     /// Малює документ. Додає у `wanted` потрібні рендери (спершу видиме).
     /// Повертає `true`, якщо намальовано справжнє зображення першої сторінки.
-    pub fn show(&mut self, ui: &mut Ui, doc: &DocId, cache: &mut TextureCache, wanted: &mut Vec<RenderRequest>) -> bool {
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        doc: &DocId,
+        cache: &mut TextureCache,
+        wanted: &mut Vec<RenderRequest>,
+        lasso_tool: bool,
+    ) -> bool {
         let outer = ui.available_rect_before_wrap();
         let area = Rect::from_min_max(outer.min, outer.max - vec2(BAR, BAR));
         let response = ui.interact(area, ui.scope_id().with("pages"), Sense::click_and_drag());
@@ -196,7 +324,7 @@ impl View {
                 self.scroll_by(-f64::from(scroll.x), -f64::from(scroll.y));
             }
         }
-        // Ліва кнопка без пробілу зарезервована під виділення тексту.
+        // Ліва кнопка без пробілу виділяє текст.
         let space = ui.input(|i| i.key_down(egui::Key::Space)) && !ui.ctx().egui_wants_keyboard_input();
         if response.dragged_by(egui::PointerButton::Middle) || (space && response.dragged()) {
             let d = response.drag_delta();
@@ -209,12 +337,22 @@ impl View {
         let target = self.target_scale();
         self.apply_scale(target, anchor);
         self.clamp_scroll();
+        self.select_with_mouse(ui, area, &response, lasso_tool, space);
+        self.clamp_scroll();
         self.scrollbars(ui, outer, area);
+        let hovered = hover.map(|p| self.locate(area, p, None));
+        if !space && hover.is_some() && !response.dragged_by(egui::PointerButton::Middle) {
+            if lasso_tool || matches!(self.drag, Some(Drag::Lasso(_))) {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+            } else if matches!(self.drag, Some(Drag::Select { .. }))
+                || hovered.is_some_and(|h| self.selection.text(h.page).is_some_and(|t| t.is_over(h.at)))
+            {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+            }
+        }
 
         let painter = ui.painter_at(area);
         let ppp = f64::from(ui.ctx().pixels_per_point());
-        let total = self.layout.total(self.scale);
-        let left = (self.viewport.x.max(total.x)) / 2.0 - self.scroll.x;
         let first = self.layout.page_at(self.scroll.y, self.scale);
         let mut last = first;
         let mut details = Vec::new();
@@ -231,7 +369,7 @@ impl View {
             // Прив'язка до фізичних пікселів, щоб текст не розмивався.
             let snap = |v: f64| (v * ppp).round() / ppp;
             let min = pos2(
-                snap(f64::from(area.min.x) + left - w / 2.0) as f32,
+                snap(f64::from(area.min.x) + self.page_left(page)) as f32,
                 snap(f64::from(area.min.y) + top) as f32,
             );
             let full = [(w * ppp).round().max(1.0), (h * ppp).round().max(1.0)];
@@ -243,6 +381,10 @@ impl View {
             if let Some(t) = &textures.whole {
                 painter.image(t.handle.id(), rect, UNIT_UV, Color32::WHITE);
                 painted_first |= page == 0;
+                // Текст запитуємо лише після картинки, щоб не затримувати показ.
+                if hovered.is_some_and(|h| h.page == page) || self.selection.on_page(page).is_some() {
+                    self.request_text(page);
+                }
             }
             let sharp = textures.whole.as_ref().is_some_and(|t| t.request == whole);
 
@@ -267,6 +409,23 @@ impl View {
             }
             if !sharp {
                 wanted.push(whole);
+            }
+            let to_screen = |r: PtRect| {
+                let v = r.map(|v| (f64::from(v) * self.scale) as f32);
+                Rect::from_min_max(rect.min + vec2(v[0], v[1]), rect.min + vec2(v[2], v[3]))
+            };
+            if let (Some(range), Some(text)) = (self.selection.on_page(page), self.selection.text(page)) {
+                for r in text.rects(range) {
+                    painter.rect_filled(to_screen(r), 0.0, Color32::from_rgba_unmultiplied(30, 110, 255, 80));
+                }
+            }
+            if let Some(Drag::Lasso(lasso)) = &self.drag
+                && lasso.from.page == page
+                && let Some(r) = lasso.rect(self.layout.sizes[page])
+            {
+                let color = if lasso.ai { Color32::from_rgb(150, 70, 220) } else { Color32::from_rgb(20, 110, 230) };
+                painter.rect_filled(to_screen(r), 0.0, color.gamma_multiply(0.12));
+                painter.rect_stroke(to_screen(r), 0.0, Stroke::new(1.5, color), StrokeKind::Inside);
             }
             painter.rect_stroke(rect, 0.0, Stroke::new(1.0, Color32::from_black_alpha(60)), StrokeKind::Outside);
         }
@@ -501,7 +660,7 @@ mod tests {
         let mut wanted = Vec::new();
         cache.begin_frame();
         let mut output = ctx.run_ui(input, |ui| {
-            v.show(ui, &"d".into(), cache, &mut wanted);
+            v.show(ui, &"d".into(), cache, &mut wanted, false);
         });
         output.textures_delta.clear();
         cache.end_frame();
@@ -538,6 +697,65 @@ mod tests {
         assert!(v.current_page().abs_diff(page) <= 1);
         let detail = wanted.iter().find(|r| !r.is_whole_page()).expect("на великому зумі потрібна різка ділянка");
         assert!(detail.crop[2] < 2000 && detail.crop[3] < 2000, "{detail:?}");
+    }
+
+    #[test]
+    fn mouse_selects_text_and_draws_lasso() {
+        use crate::pdf_engine::text_layer::{PageText, RawChar};
+        let ctx = egui::Context::default();
+        let mut cache = TextureCache::new(256);
+        let mut v = View::new(vec![[600.0, 800.0]; 3].into());
+        frame(&ctx, &mut v, &mut cache, vec![]);
+        // Рядок з 10 символів по 20 пт від точки (100, 100) сторінки.
+        let chars = (0..10).map(|i| RawChar {
+            unicode: 'а' as u32 + i,
+            map_error: false,
+            rect: [100.0 + i as f32 * 20.0, 100.0, 120.0 + i as f32 * 20.0, 120.0],
+        });
+        v.selection.set_text(0, std::sync::Arc::new(PageText::new(chars.collect())));
+
+        let scale = v.scale;
+        let left = v.page_left(0);
+        let screen = |x: f64, y: f64| pos2((left + x * scale) as f32, (GAP + y * scale) as f32);
+        let mut drag = |v: &mut View, button, modifiers, a: Pos2, b: Pos2| {
+            let press = |pos, pressed| egui::Event::PointerButton { pos, button, pressed, modifiers };
+            let mut step = |events: Vec<egui::Event>| {
+                let mut wanted = Vec::new();
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 700.0))),
+                    events: [vec![egui::Event::ModifiersChanged(modifiers)], events].concat(),
+                    ..Default::default()
+                };
+                cache.begin_frame();
+                let _ = ctx.run_ui(input, |ui| {
+                    v.show(ui, &"d".into(), &mut cache, &mut wanted, false);
+                });
+            };
+            step(vec![egui::Event::PointerMoved(a)]);
+            step(vec![press(a, true)]);
+            step(vec![egui::Event::PointerMoved(a.lerp(b, 0.5))]);
+            step(vec![egui::Event::PointerMoved(b)]);
+            step(vec![press(b, false)]);
+            std::mem::take(&mut v.actions)
+        };
+
+        let (a, b) = (screen(141.0, 110.0), screen(239.0, 112.0));
+        drag(&mut v, egui::PointerButton::Primary, egui::Modifiers::NONE, a, b);
+        assert_eq!(v.selection.range(), Some(((0, 2), (0, 7))));
+
+        for (button, modifiers, ai) in [
+            (egui::PointerButton::Secondary, egui::Modifiers::NONE, false),
+            (egui::PointerButton::Primary, egui::Modifiers::SHIFT, false),
+            (egui::PointerButton::Primary, egui::Modifiers::ALT, true),
+        ] {
+            let actions = drag(&mut v, button, modifiers, screen(300.0, 200.0), screen(50.0, 90.0));
+            assert_eq!(actions[0], Action::LassoStarted);
+            let Action::Lasso { page: 0, rect, ai: got } = actions[1] else { panic!("{actions:?}") };
+            assert_eq!(got, ai);
+            let expected = [50.0, 90.0, 300.0, 200.0];
+            assert!(rect.iter().zip(expected).all(|(a, b)| (a - b).abs() < 0.1), "{rect:?}");
+            assert_eq!(v.selection.range(), None);
+        }
     }
 
     #[test]

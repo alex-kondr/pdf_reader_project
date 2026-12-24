@@ -5,7 +5,10 @@ mod branding;
 mod config;
 mod documents;
 mod ipc_server;
+mod ocr_lasso;
 mod pdf_engine;
+mod selection;
+mod text_clean;
 mod viewer;
 mod win_pipe;
 

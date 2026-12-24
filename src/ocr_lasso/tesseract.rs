@@ -1,0 +1,181 @@
+//! Офлайн OCR: Tesseract 5.2 (C API) з моделями `ukr+eng`.
+//!
+//! Windows.Media.Ocr не має української мови взагалі, тому рушій вбудовано.
+
+#![allow(non_snake_case)]
+
+use super::Gray;
+use libloading::Library;
+use std::{
+    ffi::{CStr, c_char, c_int, c_void},
+    path::Path,
+    thread,
+};
+
+type Api = *mut c_void;
+
+const OEM_LSTM_ONLY: c_int = 1;
+const PSM_SINGLE_BLOCK: c_int = 6;
+/// Стільки частин великого фрагмента розпізнається одночасно.
+const WORKERS: usize = 3;
+/// Менші частини не варті поділу (близько двох рядків тексту на 300 DPI).
+const MIN_PART: usize = 120;
+
+pub struct Tesseract {
+    set_image: unsafe extern "C" fn(Api, *const u8, c_int, c_int, c_int, c_int),
+    set_dpi: unsafe extern "C" fn(Api, c_int),
+    get_text: unsafe extern "C" fn(Api) -> *mut c_char,
+    free_text: unsafe extern "C" fn(*const c_char),
+    delete: unsafe extern "C" fn(Api),
+    workers: Vec<Worker>,
+    // Порядок важливий: tesseract50.dll залежить від leptonica.
+    _tesseract: Library,
+    _leptonica: Library,
+}
+
+struct Worker(Api);
+// SAFETY: кожен екземпляр API незалежний, а `&mut Worker` не дає двом потокам узяти один.
+unsafe impl Send for Worker {}
+
+impl Tesseract {
+    /// `dir` містить DLL і папку `tessdata`.
+    pub fn load(dir: &Path) -> Result<Self, String> {
+        let library = |name: &str| {
+            // SAFETY: завантажуємо лише власні бібліотеки за абсолютним шляхом.
+            unsafe { Library::new(dir.join(name)) }.map_err(|e| format!("Не вдалося завантажити {name}: {e}"))
+        };
+        let leptonica = library("leptonica-1.82.0.dll")?;
+        let tesseract = library("tesseract50.dll")?;
+        // Tesseract відкриває моделі через fopen і не розуміє кирилиці у шляху,
+        // тому шлях відносний. Решта програми користується лише абсолютними.
+        std::env::set_current_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+
+        // SAFETY: сигнатури відповідають tesseract/capi.h версії 5.2.
+        unsafe {
+            let bind = |e: libloading::Error| format!("tesseract50.dll: {e}");
+            let create = *tesseract.get::<unsafe extern "C" fn() -> Api>(b"TessBaseAPICreate\0").map_err(bind)?;
+            let init = *tesseract
+                .get::<unsafe extern "C" fn(Api, *const c_char, *const c_char, c_int) -> c_int>(
+                    b"TessBaseAPIInit2\0",
+                )
+                .map_err(bind)?;
+            let set_mode = *tesseract
+                .get::<unsafe extern "C" fn(Api, c_int)>(b"TessBaseAPISetPageSegMode\0")
+                .map_err(bind)?;
+            let mut this = Self {
+                set_image: *tesseract.get(b"TessBaseAPISetImage\0").map_err(bind)?,
+                set_dpi: *tesseract.get(b"TessBaseAPISetSourceResolution\0").map_err(bind)?,
+                get_text: *tesseract.get(b"TessBaseAPIGetUTF8Text\0").map_err(bind)?,
+                free_text: *tesseract.get(b"TessDeleteText\0").map_err(bind)?,
+                delete: *tesseract.get(b"TessBaseAPIDelete\0").map_err(bind)?,
+                workers: Vec::new(),
+                _tesseract: tesseract,
+                _leptonica: leptonica,
+            };
+            for _ in 0..WORKERS {
+                let api = create();
+                this.workers.push(Worker(api));
+                if init(api, c"tessdata".as_ptr(), c"ukr+eng".as_ptr(), OEM_LSTM_ONLY) != 0 {
+                    return Err("Не вдалося прочитати моделі OCR з папки tessdata.".into());
+                }
+                set_mode(api, PSM_SINGLE_BLOCK);
+            }
+            Ok(this)
+        }
+    }
+
+    pub fn recognize(&mut self, image: &Gray) -> Result<String, String> {
+        let parts = split_rows(image, self.workers.len());
+        let (set_image, set_dpi, get_text, free_text) = (self.set_image, self.set_dpi, self.get_text, self.free_text);
+        let texts: Vec<Option<String>> = thread::scope(|scope| {
+            let running: Vec<_> = self
+                .workers
+                .iter_mut()
+                .zip(parts)
+                .map(|(worker, rows)| {
+                    scope.spawn(move || {
+                        let worker = worker;
+                        let (w, h) = (image.width, rows.len());
+                        let pixels = &image.pixels[rows.start * w..rows.end * w];
+                        // SAFETY: розміри відповідають буферу; Tesseract копіює його в SetImage.
+                        unsafe {
+                            set_image(worker.0, pixels.as_ptr(), w as c_int, h as c_int, 1, w as c_int);
+                            set_dpi(worker.0, image.dpi as c_int);
+                            let raw = get_text(worker.0);
+                            if raw.is_null() {
+                                return None;
+                            }
+                            let text = CStr::from_ptr(raw).to_string_lossy().into_owned();
+                            free_text(raw);
+                            Some(text)
+                        }
+                    })
+                })
+                .collect();
+            running.into_iter().map(|t| t.join().ok().flatten()).collect()
+        });
+        let texts: Option<Vec<String>> = texts.into_iter().collect();
+        texts.map(|t| t.concat()).ok_or_else(|| "Рушій OCR не зміг обробити фрагмент.".into())
+    }
+}
+
+impl Drop for Tesseract {
+    fn drop(&mut self) {
+        for worker in &self.workers {
+            // SAFETY: створено в `load`, більше ніде не використовується.
+            unsafe { (self.delete)(worker.0) };
+        }
+    }
+}
+
+/// Ділить зображення на приблизно рівні частини лише по порожніх рядках пікселів,
+/// щоб не розрізати текст. Якщо таких немає (перекошений скан), частина одна.
+fn split_rows(image: &Gray, max_parts: usize) -> Vec<std::ops::Range<usize>> {
+    let height = image.height;
+    let count = (height / MIN_PART).clamp(1, max_parts);
+    let blank: Vec<bool> = image
+        .pixels
+        .chunks_exact(image.width.max(1))
+        .map(|row| {
+            let (lo, hi) = row.iter().fold((255u8, 0u8), |(lo, hi), p| (lo.min(*p), hi.max(*p)));
+            hi - lo < 60
+        })
+        .collect();
+    let mut cuts = vec![0];
+    for i in 1..count {
+        let ideal = height * i / count;
+        let reach = height / count / 3;
+        // Середина найближчого порожнього проміжку.
+        let near = (0..reach).flat_map(|d| [ideal - d, ideal + d]).find(|y| blank[*y]);
+        if let Some(y) = near {
+            let top = (0..y).rev().take_while(|y| blank[*y]).last().unwrap_or(y);
+            let bottom = (y..height).take_while(|y| blank[*y]).last().unwrap_or(y);
+            let cut = usize::midpoint(top, bottom);
+            if cut > cuts[cuts.len() - 1] && cut < height {
+                cuts.push(cut);
+            }
+        }
+    }
+    cuts.push(height);
+    cuts.windows(2).map(|w| w[0]..w[1]).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_only_between_lines() {
+        // Рядки тексту по 40 пікселів через 20 порожніх.
+        let (width, height) = (100, 900);
+        let ink = |y: usize| y % 60 < 40;
+        let pixels = (0..width * height).map(|i| if ink(i / width) && i % 7 == 0 { 0 } else { 255 }).collect();
+        let parts = split_rows(&Gray { width, height, dpi: 300, pixels }, 3);
+        assert_eq!(parts.len(), 3);
+        assert!(parts[0].start == 0 && parts[2].end == height);
+        assert!(parts.windows(2).all(|p| p[0].end == p[1].start && !ink(p[0].end)), "{parts:?}");
+
+        let solid = Gray { width, height, dpi: 300, pixels: [0, 255].repeat(width * height / 2) };
+        assert_eq!(split_rows(&solid, 3), vec![0..height]);
+    }
+}

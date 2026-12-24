@@ -28,6 +28,8 @@ pub struct Settings {
     pub window_mode: WindowMode,
     pub pipe_name: String,
     pub texture_cache_mb: usize,
+    /// Модель для ШІ-OCR. Псевдонім `latest` переживає вимкнення старих версій.
+    pub gemini_model: String,
     pub window: WindowGeometry,
 }
 
@@ -37,6 +39,7 @@ impl Default for Settings {
             window_mode: WindowMode::Tabs,
             pipe_name: branding::DEFAULT_PIPE_NAME.into(),
             texture_cache_mb: 256,
+            gemini_model: "gemini-flash-latest".into(),
             window: WindowGeometry { width: 1200.0, height: 860.0, maximized: false },
         }
     }
@@ -53,6 +56,44 @@ pub fn user_dir() -> PathBuf {
         return dir.join("user_data");
     }
     env::var_os("APPDATA").map_or_else(env::temp_dir, PathBuf::from).join(branding::APP_DATA_DIR)
+}
+
+const GEMINI_KEY: &str = "GEMINI_API_KEY";
+
+/// Ключ Gemini з `.env` у директорії користувача.
+pub fn gemini_key() -> Option<String> {
+    read_env(&fs::read_to_string(user_dir().join(".env")).ok()?, GEMINI_KEY)
+}
+
+pub fn save_gemini_key(key: &str) -> io::Result<()> {
+    let dir = user_dir();
+    fs::create_dir_all(&dir)?;
+    let path = dir.join(".env");
+    let old = match fs::read_to_string(&path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        other => other.unwrap_or_default(),
+    };
+    fs::write(path, write_env(&old, GEMINI_KEY, key.trim()))
+}
+
+fn env_value<'a>(line: &'a str, name: &str) -> Option<&'a str> {
+    Some(line.trim().strip_prefix(name)?.trim_start().strip_prefix('=')?.trim())
+}
+
+fn read_env(text: &str, name: &str) -> Option<String> {
+    let value = text.trim_start_matches('\u{feff}').lines().find_map(|l| env_value(l, name))?;
+    let value = value.trim_matches(['"', '\'']);
+    (!value.is_empty()).then(|| value.to_owned())
+}
+
+/// Замінює лише один ключ, решту рядків лишає як є.
+fn write_env(text: &str, name: &str, value: &str) -> String {
+    let mut out: String =
+        text.lines().filter(|l| env_value(l, name).is_none()).flat_map(|l| [l, "\n"]).collect();
+    if !value.is_empty() {
+        out += &format!("{name}={value}\n");
+    }
+    out
 }
 
 pub fn exe_dir() -> Option<PathBuf> {
@@ -111,6 +152,15 @@ mod tests {
         let s = Settings::load_from(&dir);
         assert_eq!((s.window_mode, s.pipe_name.as_str(), s.texture_cache_mb), (WindowMode::SeparateWindows, "X", 256));
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn env_file_keeps_other_keys() {
+        let text = write_env("A=1\nGEMINI_API_KEY = \"old\"\nB=2\n", GEMINI_KEY, "new");
+        assert_eq!(text, "A=1\nB=2\nGEMINI_API_KEY=new\n");
+        assert_eq!(read_env(&text, GEMINI_KEY).as_deref(), Some("new"));
+        assert_eq!(read_env("GEMINI_API_KEY = \"x y\"", GEMINI_KEY).as_deref(), Some("x y"));
+        assert_eq!(read_env(&write_env(&text, GEMINI_KEY, ""), GEMINI_KEY), None);
     }
 
     #[test]

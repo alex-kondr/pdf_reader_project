@@ -1,4 +1,7 @@
-use std::{env, fs, path::PathBuf};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+};
 
 const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
@@ -21,20 +24,30 @@ const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed=libs/pdfium.dll");
+    println!("cargo:rerun-if-changed=libs");
 
     winresource::WindowsResource::new()
         .set_manifest(MANIFEST)
         .compile()
         .expect("не вдалося вбудувати ресурси Windows (потрібен Windows SDK)");
 
-    // OUT_DIR = target/<profile>/build/<pkg>/out -> кладемо DLL поруч із .exe
+    // Глибина OUT_DIR залежить від версії Cargo (`<profile>/build/<pkg>-<hash>/out` або
+    // `<profile>/build/<pkg>/<hash>/out`), тому шукаємо саму папку `build`.
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
-    let profile_dir = out.ancestors().nth(3).unwrap();
-    let dst = profile_dir.join("pdfium.dll");
-    let same = matches!((fs::metadata("libs/pdfium.dll"), fs::metadata(&dst)),
-        (Ok(a), Ok(b)) if a.len() == b.len());
-    if !same {
-        fs::copy("libs/pdfium.dll", &dst).expect("не вдалося скопіювати libs/pdfium.dll");
+    let build_dir = out.ancestors().skip(1).find(|p| p.file_name().is_some_and(|n| n == "build"));
+    let profile_dir = build_dir.and_then(Path::parent).expect("неочікувана структура OUT_DIR");
+    fs::create_dir_all(profile_dir.join("tessdata")).unwrap();
+    for name in [
+        "pdfium.dll",
+        "tesseract50.dll",
+        "leptonica-1.82.0.dll",
+        "tessdata/ukr.traineddata",
+        "tessdata/eng.traineddata",
+    ] {
+        let (src, dst) = (Path::new("libs").join(name), profile_dir.join(name));
+        let same = matches!((fs::metadata(&src), fs::metadata(&dst)), (Ok(a), Ok(b)) if a.len() == b.len());
+        if !same {
+            fs::copy(&src, &dst).unwrap_or_else(|e| panic!("не вдалося скопіювати {}: {e}", src.display()));
+        }
     }
 }

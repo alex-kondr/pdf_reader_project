@@ -2,10 +2,10 @@
 
 use crate::{
     branding,
-    config::{Settings, WindowGeometry, WindowMode},
+    config::{self, Settings, WindowGeometry, WindowMode},
     documents::{Documents, UiMessage, is_a6, spawn_window},
-    pdf_engine::{DocId, OpenError, RenderRequest, sniffer::FileKind},
-    viewer::{self, TextureCache, View, Zoom},
+    pdf_engine::{DocId, OpenError, RenderRequest, Source, sniffer::FileKind},
+    viewer::{self, Action, TextureCache, View, Zoom},
 };
 use eframe::egui::{self, Align, Color32, Key, KeyboardShortcut, Layout, Modifiers, RichText, Ui, ViewportCommand};
 use std::{
@@ -17,7 +17,7 @@ enum TabState {
     Loading,
     Password { input: String, wrong: bool, focus: bool },
     Failed(String),
-    Open(View),
+    Open(Box<View>),
 }
 
 struct Tab {
@@ -36,6 +36,25 @@ impl Tab {
     }
 }
 
+enum ToastState {
+    /// Копіювання або розпізнавання ще триває.
+    Working { ai: bool },
+    Copied { text: String },
+    Message(String),
+}
+
+/// Плашка біля курсора про результат копіювання.
+struct Toast {
+    token: u64,
+    position: egui::Pos2,
+    state: ToastState,
+    /// Момент, після якого плашка зникає; `Working` чекає на результат.
+    until: f64,
+    /// Джерело, яке можна перерозпізнати через ШІ.
+    retry: Option<(DocId, Source)>,
+    skipped: usize,
+}
+
 pub struct App {
     docs: Arc<Documents>,
     messages: Receiver<UiMessage>,
@@ -48,6 +67,12 @@ pub struct App {
     show_settings: bool,
     notice: Option<String>,
     geometry: WindowGeometry,
+    lasso_tool: bool,
+    toast: Option<Toast>,
+    last_token: u64,
+    /// Введений у налаштуваннях ключ, ще не збережений.
+    gemini_input: String,
+    has_gemini_key: bool,
 }
 
 const fn ctrl(key: Key) -> KeyboardShortcut {
@@ -69,6 +94,11 @@ impl App {
             page_input: None,
             show_settings: false,
             notice: None,
+            lasso_tool: false,
+            toast: None,
+            last_token: 0,
+            gemini_input: String::new(),
+            has_gemini_key: config::gemini_key().is_some(),
         }
     }
 
@@ -93,7 +123,7 @@ impl App {
                 UiMessage::Opened { id, pages, file_size } => {
                     if let Some(tab) = self.tab_mut(&id) {
                         tab.file_size = file_size;
-                        tab.state = TabState::Open(View::new(pages));
+                        tab.state = TabState::Open(Box::new(View::new(pages)));
                     }
                 }
                 UiMessage::OpenFailed { id, error } => {
@@ -108,6 +138,17 @@ impl App {
                     }
                 }
                 UiMessage::Closed(id) => self.remove_tab(&id),
+                UiMessage::Text { id, page, text } => {
+                    if let Some(Tab { state: TabState::Open(view), .. }) = self.tab_mut(&id) {
+                        view.selection.set_text(page, text);
+                    }
+                }
+                UiMessage::Skipped { token, pages } => {
+                    if let Some(toast) = self.toast.as_mut().filter(|t| t.token == token) {
+                        toast.skipped = pages;
+                    }
+                }
+                UiMessage::Copied { token, result } => self.finish_copy(ctx, token, result),
                 UiMessage::Rendered(image) => {
                     let id = image.request.doc.clone();
                     let first = image.request.page == 0;
@@ -120,6 +161,119 @@ impl App {
                     }
                 }
             }
+        }
+    }
+
+    /// Запускає отримання тексту й показує плашку. Попереднє копіювання скасовується.
+    fn start_copy(&mut self, ctx: &egui::Context, id: DocId, source: Source, ai: bool, position: Option<egui::Pos2>) {
+        self.last_token += 1;
+        let position = position.or_else(|| ctx.pointer_latest_pos()).unwrap_or(ctx.content_rect().center());
+        let retry = matches!(source, Source::Area { .. }).then(|| (id.clone(), source.clone()));
+        let state = ToastState::Working { ai };
+        self.toast = Some(Toast { token: self.last_token, position, state, until: f64::MAX, retry, skipped: 0 });
+        self.docs.extract(&id, source, self.last_token, ai);
+    }
+
+    fn finish_copy(&mut self, ctx: &egui::Context, token: u64, result: Result<String, String>) {
+        let Some(toast) = self.toast.as_mut().filter(|t| t.token == token) else { return };
+        let now = ctx.input(|i| i.time);
+        (toast.state, toast.until) = match result {
+            Ok(text) if text.is_empty() => {
+                (ToastState::Message("Тексту не знайдено. Буфер обміну не змінено.".into()), now + 4.0)
+            }
+            Ok(text) => {
+                ctx.copy_text(text.clone());
+                (ToastState::Copied { text }, now + if toast.skipped > 0 { 6.0 } else { 2.0 })
+            }
+            Err(e) => (ToastState::Message(e), now + 6.0),
+        };
+    }
+
+    fn show_message(&mut self, ctx: &egui::Context, text: &str) {
+        self.last_token += 1;
+        let (position, now) = (ctx.pointer_latest_pos().unwrap_or(ctx.content_rect().center()), ctx.input(|i| i.time));
+        let state = ToastState::Message(text.into());
+        self.toast = Some(Toast { token: self.last_token, position, state, until: now + 4.0, retry: None, skipped: 0 });
+    }
+
+    fn copy_selection(&mut self, ctx: &egui::Context) {
+        let Some(tab) = self.tabs.get(self.active) else { return };
+        let TabState::Open(view) = &tab.state else { return };
+        if let Some((from, to)) = view.selection.range() {
+            self.start_copy(ctx, tab.id.clone(), Source::Range { from, to }, false, None);
+        }
+    }
+
+    fn view_actions(&mut self, ctx: &egui::Context) {
+        let Some(tab) = self.tabs.get_mut(self.active) else { return };
+        let TabState::Open(view) = &mut tab.state else { return };
+        let (id, actions) = (tab.id.clone(), std::mem::take(&mut view.actions));
+        for action in actions {
+            match action {
+                Action::LoadText(page) => self.docs.load_text(&id, page),
+                Action::LassoStarted => self.docs.warm_ocr(),
+                Action::Lasso { page, rect, ai } => {
+                    self.start_copy(ctx, id.clone(), Source::Area { page, rect }, ai, None);
+                }
+                Action::NoText => self.show_message(
+                    ctx,
+                    "На цій сторінці немає тексту для виділення.\nОбведіть фрагмент правою кнопкою миші.",
+                ),
+            }
+        }
+    }
+
+    fn show_toast(&mut self, ctx: &egui::Context) {
+        let Some(toast) = &mut self.toast else { return };
+        let now = ctx.input(|i| i.time);
+        if now >= toast.until {
+            self.toast = None;
+            return;
+        }
+        let mut with_ai = false;
+        let area = egui::Area::new(egui::Id::unique("copy-toast"))
+            .order(egui::Order::Tooltip)
+            .fixed_pos(toast.position + egui::vec2(12.0, 16.0))
+            .constrain(true);
+        let response = area.show(ctx, |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.set_max_width(320.0);
+                match &toast.state {
+                    ToastState::Working { ai } => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(if *ai { "Розпізнавання через Gemini..." } else { "Отримання тексту..." });
+                        });
+                    }
+                    ToastState::Copied { text } => {
+                        ui.label(format!("Скопійовано: «{}»", preview(text)));
+                        if toast.retry.is_some() {
+                            with_ai = ui
+                                .small_button("ШІ")
+                                .on_hover_text("Розпізнати цей фрагмент через Gemini (буде надіслано в Google)")
+                                .clicked();
+                        }
+                        if toast.skipped > 0 {
+                            let text = format!("Не розпізнано сторінок із пошкодженим шрифтом: {}", toast.skipped);
+                            ui.colored_label(ui.visuals().warn_fg_color, text);
+                        }
+                    }
+                    ToastState::Message(text) => {
+                        ui.label(text);
+                    }
+                }
+            });
+        });
+        if toast.until < f64::MAX {
+            // Поки курсор на плашці, вона не зникає.
+            if response.response.contains_pointer() {
+                toast.until = toast.until.max(now + 1.0);
+            }
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64((toast.until - now).max(0.02)));
+        }
+        if with_ai && let Some((id, source)) = toast.retry.take() {
+            let position = toast.position;
+            self.start_copy(ctx, id, source, true, Some(position));
         }
     }
 
@@ -212,6 +366,26 @@ impl App {
         }
 
         let typing = ctx.egui_wants_keyboard_input();
+        if !typing {
+            if pressed(ctrl(Key::A))
+                && let Some(view) = self.view_mut()
+            {
+                let pages = view.page_count();
+                view.selection.select_all(pages);
+            }
+            if ctx.input(|i| i.events.contains(&egui::Event::Copy)) {
+                self.copy_selection(ctx);
+            }
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+                let drawing = self.view_mut().is_some_and(View::cancel_lasso);
+                if !drawing && !std::mem::take(&mut self.lasso_tool) {
+                    self.toast = None;
+                    if let Some(view) = self.view_mut() {
+                        view.selection.clear();
+                    }
+                }
+            }
+        }
         let Some(view) = self.view_mut() else { return };
         if pressed(ctrl(Key::Plus)) || pressed(ctrl(Key::Equals)) {
             view.zoom_by(1.2);
@@ -294,6 +468,14 @@ impl App {
                 }
             }
             self.page_input = page_input;
+            if self.view_mut().is_some() {
+                ui.separator();
+                ui.toggle_value(&mut self.lasso_tool, "Ласо").on_hover_text(
+                    "Розпізнати й скопіювати обведений фрагмент.\n\
+                     Без кнопки: права кнопка миші або Shift + ліва.\n\
+                     З Alt - через Gemini, для рукописного тексту.",
+                );
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.button("Налаштування").clicked() {
                     self.show_settings = !self.show_settings;
@@ -356,16 +538,35 @@ impl App {
     fn settings_window(&mut self, ctx: &egui::Context) {
         let mut open = self.show_settings;
         let mut mode = self.settings.window_mode;
+        let (mut save_key, mut delete_key) = (false, false);
         egui::Window::new("Налаштування").open(&mut open).collapsible(false).resizable(false).anchor(egui::Align2::RIGHT_TOP, [-16.0, 60.0]).show(ctx, |ui| {
             ui.label(RichText::new("Як відкривати документи").strong());
             ui.radio_value(&mut mode, WindowMode::Tabs, "Вкладки в одному вікні");
             ui.radio_value(&mut mode, WindowMode::SeparateWindows, "Окреме вікно для кожного документа");
             ui.label(RichText::new("Діє для документів, відкритих після зміни.").weak());
             ui.separator();
+            ui.label(RichText::new("ШІ-OCR рукописного тексту (Gemini)").strong());
+            ui.label(if self.has_gemini_key { "Ключ API збережено." } else { "Ключ API не додано." });
+            ui.horizontal(|ui| {
+                let hint = "Ключ API";
+                ui.add(egui::TextEdit::singleline(&mut self.gemini_input).password(true).hint_text(hint).desired_width(200.0));
+                let input = !self.gemini_input.trim().is_empty();
+                save_key = ui.add_enabled(input, egui::Button::new("Зберегти")).clicked();
+                delete_key = ui.add_enabled(self.has_gemini_key, egui::Button::new("Видалити")).clicked();
+            });
+            ui.label(RichText::new("У Google надсилаються лише фрагменти, які ви розпізнаєте через ШІ.").weak());
+            ui.separator();
             ui.label(format!("Канал IPC: \\\\.\\pipe\\{}", self.settings.pipe_name));
             ui.label(RichText::new(format!("{} {}", branding::APP_NAME, branding::VERSION)).weak());
         });
         self.show_settings = open;
+        if save_key || delete_key {
+            let key = if save_key { std::mem::take(&mut self.gemini_input) } else { String::new() };
+            if let Err(e) = config::save_gemini_key(&key) {
+                self.notice = Some(format!("Не вдалося зберегти ключ: {e}"));
+            }
+            self.has_gemini_key = config::gemini_key().is_some();
+        }
         if mode != self.settings.window_mode {
             self.settings.window_mode = mode;
             if let Err(e) = Settings::update(|s| s.window_mode = mode) {
@@ -416,7 +617,7 @@ impl App {
                 }
             }
             TabState::Open(view) => {
-                tab.painted |= view.show(ui, &tab.id, &mut self.cache, wanted);
+                tab.painted |= view.show(ui, &tab.id, &mut self.cache, wanted, self.lasso_tool);
             }
         }
         if close {
@@ -499,6 +700,9 @@ impl eframe::App for App {
             self.settings_window(&ctx);
         }
 
+        self.view_actions(&ctx);
+        self.show_toast(&ctx);
+
         wanted.extend(self.background_requests(false));
         self.docs.set_wanted(wanted);
         self.cache.end_frame();
@@ -536,6 +740,13 @@ fn format_name(size: [f32; 2]) -> String {
     format!("{w:.0} × {h:.0} мм{suffix}")
 }
 
+/// Початок тексту одним рядком для плашки.
+fn preview(text: &str) -> String {
+    const LIMIT: usize = 80;
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() <= LIMIT { line } else { line.chars().take(LIMIT).chain("...".chars()).collect() }
+}
+
 fn size_text(bytes: u64) -> String {
     let kb = bytes as f64 / 1024.0;
     if kb < 1024.0 { format!("{kb:.0} КБ") } else { format!("{:.1} МБ", kb / 1024.0) }
@@ -550,6 +761,8 @@ fn setup_style(ctx: &egui::Context) {
         fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0, "segoe".into());
         ctx.set_fonts(fonts);
     }
+    // Ctrl+C належить виділенню в документі, а не написам інтерфейсу.
+    ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
     // Ctrl+/- змінює масштаб документа, а не інтерфейсу.
     ctx.options_mut(|o| o.zoom_with_keyboard = false);
 }

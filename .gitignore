@@ -1,0 +1,32 @@
+# Build artifacts (Rust)
+/target/
+**/*.rs.bk
+*.pdb
+
+# Environment variables and API secrets (Gemini API key, etc.)
+.env
+.env.*
+
+# User runtime configuration, uploaded stamps, scanner profiles, updater staging
+user_data/
+updates/
+logs/
+
+# CRITICAL SECURITY: Never commit private KEP / EDS cryptographic keys!
+*.dat
+*.zs2
+*.jks
+*.pfx
+*.p12
+*.pk8
+*.key
+*.pem
+*.cer
+*.crt
+
+# Self-update temporary backups and OS clutter
+*.old
+*.old.exe
+Thumbs.db
+Desktop.ini
+.DS_Store

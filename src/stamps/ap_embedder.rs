@@ -70,7 +70,11 @@ fn page_box(doc: &Document, page: &Dictionary) -> Rect {
 }
 
 fn first_page(doc: &Document) -> Option<(ObjectId, &Dictionary)> {
-    let id = doc.page_iter().next()?;
+    nth_page(doc, 0)
+}
+
+fn nth_page(doc: &Document, index: usize) -> Option<(ObjectId, &Dictionary)> {
+    let id = doc.page_iter().nth(index)?;
     Some((id, doc.get_dictionary(id).ok()?))
 }
 
@@ -352,8 +356,15 @@ fn without_images(id: ObjectId, object: &mut Object) -> Option<(ObjectId, Object
     Some((id, object.clone()))
 }
 
-/// Дописує штампи на першу сторінку. Наявні байти файлу не змінюються.
-pub fn embed(pdf: Vec<u8>, password: Option<&str>, items: &[Item], font: &[u8], out: &mut impl std::io::Write) -> Result<(), String> {
+/// Дописує штампи на сторінку `index`. Наявні байти файлу не змінюються.
+pub fn embed(
+    pdf: Vec<u8>,
+    password: Option<&str>,
+    index: usize,
+    items: &[Item],
+    font: &[u8],
+    out: &mut impl std::io::Write,
+) -> Result<(), String> {
     const FAILED: &str = "Не вдалося додати штамп до документа";
     let options = LoadOptions {
         password: password.map(str::to_owned),
@@ -364,7 +375,7 @@ pub fn embed(pdf: Vec<u8>, password: Option<&str>, items: &[Item], font: &[u8], 
     if old.xref_start == 0 || old.is_encrypted() {
         return Err(format!("{FAILED}: пошкоджена структура файлу."));
     }
-    let (id, page) = first_page(&old).ok_or_else(|| format!("{FAILED}: немає сторінок."))?;
+    let (id, page) = nth_page(&old, index).ok_or_else(|| format!("{FAILED}: немає сторінок."))?;
     let turn = inherited(&old, page, b"Rotate").and_then(|r| r.as_i64().ok()).unwrap_or(0);
     let turn = (turn / 90).rem_euclid(4);
     let area = page_box(&old, page);

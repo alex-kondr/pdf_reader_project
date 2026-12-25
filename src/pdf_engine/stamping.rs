@@ -45,6 +45,8 @@ pub enum StampRequest {
     Install { slot: Slot, file: PathBuf },
     /// Темні місця сторінки й наявні на ній штампи.
     Page { doc: DocId, page: Page },
+    /// Вигляд плашки КЕП; `scale` - пікселів на одиницю сітки.
+    Badge { look: BadgeLook, scale: [f32; 2] },
 }
 
 pub enum StampReply {
@@ -52,6 +54,28 @@ pub enum StampReply {
     Look { look: Look, picture: Result<Option<Picture>, String> },
     Installed { slot: Slot, name: String, result: Result<(), String> },
     Page { doc: DocId, page: Page, ink: Option<Arc<Ink>>, stamped: bool },
+    Badge(Result<Picture, String>),
+}
+
+/// Намальована плашка КЕП: сторінка А4 і місце плашки на ній.
+#[derive(Clone, Debug)]
+pub struct BadgeLook {
+    pub pdf: Arc<[u8]>,
+    pub rect: Rect,
+}
+
+/// Плашка, поставлена на сторінку: `at` - лівий нижній кут на сітці сторінки.
+#[derive(Clone, Debug)]
+pub struct Badge {
+    pub look: BadgeLook,
+    pub page: usize,
+    pub at: [f32; 2],
+}
+
+impl BadgeLook {
+    fn template(&self) -> Result<Template, String> {
+        Template::read(&self.pdf, Slot::Kep, || Some(self.rect))
+    }
 }
 
 type Version = (SystemTime, u64);
@@ -134,6 +158,10 @@ impl Stamps {
                 let stamped = source.export_page(api, page.index).is_some_and(|pdf| ap_embedder::is_stamped(&pdf));
                 StampReply::Page { doc, page, ink, stamped }
             }
+            StampRequest::Badge { look, scale } => {
+                let picture = look.template().and_then(|t| t.preview(None, &[])).and_then(|pdf| picture(api, &pdf, look.rect, scale));
+                StampReply::Badge(picture)
+            }
         })
     }
 
@@ -142,15 +170,20 @@ impl Stamps {
         let line = look.text.as_ref().map(|t| Line::new(font, t, look.shift)).transpose()?;
         let rect = template.bounds(line.as_ref());
         let pdf = template.preview(line.as_ref(), font)?;
-        let size = [(rect[2] - rect[0]) * look.scale[0], (rect[3] - rect[1]) * look.scale[1]];
-        let fit = (MAX_SIDE / size[0].max(size[1])).min(1.0);
-        let size = size.map(|v| ((v * fit).round() as u32).max(1));
-        let rgba = render_transparent(api, &pdf, size).ok_or("Не вдалося намалювати штамп.")?;
-        let clear = |row: &&[u8]| row.as_chunks::<4>().0.iter().all(|p| p[3] < 16);
-        let rows = rgba.chunks_exact(size[0] as usize * 4).rev().take_while(clear).count();
-        let empty = rows as f32 / size[1] as f32 * (rect[3] - rect[1]);
-        Ok(Some(Picture { rect, empty, size, rgba }))
+        picture(api, &pdf, rect, look.scale).map(Some)
     }
+}
+
+/// Малює сторінку зі штампом; `rect` - місце штампа на А4.
+fn picture(api: &Pdfium, pdf: &[u8], rect: Rect, scale: [f32; 2]) -> Result<Picture, String> {
+    let size = [(rect[2] - rect[0]) * scale[0], (rect[3] - rect[1]) * scale[1]];
+    let fit = (MAX_SIDE / size[0].max(size[1])).min(1.0);
+    let size = size.map(|v| ((v * fit).round() as u32).max(1));
+    let rgba = render_transparent(api, pdf, size).ok_or("Не вдалося намалювати штамп.")?;
+    let clear = |row: &&[u8]| row.as_chunks::<4>().0.iter().all(|p| p[3] < 16);
+    let rows = rgba.chunks_exact(size[0] as usize * 4).rev().take_while(clear).count();
+    let empty = rows as f32 / size[1] as f32 * (rect[3] - rect[1]);
+    Ok(Picture { rect, empty, size, rgba })
 }
 
 /// Перевіряє файл і кладе його в слот.
@@ -281,24 +314,36 @@ impl SourceSet {
             })
             .collect::<Result<Vec<_>, String>>()?;
 
-        if self.embed(path, &items, font).is_err() {
+        self.embed_or_rewrite(api, pages, path, 0, &items, font)
+    }
+
+    /// Записує сторінки в новий файл `path`, за потреби з плашкою КЕП. Сам документ не змінюється.
+    pub(super) fn export(&mut self, api: &Pdfium, pages: &[Page], path: &Path, badge: Option<&Badge>) -> Result<(), String> {
+        self.write(api, pages, path, false)?;
+        let Some(badge) = badge else { return Ok(()) };
+        let template = badge.look.template()?;
+        self.embed_or_rewrite(api, pages, path, badge.page, &[Item { template: &template, line: None, at: badge.at }], &[])
+    }
+
+    fn embed_or_rewrite(&self, api: &Pdfium, pages: &[Page], path: &Path, index: usize, items: &[Item], font: &[u8]) -> Result<(), String> {
+        if self.embed(path, index, items, font).is_err() {
             // Нестандартна структура: PDFium переписує файл начисто, після чого його можна доповнити.
             let draft = self.compose(api, pages, false)?;
             fs::remove_file(path).map_err(|e| e.to_string())?;
             self.write_draft(api, draft, path, pages.len(), true)?;
-            self.embed(path, &items, font)?;
+            self.embed(path, index, items, font)?;
         }
         self.check(api, path, pages.len(), true)
     }
 
-    fn embed(&self, path: &Path, items: &[Item], font: &[u8]) -> Result<(), String> {
+    fn embed(&self, path: &Path, index: usize, items: &[Item], font: &[u8]) -> Result<(), String> {
         let failed = |e: std::io::Error| format!("Не вдалося записати файл: {e}");
         let pdf = fs::read(path).map_err(failed)?;
         // Новий вміст пишемо поруч: якщо він не складеться, вихідний файл іще потрібен.
         let next = path.with_extension("stamp.tmp");
         let written = File::create(&next).map_err(failed).and_then(|file| {
             let mut out = BufWriter::with_capacity(1 << 20, file);
-            ap_embedder::embed(pdf, self.password.as_deref(), items, font, &mut out)?;
+            ap_embedder::embed(pdf, self.password.as_deref(), index, items, font, &mut out)?;
             out.flush().and_then(|()| out.get_ref().sync_all()).map_err(failed)
         });
         let done = written.and_then(|()| fs::rename(&next, path).map_err(failed));
@@ -581,5 +626,45 @@ mod tests {
         assert!(env.stamps.draw(&env.api, &look).unwrap().is_some());
         let other = env.stamps.draw(&env.api, &Look { slot: Slot::Kep, ..look });
         assert!(other.unwrap().is_none());
+    }
+
+    #[test]
+    fn badge_is_exported_onto_the_chosen_page() {
+        let env = Env::new("badge");
+        let path = env.write("a.pdf", pdf(a4(), Dictionary::new(), "", &[]));
+        let before = fs::read(&path).unwrap();
+        let mut set = env.open(&path, None);
+        let input = Input { path: env.write("b.pdf", pdf([0.0, 0.0, A4[1], A4[0]], dictionary! { "Rotate" => 90 }, "", &[])), temporary: false };
+        let (sources, _) = set.attach(&env.api, vec![Ok(input)]);
+        let pages = [Page::main(0), Page { source: sources[0].0, index: 0, turn: 0 }];
+
+        // Плашка: той самий малюнок із мітками, намальований просто на аркуші.
+        let marks = format!("1 0 0 1 {} {} cm {MARKS}", BOTTOM[0], BOTTOM[1]);
+        let mut sheet = Vec::new();
+        pdf(a4(), Dictionary::new(), &marks, &[]).save_to(&mut sheet).unwrap();
+        let look = BadgeLook { pdf: sheet.into(), rect: BOTTOM };
+        let picture = look.template().and_then(|t| t.preview(None, &[])).and_then(|p| picture(&env.api, &p, BOTTOM, [1.0; 2])).unwrap();
+        assert_eq!(picture.size, [200, 60]);
+        assert_eq!(picture.rgba[(50 * 200 + 20) * 4..][..4], [255, 0, 0, 255]);
+
+        let at = [100.0, 300.0];
+        let target = env.dir.join("signed.pdf");
+        set.export(&env.api, &pages, &target, Some(&Badge { look, page: 1, at })).unwrap();
+        // Сам документ не змінився і лишився відкритим.
+        assert_eq!(fs::read(&path).unwrap(), before);
+        let mut out = env.open(&target, None);
+        assert_eq!(out.info().sizes.len(), 2);
+        let doc = out.sources.get_mut(&0).unwrap();
+        let request = |i| RenderRequest { doc: "d".into(), page: Page::main(i), full: [595, 842], crop: [0, 0, 595, 842], thumb: false };
+        let place = Grid::of([595.0, 842.0]).to_view([at[0], at[1], at[0] + 200.0, at[1] + 60.0]);
+        check_marks(&(doc.render(&env.api, &request(1)).unwrap(), [595, 842]), place, "відмітка");
+        assert!(doc.render(&env.api, &request(0)).unwrap().iter().all(|v| *v == 255), "перша сторінка лишилася чистою");
+        out.close(&env.api);
+
+        // Без змін і без відмітки підписуються ті самі байти, що на диску.
+        let plain = env.dir.join("plain.pdf");
+        set.export(&env.api, &[Page::main(0)], &plain, None).unwrap();
+        assert_eq!(fs::read(&plain).unwrap(), before);
+        set.close(&env.api);
     }
 }

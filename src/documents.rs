@@ -5,8 +5,9 @@
 //! * `DOCUMENT_CLOSED` - лише після того, як рушій звільнив файл.
 
 use crate::{
-    config::{self, Settings, WindowMode},
+    config::{self, KepSettings, Settings, WindowMode},
     ipc_server::{DocInfo, Handler, Node, now_ms},
+    kep_crypto::{self, Refusal, Summary, auto_pair::{self, Targets}, client},
     ocr_lasso::{self, Gemini, Outcome},
     page_editor::converters,
     pdf_engine::{
@@ -14,8 +15,8 @@ use crate::{
         RenderedImage, Source,
         page_model::{Page, Pages},
         same_path, shrink,
-        sniffer::FileKind,
-        stamping::{StampReply, StampRequest},
+        sniffer::{self, FileKind},
+        stamping::{Badge, StampReply, StampRequest},
         text_layer::PageText,
     },
     printing::{self, Failure, Options, Paper, Sheet},
@@ -24,18 +25,22 @@ use crate::{
     win_pipe::BrokerLock,
 };
 use eframe::egui;
+use kep_helper::{Failure as KepFailure, Format, Signer, Trouble};
 use serde_json::{Value, json};
 use std::{
+    collections::VecDeque,
+    fs::{self, File},
     hash::{BuildHasher, RandomState},
     path::{Path, PathBuf},
     process::{Child, Command},
     sync::{
-        Arc, Condvar, Mutex, OnceLock,
+        Arc, Condvar, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, AtomicIsize, Ordering},
         mpsc::{Receiver, Sender, channel},
     },
     time::Duration,
 };
+use zeroize::Zeroizing;
 use windows::Win32::{
     Foundation::{HWND, LPARAM, POINT, WPARAM},
     Graphics::Gdi::ScreenToClient,
@@ -51,6 +56,21 @@ pub enum UiMessage {
     Activate(DocId),
     /// Word або зображення перетворюється на PDF, це може тривати кілька секунд.
     Converting(DocId),
+    /// Підписаний файл перевіряється й розпаковується.
+    Checking(DocId),
+    /// До окремого підпису не знайдено файлу-оригіналу.
+    OriginalNeeded(DocId),
+    /// Підпис перевірено. `sources` - решта документів контейнера, останній - протокол;
+    /// порожньо, якщо протокол і є документом.
+    Report { id: DocId, sources: Vec<(u32, Arc<[PageSize]>)>, summary: Summary },
+    /// Підпис поруч із документом перевірити не вдалося.
+    KepNote { id: DocId, text: String },
+    KeyAliases(Vec<String>),
+    KeyDevices(Result<Vec<(String, String)>, String>),
+    KeyOpened(Result<Signer, KepFailure>),
+    /// Записаний файл із підписом.
+    Signed(Result<PathBuf, KepFailure>),
+    AuthoritiesUpdated(Result<(), String>),
     /// `converted` - у документа ще немає власного PDF-файлу.
     Opened { id: DocId, info: pdf_engine::DocInfo, converted: bool },
     OpenFailed { id: DocId, error: OpenError },
@@ -78,6 +98,34 @@ pub enum UiMessage {
     Skipped { token: u64, pages: usize },
 }
 
+/// Протокол і документи контейнера, які чекають на відкриття першого.
+struct Pending {
+    inputs: VecDeque<Input>,
+    /// Документ дістали з контейнера, а не відкрили сам файл.
+    container: bool,
+    summary: Summary,
+}
+
+impl Pending {
+    fn discard(self) {
+        for input in self.inputs.into_iter().filter(|i| i.temporary) {
+            let _ = fs::remove_file(input.path);
+        }
+    }
+}
+
+/// Документ, який підписують.
+pub struct SignJob {
+    pub pages: Pages,
+    pub badge: Option<Badge>,
+    pub format: Format,
+    pub timestamp: bool,
+    pub targets: Targets,
+}
+
+/// Позначає сторінки протоколу серед доданих файлів; звичайні токени починаються з 1.
+const REPORT_TOKEN: u64 = 0;
+
 struct Entry {
     id: DocId,
     /// Шлях, з яким документ відкрили: за ним його знає зовнішня програма.
@@ -91,6 +139,12 @@ struct Entry {
     pages: Arc<[PageSize]>,
     ready: bool,
     closing: bool,
+    /// Підпис ще перевіряється: `DOCUMENT_READY` чекає на протокол.
+    checking: bool,
+    /// Перша сторінка вже на екрані (`visible`), але перевірка ще триває.
+    painted: Option<bool>,
+    pending: Option<Pending>,
+    kep: Option<Summary>,
     /// Завдань друку, які ще малюють сторінки: до їх кінця файл не закривається.
     printing: usize,
 }
@@ -99,6 +153,8 @@ pub struct Documents {
     engine: OnceLock<Engine>,
     ocr: OnceLock<ocr_lasso::Service>,
     converter: converters::Service,
+    kep: kep_crypto::Service,
+    me: OnceLock<Weak<Self>>,
     node: OnceLock<Arc<Node>>,
     entries: Mutex<Vec<Entry>>,
     entries_changed: Condvar,
@@ -143,6 +199,8 @@ impl Documents {
             engine: OnceLock::new(),
             ocr: OnceLock::new(),
             converter: converters::Service::start(),
+            kep: kep_crypto::Service::start(),
+            me: OnceLock::new(),
             node: OnceLock::new(),
             entries: Mutex::default(),
             entries_changed: Condvar::new(),
@@ -153,6 +211,7 @@ impl Documents {
             viewport: Mutex::new(None),
         });
         let weak = Arc::downgrade(&docs);
+        let _ = docs.me.set(weak.clone());
         let dir = config::exe_dir().unwrap_or_default();
         let dll = dir.join("pdfium.dll");
         let ocr_docs = weak.clone();
@@ -221,6 +280,7 @@ impl Documents {
     /// Відкриває документ у цьому процесі або показує вже відкритий.
     pub fn open(&self, path: &Path) -> DocId {
         let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+        let beside = auto_pair::signature_beside(&path);
         let id: DocId = {
             let mut entries = self.entries.lock().unwrap();
             if let Some(e) = entries.iter().find(|e| !e.closing && same_path(&e.current, &path)) {
@@ -239,6 +299,10 @@ impl Documents {
                 pages: Arc::new([]),
                 ready: false,
                 closing: false,
+                checking: beside.is_some(),
+                painted: None,
+                pending: None,
+                kep: None,
                 printing: 0,
             });
             id
@@ -248,8 +312,165 @@ impl Documents {
             "doc_id": &*id, "path": path.to_string_lossy(),
         }));
         self.notify(UiMessage::Opening { id: id.clone(), path: path.clone() });
-        self.engine().open(id.clone(), Input { path, temporary: false }, None);
+        if auto_pair::without_signature(&path) != path {
+            self.kep.run(client::Client::warm);
+        }
+        self.engine().open(id.clone(), Input { path: path.clone(), temporary: false }, None);
+        if let (Some(sign), Some(docs)) = (beside, self.me.get().and_then(Weak::upgrade)) {
+            docs.check_beside(id.clone(), path, sign);
+        }
         id
+    }
+
+    /// Перевіряє підпис, що лежить поруч зі звичайним документом. Сам документ тим часом уже показано.
+    fn check_beside(self: Arc<Self>, id: DocId, path: PathBuf, sign: PathBuf) {
+        let docs = self.clone();
+        self.kep.run(move |client| {
+            let error = match kep_crypto::check_beside(client, &path, &sign, true) {
+                Ok(Some((report, summary))) => {
+                    return docs.add_report(&id, Pending { inputs: [report].into(), container: false, summary });
+                }
+                Ok(None) => None,
+                Err(Refusal::Failed(e)) => Some(e),
+                Err(Refusal::OriginalNeeded) => None,
+            };
+            if let Some(e) = error {
+                let name = sign.file_name().unwrap_or_default().to_string_lossy();
+                docs.notify(UiMessage::KepNote { id: id.clone(), text: format!("Підпис {name} не перевірено. {e}") });
+            }
+            docs.finish_check(&id);
+        });
+    }
+
+    /// Дістає документ із підписаного файлу. `original` - файл, який указав користувач.
+    pub fn unpack(self: &Arc<Self>, id: DocId, original: Option<PathBuf>) {
+        let path = {
+            let mut entries = self.entries.lock().unwrap();
+            let Some(e) = entries.iter_mut().find(|e| e.id == id && !e.closing) else { return };
+            (e.converted, e.checking) = (true, true);
+            e.path.clone()
+        };
+        self.notify(UiMessage::Checking(id.clone()));
+        let docs = self.clone();
+        self.kep.run(move |client| match kep_crypto::open(client, &docs.converter, &path, original, true) {
+            Ok(opened) => {
+                let mut inputs: VecDeque<Input> = opened.pages.into_iter().chain([opened.report]).collect();
+                let first = inputs.pop_front();
+                let pending = Pending { inputs, container: true, summary: opened.summary };
+                // Під замком: закриття або вже позначене, або стане в чергу після відкриття.
+                let mut entries = docs.entries.lock().unwrap();
+                match (entries.iter_mut().find(|e| e.id == id && !e.closing), first) {
+                    (Some(e), Some(first)) => {
+                        e.pending = Some(pending);
+                        docs.engine().open(id, first, None);
+                    }
+                    (_, first) => {
+                        pending.discard();
+                        first.filter(|f| f.temporary).map(|f| fs::remove_file(f.path));
+                    }
+                }
+            }
+            Err(Refusal::OriginalNeeded) => docs.notify(UiMessage::OriginalNeeded(id)),
+            Err(Refusal::Failed(e)) => docs.on_engine_event(EngineEvent::OpenFailed { id, error: OpenError::Failed(e) }),
+        });
+    }
+
+    /// Додає протокол до документа, щойно той відкриється.
+    fn add_report(&self, id: &DocId, pending: Pending) {
+        let mut entries = self.entries.lock().unwrap();
+        let Some(e) = entries.iter_mut().find(|e| e.id == *id && !e.closing) else { return pending.discard() };
+        if e.pages.is_empty() {
+            e.pending = Some(pending);
+            return;
+        }
+        e.kep = Some(pending.summary.clone());
+        if pending.inputs.is_empty() {
+            drop(entries);
+            self.notify(UiMessage::Report { id: id.clone(), sources: Vec::new(), summary: pending.summary });
+        } else {
+            self.engine().attach(id.clone(), REPORT_TOKEN, pending.inputs.into_iter().map(Ok).collect());
+        }
+    }
+
+    /// Сторінки протоколу вже в документі.
+    pub fn report_shown(&self, id: &DocId, pages: Arc<[PageSize]>, dirty: bool) {
+        self.set_pages(id, pages, dirty);
+        self.finish_check(id);
+    }
+
+    fn finish_check(&self, id: &DocId) {
+        let painted = {
+            let mut entries = self.entries.lock().unwrap();
+            entries.iter_mut().find(|e| e.id == *id).and_then(|e| {
+                e.checking = false;
+                e.painted.take()
+            })
+        };
+        if let Some(visible) = painted {
+            self.mark_ready(id, visible);
+        }
+    }
+
+    /// Назви ключів у контейнері; результат - `UiMessage::KeyAliases`.
+    pub fn find_aliases(self: &Arc<Self>, key: PathBuf) {
+        let docs = self.clone();
+        self.kep.run(move |client| {
+            let names = if auto_pair::has_extension(&key, &["jks"]) { kep_crypto::aliases(client, &key) } else { Vec::new() };
+            docs.notify(UiMessage::KeyAliases(names));
+        });
+    }
+
+    /// Результат - `UiMessage::KeyDevices`.
+    pub fn find_devices(self: &Arc<Self>) {
+        let docs = self.clone();
+        self.kep.run(move |client| docs.notify(UiMessage::KeyDevices(kep_crypto::devices(client))));
+    }
+
+    /// Запускає бібліотеку підпису, поки користувач уводить пароль.
+    pub fn warm_kep(&self) {
+        self.kep.run(client::Client::warm);
+    }
+
+    /// Результат - `UiMessage::KeyOpened`. Ключ лишається відкритим до `close_key`.
+    pub fn open_key(self: &Arc<Self>, profile: KepSettings, password: Zeroizing<String>) {
+        let docs = self.clone();
+        self.kep.run(move |client| docs.notify(UiMessage::KeyOpened(kep_crypto::open_key(client, &profile, password))));
+    }
+
+    pub fn close_key(&self) {
+        self.kep.run(kep_crypto::close_key);
+    }
+
+    /// Результат - `UiMessage::AuthoritiesUpdated`.
+    pub fn update_authorities(self: &Arc<Self>) {
+        let docs = self.clone();
+        self.kep.run(move |client| docs.notify(UiMessage::AuthoritiesUpdated(client.update_authorities())));
+    }
+
+    /// Підписує сторінки документа відкритим ключем; сам документ не змінюється. Результат - `UiMessage::Signed`.
+    pub fn sign(self: &Arc<Self>, id: &DocId, job: SignJob) {
+        let docs = self.clone();
+        let failed = |text: String| KepFailure { trouble: Trouble::Other, text };
+        let draft = match converters::temp_pdf() {
+            Ok(path) => path,
+            Err(e) => return self.notify(UiMessage::Signed(Err(failed(format!("Не вдалося створити тимчасовий файл: {e}"))))),
+        };
+        let SignJob { pages, badge, format, timestamp, targets } = job;
+        self.engine().export(id.clone(), pages, draft.clone(), badge, move |exported| {
+            let service = docs.clone();
+            service.kep.run(move |client| {
+                let document = exported.map_err(failed).and_then(|()| {
+                    fs::read(&draft).map_err(|e| failed(format!("Не вдалося прочитати тимчасовий файл: {e}")))
+                });
+                let _ = fs::remove_file(&draft);
+                let result = document.and_then(|document| {
+                    let signed = kep_crypto::sign(client, &document, format, &targets.name, timestamp)?;
+                    write_signed(&targets, &document, &signed).map_err(failed)?;
+                    Ok(targets.sign)
+                });
+                docs.notify(UiMessage::Signed(result));
+            });
+        });
     }
 
     pub fn retry_with_password(&self, id: &DocId, password: String) {
@@ -305,7 +526,38 @@ impl Documents {
     /// Готує файли до вставлення в документ; результат - `UiMessage::Attached`.
     pub fn attach(self: &Arc<Self>, id: &DocId, files: Vec<PathBuf>, token: u64) {
         let (docs, id) = (self.clone(), id.clone());
-        self.converter.convert(files, move |inputs| docs.engine().attach(id, token, inputs));
+        let is_signed = |path: &PathBuf| {
+            let kind = File::open(path).and_then(|mut f| sniffer::sniff(&mut f));
+            matches!(kind, Ok(FileKind::Cms | FileKind::Asic))
+        };
+        if !files.iter().any(is_signed) {
+            return self.converter.convert(files, move |inputs| docs.engine().attach(id, token, inputs));
+        }
+        // Підписані файли додаються разом зі своїми протоколами.
+        self.kep.run(move |client| {
+            let mut plain = Vec::new();
+            let parts: Vec<Option<Vec<Result<Input, String>>>> = files
+                .into_iter()
+                .map(|file| {
+                    if !is_signed(&file) {
+                        plain.push(file);
+                        return None;
+                    }
+                    let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                    Some(match kep_crypto::open(client, &docs.converter, &file, None, true) {
+                        Ok(opened) => opened.pages.into_iter().chain([opened.report]).map(Ok).collect(),
+                        Err(Refusal::OriginalNeeded) => vec![Err(format!("{name}: поруч немає документа, якого стосується підпис."))],
+                        Err(Refusal::Failed(e)) => vec![Err(format!("{name}: {e}"))],
+                    })
+                })
+                .collect();
+            let service = docs.clone();
+            service.converter.convert(plain, move |converted| {
+                let mut converted = converted.into_iter();
+                let inputs = parts.into_iter().flat_map(|p| p.unwrap_or_else(|| converted.next().into_iter().collect()));
+                docs.engine().attach(id, token, inputs.collect());
+            });
+        });
     }
 
     /// Результат - `UiMessage::Saved` або `UiMessage::SaveFailed`.
@@ -433,25 +685,34 @@ impl Documents {
     pub fn mark_ready(&self, id: &str, visible: bool) {
         let mut entries = self.entries.lock().unwrap();
         let Some(e) = entries.iter_mut().find(|e| &*e.id == id && !e.ready && !e.closing) else { return };
+        if e.checking {
+            e.painted = Some(visible);
+            return;
+        }
         e.ready = true;
         // Під замком, щоб CLOSED не міг випередити READY.
         self.emit(json!({
             "event": "DOCUMENT_READY", "ts": now_ms(), "pid": std::process::id(),
             "hwnd": self.hwnd.load(Ordering::Relaxed), "doc_id": &*e.id, "path": e.path.to_string_lossy(),
             "pages": e.pages.len(), "is_a6": e.pages.first().copied().is_some_and(is_a6),
-            "kep_verified": false, "has_report_page": false, "visible": visible,
+            "kep_verified": e.kep.as_ref().is_some_and(|k| k.status == kep_helper::Status::Valid),
+            "has_report_page": e.kep.is_some(), "visible": visible,
         }));
     }
 
     fn on_engine_event(self: &Arc<Self>, event: EngineEvent) {
         match event {
             EngineEvent::Opened { id, info } => {
-                let (pages, mut converted) = (info.sizes.clone(), false);
+                let (pages, mut converted, mut pending) = (info.sizes.clone(), false, None);
                 if let Some(e) = self.entries.lock().unwrap().iter_mut().find(|e| e.id == id) {
                     e.pages = pages.clone();
                     converted = e.converted;
+                    pending = e.pending.take();
                 }
                 self.notify(UiMessage::Opened { id: id.clone(), info, converted });
+                if let Some(pending) = pending {
+                    self.add_report(&id, pending);
+                }
                 // Починаємо першу сторінку одразу, не чекаючи наступного кадру UI.
                 let viewport = *self.viewport.lock().unwrap();
                 if let Some((size, ppp)) = viewport {
@@ -462,7 +723,17 @@ impl Documents {
                 id,
                 error: OpenError::Unsupported(FileKind::Image | FileKind::Docx | FileKind::LegacyWord),
             } => self.convert(id),
+            EngineEvent::OpenFailed { id, error: OpenError::Unsupported(FileKind::Cms | FileKind::Asic) } => self.unpack(id, None),
             EngineEvent::OpenFailed { id, error } => {
+                // Документ із контейнера не відкрився: показуємо решту, щонайменше протокол.
+                let next = {
+                    let mut entries = self.entries.lock().unwrap();
+                    let entry = entries.iter_mut().find(|e| e.id == id && !e.closing);
+                    entry.and_then(|e| e.pending.as_mut().filter(|p| p.container)?.inputs.pop_front())
+                };
+                if let Some(next) = next {
+                    return self.engine().open(id, next, None);
+                }
                 // Запит пароля - ще не помилка: користувач може його ввести.
                 let reason = match &error {
                     OpenError::Password { .. } => None,
@@ -499,6 +770,12 @@ impl Documents {
             EngineEvent::Rendered(image) => self.notify(UiMessage::Rendered(image)),
             EngineEvent::Text { id, page, text } => self.notify(UiMessage::Text { id, page, text }),
             EngineEvent::Extracted(extracted) => self.on_extracted(extracted),
+            EngineEvent::Attached { id, token: REPORT_TOKEN, sources, .. } => {
+                let summary = self.entries.lock().unwrap().iter().find(|e| e.id == id).and_then(|e| e.kep.clone());
+                if let Some(summary) = summary {
+                    self.notify(UiMessage::Report { id, sources, summary });
+                }
+            }
             EngineEvent::Attached { id, token, sources, errors } => {
                 self.notify(UiMessage::Attached { id, token, sources, errors });
             }
@@ -561,6 +838,25 @@ impl Documents {
             node.flush(Duration::from_secs(1));
         }
     }
+}
+
+/// Записує підпис і, якщо його ще немає на диску, сам документ.
+fn write_signed(targets: &Targets, document: &[u8], signed: &[u8]) -> Result<(), String> {
+    let write = |path: &Path, bytes: &[u8]| {
+        // Імена вибрано вільними, але файл міг з'явитися, поки користувач підписував.
+        let new = File::create_new(path).and_then(|mut f| {
+            // Наш щойно створений файл: недописаним його не лишаємо.
+            std::io::Write::write_all(&mut f, bytes).and_then(|()| f.sync_all()).inspect_err(|_| drop(fs::remove_file(path)))
+        });
+        new.map_err(|e| format!("Не вдалося записати {}: {e}", path.file_name().unwrap_or_default().to_string_lossy()))
+    };
+    if let Some(path) = &targets.document {
+        write(path, document)?;
+    }
+    write(&targets.sign, signed).inspect_err(|_| {
+        // Документ без підпису лише збив би з пантелику.
+        targets.document.as_ref().map(fs::remove_file);
+    })
 }
 
 impl Handler for Documents {

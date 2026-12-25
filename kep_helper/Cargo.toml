@@ -1,0 +1,13 @@
+[package]
+name = "kep_helper"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "32-бітний посередник між застосунком і EUSignCP.dll"
+publish = false
+
+[dependencies]
+libloading = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zeroize = { version = "1", features = ["serde"] }

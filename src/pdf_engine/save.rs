@@ -94,7 +94,7 @@ impl SourceSet {
         result
     }
 
-    fn write(&mut self, api: &Pdfium, pages: &[Page], path: &Path, copy: bool) -> Result<(), String> {
+    pub(super) fn write(&mut self, api: &Pdfium, pages: &[Page], path: &Path, copy: bool) -> Result<(), String> {
         let main = self.sources.get(&0).ok_or("Документ закрито.")?;
         if pages == &main_pages(main.sizes.len())[..] {
             let file = File::create_new(path).map_err(|e| format!("{WRITE_FAILED}: {e}"))?;

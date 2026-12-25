@@ -1,6 +1,7 @@
 //! settings.json та розташування користувацьких даних.
 
 use crate::{branding, stamps::Slot};
+use kep_helper::Format;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -58,6 +59,43 @@ pub struct Settings {
     /// Питати про друк замість відкриття, якщо документ формату А6.
     pub auto_intercept_a6: bool,
     pub stamps: StampSettings,
+    pub kep: KepSettings,
+}
+
+/// Куди дівається документ, дістаний із підписаного файлу.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum KepAutoSave {
+    /// Лише в пам'яті, доки його не збережуть чи не проштампують.
+    #[default]
+    MemoryOnly,
+    /// Одразу зберегти поруч PDF зі сторінкою протоколу.
+    AutoSaveAlongside,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum KeyKind {
+    #[default]
+    File,
+    /// Токен або смарт-карта.
+    Device,
+}
+
+/// Профіль підписання. Пароля ключа тут немає й бути не може.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KepSettings {
+    pub auto_save_mode: KepAutoSave,
+    pub key: KeyKind,
+    pub key_path: String,
+    /// Назва ключа в контейнері JKS.
+    pub key_alias: String,
+    pub media_kind: String,
+    pub media_device: String,
+    /// Назва надавача; порожньо - визначити за ключем.
+    pub authority: String,
+    pub format: Format,
+    /// Додавати на сторінку видиму відмітку.
+    pub badge: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -114,6 +152,7 @@ impl Default for Settings {
             a6_tray: None,
             auto_intercept_a6: true,
             stamps: StampSettings::default(),
+            kep: KepSettings::default(),
         }
     }
 }

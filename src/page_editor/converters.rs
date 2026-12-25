@@ -3,10 +3,12 @@
 use super::{images, word::Word};
 use crate::{
     branding,
+    kep_crypto::auto_pair,
     pdf_engine::{
         Input,
         sniffer::{self, FileKind},
     },
+    pdf_writer,
 };
 use std::{
     fs::{self, File},
@@ -69,11 +71,16 @@ fn prepare(path: &Path, word: &mut Option<Word>) -> Result<Input, String> {
     match kind {
         FileKind::Pdf => return Ok(Input { path: path.into(), temporary: false }),
         FileKind::Image | FileKind::Docx | FileKind::LegacyWord => {}
-        FileKind::Cms | FileKind::Asic => return Err("файли з електронним підписом (КЕП) поки не підтримуються.".into()),
-        FileKind::Unknown => return Err("непідтримуваний тип файлу.".into()),
+        FileKind::Unknown if auto_pair::has_extension(path, &["txt", "xml", "csv"]) => {}
+        // Підписи розбирає `kep_crypto` ще до конвертації.
+        FileKind::Cms | FileKind::Asic | FileKind::Unknown => return Err("непідтримуваний тип файлу.".into()),
     }
     let output = temp_pdf().map_err(|e| format!("не вдалося створити тимчасовий файл ({e})."))?;
-    let result = if kind == FileKind::Image { images::to_pdf(path, &output) } else { word_to_pdf(path, &output, word) };
+    let result = match kind {
+        FileKind::Image => images::to_pdf(path, &output),
+        FileKind::Unknown => text_to_pdf(path, &output),
+        _ => word_to_pdf(path, &output, word),
+    };
     match result {
         Ok(()) => Ok(Input { path: output, temporary: true }),
         Err(e) => {
@@ -83,11 +90,18 @@ fn prepare(path: &Path, word: &mut Option<Word>) -> Result<Input, String> {
     }
 }
 
-fn temp_pdf() -> std::io::Result<PathBuf> {
+/// Новий шлях для тимчасового PDF.
+pub fn temp_pdf() -> std::io::Result<PathBuf> {
     static NUMBER: AtomicU32 = AtomicU32::new(0);
     let dir = std::env::temp_dir().join(branding::APP_DATA_DIR);
     fs::create_dir_all(&dir)?;
     Ok(dir.join(format!("{}-{}.pdf", std::process::id(), NUMBER.fetch_add(1, Ordering::Relaxed))))
+}
+
+fn text_to_pdf(path: &Path, output: &Path) -> Result<(), String> {
+    let bytes = fs::read(path).map_err(|e| format!("не вдалося прочитати файл ({e})."))?;
+    let text = pdf_writer::decode_text(&bytes).ok_or("непідтримуваний тип файлу.")?;
+    fs::write(output, pdf_writer::text_to_pdf(&text)?).map_err(|e| format!("не вдалося створити тимчасовий файл ({e})."))
 }
 
 fn word_to_pdf(path: &Path, output: &Path, word: &mut Option<Word>) -> Result<(), String> {
@@ -221,7 +235,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let rtf = dir.join("Лист №1.rtf");
         fs::write(&rtf, r"{\rtf1\ansi\ansicpg1251{\fonttbl{\f0 Times New Roman;}}\f0\fs28 Page one\page Page two}").unwrap();
-        let bad = dir.join("notes.txt");
+        let bad = dir.join("notes.bin");
         fs::write(&bad, "просто текст").unwrap();
         let mut results = convert(&[&bad, &rtf]);
         let good = results.pop().unwrap();

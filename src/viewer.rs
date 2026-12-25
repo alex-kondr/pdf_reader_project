@@ -103,6 +103,8 @@ pub enum Action {
 #[derive(Clone, Copy, Debug)]
 pub struct Overlay {
     pub id: usize,
+    /// На якій сторінці стоїть.
+    pub page: usize,
     pub texture: egui::TextureId,
     /// У пунктах сторінки, вісь Y згори вниз.
     pub rect: PtRect,
@@ -300,7 +302,7 @@ impl View {
     fn overlay_at(&self, place: Place) -> Option<&Overlay> {
         let [x, y] = place.at;
         let hit = |r: PtRect| (r[0]..=r[2]).contains(&x) && (r[1]..=r[3]).contains(&y);
-        self.overlays.iter().rev().find(|o| place.page == 0 && hit(o.rect))
+        self.overlays.iter().rev().find(|o| place.page == o.page && hit(o.rect))
     }
 
     /// Виділення тексту (ліва кнопка) і ласо (права, Shift/Alt + ліва або ліва з увімкненим інструментом).
@@ -341,7 +343,8 @@ impl View {
                     self.drag = Some(Drag::Lasso(Lasso { to, ..lasso }));
                 }
                 Some(Drag::Stamp { id, grab }) => {
-                    let [x, y] = self.locate(area, p, Some(0)).at;
+                    let page = self.overlays.iter().find(|o| o.id == id).map_or(0, |o| o.page);
+                    let [x, y] = self.locate(area, p, Some(page)).at;
                     self.actions.push(Action::StampMoved { id, at: [x - grab[0], y - grab[1]] });
                     ui.ctx().request_repaint();
                 }
@@ -512,7 +515,7 @@ impl View {
                     painter.rect_filled(to_screen(r), 0.0, Color32::from_rgba_unmultiplied(30, 110, 255, 80));
                 }
             }
-            for o in self.overlays.iter().filter(|_| page == 0) {
+            for o in self.overlays.iter().filter(|o| page == o.page) {
                 let at = to_screen(o.rect);
                 let color = if o.warn { Color32::from_rgb(220, 90, 0) } else { Color32::from_rgb(20, 110, 230) };
                 painter.image(o.texture, at, UNIT_UV, Color32::from_white_alpha(220));
@@ -883,7 +886,7 @@ mod tests {
         }
 
         // Штамп перехоплює ліву кнопку раніше за виділення, а права й далі обводить ласо.
-        v.overlays = vec![Overlay { id: 1, texture: egui::TextureId::default(), rect: [130.0, 100.0, 250.0, 130.0], warn: false }];
+        v.overlays = vec![Overlay { id: 1, page: 0, texture: egui::TextureId::default(), rect: [130.0, 100.0, 250.0, 130.0], warn: false }];
         let actions = drag(&mut v, egui::PointerButton::Primary, egui::Modifiers::NONE, a, screen(181.0, 310.0));
         let Some(Action::StampMoved { id: 1, at }) = actions.last() else { panic!("{actions:?}") };
         assert!((at[0] - 170.0).abs() < 0.1 && (at[1] - 300.0).abs() < 0.1, "{at:?}");

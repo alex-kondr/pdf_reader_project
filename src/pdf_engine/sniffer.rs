@@ -40,6 +40,11 @@ pub fn sniff(file: &mut File) -> io::Result<FileKind> {
     Ok(classify(&head, &tail))
 }
 
+/// Те саме для файлу, вже прочитаного в пам'ять.
+pub fn sniff_bytes(bytes: &[u8]) -> FileKind {
+    classify(&bytes[..bytes.len().min(HEAD)], &bytes[bytes.len().saturating_sub(TAIL as usize)..])
+}
+
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }

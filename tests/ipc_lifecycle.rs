@@ -295,7 +295,9 @@ fn errors_are_reported() {
     assert_eq!(send(&mut client, json!({"cmd": "OPEN_FILE", "path": "a.pdf"})).unwrap(), "path_not_absolute");
     assert_eq!(send(&mut client, json!({"cmd": "CLOSE_DOCUMENT", "doc_id": "x"})).unwrap(), "unknown_doc_id");
     assert_eq!(send(&mut client, json!({"cmd": "НЕМА"})).unwrap(), "unknown_cmd");
-    for (file, reason) in [(&signed, "unsupported_type"), (&broken, "cannot_open")] {
+    let table = env.dir.join("звіт.pdf");
+    fs::write(&table, "a;b;c").unwrap();
+    for (file, reason) in [(&signed, "cannot_open"), (&broken, "cannot_open"), (&table, "unsupported_type")] {
         client.send(json!({"cmd": "OPEN_FILE", "path": file}));
         assert_eq!(client.event("DOCUMENT_OPEN_FAILED", file)["reason"], reason);
         assert!(is_unlocked(file));
@@ -333,7 +335,7 @@ fn window_of(pid: u32) -> Option<isize> {
 fn press(hwnd: isize, key: u16) {
     use windows::Win32::{
         Foundation::{HWND, LPARAM, WPARAM},
-        UI::WindowsAndMessaging::{PostMessageW, WM_KEYDOWN, WM_KEYUP},
+        UI::WindowsAndMessaging::{PostMessageW, SMTO_NORMAL, SendMessageTimeoutW, WM_KEYDOWN, WM_KEYUP, WM_NULL},
     };
     let scan = match key {
         ENTER => 0x1C,
@@ -342,9 +344,15 @@ fn press(hwnd: isize, key: u16) {
         _ => 0x01,
     };
     for (message, flags) in [(WM_KEYDOWN, 1 | scan << 16), (WM_KEYUP, 1 | scan << 16 | 0xC000_0000u32 as i32 as isize)] {
-        unsafe { PostMessageW(Some(HWND(hwnd as _)), message, WPARAM(key.into()), LPARAM(flags)) }.unwrap();
-        // Символ від натискання має випередити відпускання.
+        let sent = unsafe { PostMessageW(Some(HWND(hwnd as _)), message, WPARAM(key.into()), LPARAM(flags)) };
+        // Від натискання вікно могло вже закритися.
+        assert!(sent.is_ok() || message == WM_KEYUP, "{sent:?}");
+        // Символ від натискання має випередити відпускання, інакше він губиться. Зі справжньою клавіатурою
+        // за цим стежить Windows, а тут чекаємо, доки зайняте вікно дійде до натискання.
         thread::sleep(Duration::from_millis(30));
+        for _ in 0..5 {
+            unsafe { SendMessageTimeoutW(HWND(hwnd as _), WM_NULL, WPARAM(0), LPARAM(0), SMTO_NORMAL, 5000, None) };
+        }
     }
 }
 
@@ -449,6 +457,112 @@ fn stamping_keeps_the_file_name_and_reports() {
     assert!(!names.iter().any(|n| n.to_string_lossy().ends_with(".tmp")), "{names:?}");
     close_window(&ready["hwnd"]);
     client.event("DOCUMENT_CLOSED", &letter);
+}
+
+/// Чи встановлено бібліотеку підпису АТ «ІІТ».
+fn has_kep_library() -> bool {
+    let program = PathBuf::from(std::env::var_os("ProgramFiles(x86)").unwrap_or_default());
+    let dir = program.join(r"Institute of Informational Technologies\Certificate Authority-1.3\End User");
+    let found = ["EUSignCP.dll", r"Web\EUSignCP.dll"].iter().any(|n| dir.join(n).is_file());
+    if !found {
+        eprintln!("EUSignCP.dll не встановлено, перевірку пропущено");
+    }
+    found
+}
+
+impl Env {
+    /// Копія файлу з `tests/fixtures/kep`. Підписи в них зроблено вигаданим ключем.
+    fn kep(&self, fixture: &str, name: &str) -> PathBuf {
+        let path = self.dir.join(name);
+        fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/kep").join(fixture), &path).unwrap();
+        path
+    }
+
+    fn kep_settings(&self, values: Value) {
+        fs::create_dir_all(self.dir.join("kep/certificates")).unwrap();
+        self.kep("ca.der", "kep/certificates/ca.cer");
+        let settings = self.dir.join("settings.json");
+        let mut all: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+        all["kep"] = values;
+        fs::write(&settings, all.to_string()).unwrap();
+    }
+}
+
+#[test]
+fn signed_files_open_with_a_report_page() {
+    if !has_kep_library() {
+        return;
+    }
+    let mut env = Env::new("kep", "Tabs");
+    env.kep_settings(json!({}));
+    let container = env.kep("enveloped.p7s", "Заява.pdf.p7s");
+    env.launch(&[&container]);
+    let mut client = env.client();
+    let report = |ready: &Value| [&ready["pages"], &ready["has_report_page"], &ready["kep_verified"]].map(Clone::clone);
+    // Вигаданий надавач не має сервера статусів, тому підпис цілий, але не підтверджений.
+    let expected = [json!(2), json!(true), json!(false)];
+    let ready = client.event("DOCUMENT_READY", &container);
+    assert_eq!(report(&ready), expected);
+
+    // Звичайний PDF, поруч із яким лежить окремий підпис, і сам цей підпис.
+    let letter = env.kep("document.pdf", "Лист.pdf");
+    let sign = env.kep("detached.p7s", "Лист.pdf.p7s");
+    for path in [&letter, &sign] {
+        client.send(json!({"cmd": "OPEN_FILE", "path": path}));
+        assert_eq!(report(&client.event("DOCUMENT_READY", path)), expected, "{path:?}");
+    }
+    // Без підпису все як раніше.
+    let plain = env.kep("document.pdf", "Без підпису.pdf");
+    client.send(json!({"cmd": "OPEN_FILE", "path": plain}));
+    assert_eq!(report(&client.event("DOCUMENT_READY", &plain)), [json!(1), json!(false), json!(false)]);
+
+    let list = client.send(json!({"cmd": "GET_OPEN_DOCUMENTS"}));
+    assert!(list["documents"].as_array().unwrap().iter().all(|d| d["is_dirty"] == false), "{list}");
+    // Протокол - не правка: вікно закривається без запитань, а на диску нічого не з'явилося.
+    close_window(&ready["hwnd"]);
+    let all = [&container, &letter, &sign, &plain];
+    all.iter().for_each(|path| drop(client.event("DOCUMENT_CLOSED", path)));
+    // «Лист.pdf» показували дві вкладки: власна і вкладка його підпису.
+    assert!(all.iter().all(|path| is_unlocked(path)));
+    let pdfs = fs::read_dir(&env.dir).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|e| e == "pdf")).count();
+    assert_eq!(pdfs, 2);
+}
+
+#[test]
+fn signed_file_is_saved_alongside_if_asked() {
+    if !has_kep_library() {
+        return;
+    }
+    let mut env = Env::new("kep-save", "Tabs");
+    env.kep_settings(json!({"auto_save_mode": "AutoSaveAlongside"}));
+    let letter = env.kep("document.pdf", "Лист.pdf");
+    let before = fs::read(&letter).unwrap();
+    env.kep("detached.p7s", "Лист.pdf.p7s");
+    let first = env.launch(&[&letter]);
+    let mut client = env.client();
+    let ready = client.event("DOCUMENT_READY", &letter);
+    assert_eq!(ready["pages"], 2);
+    let saved = env.dir.join("Лист_з_протоколом.pdf");
+    let start = Instant::now();
+    while !saved.is_file() {
+        assert!(start.elapsed() < TIMEOUT, "файл із протоколом не з'явився");
+        thread::sleep(Duration::from_millis(20));
+    }
+    close_window(&ready["hwnd"]);
+    let closed = client.event("DOCUMENT_CLOSED", &letter);
+    assert_eq!(closed["final_path"], json!(saved));
+    assert_eq!(fs::read(&letter).unwrap(), before);
+
+    // Другого разу готовий файл не перезаписується.
+    env.wait_exit(first);
+    let text = fs::read(&saved).unwrap();
+    env.launch(&[&letter]);
+    let mut client = env.client();
+    let ready = client.event("DOCUMENT_READY", &letter);
+    thread::sleep(Duration::from_millis(300));
+    close_window(&ready["hwnd"]);
+    assert_eq!(client.event("DOCUMENT_CLOSED", &letter)["final_path"], json!(letter));
+    assert_eq!(fs::read(&saved).unwrap(), text);
 }
 
 fn close_window(hwnd: &Value) {

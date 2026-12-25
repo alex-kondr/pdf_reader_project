@@ -1,6 +1,7 @@
 use std::{
     env, fs,
     path::{Path, PathBuf},
+    process::Command,
 };
 
 const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -25,6 +26,7 @@ const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=libs");
+    println!("cargo:rerun-if-changed=kep_helper");
 
     winresource::WindowsResource::new()
         .set_manifest(MANIFEST)
@@ -50,4 +52,25 @@ fn main() {
             fs::copy(&src, &dst).unwrap_or_else(|e| panic!("не вдалося скопіювати {}: {e}", src.display()));
         }
     }
+
+    build_kep_helper(&out, profile_dir);
+}
+
+/// Помічник для 32-бітної `EUSignCP.dll` збирається разом із застосунком.
+/// Власна папка збірки: спільну зараз тримає зовнішній Cargo.
+fn build_kep_helper(out: &Path, profile_dir: &Path) {
+    const TARGET: &str = "i686-pc-windows-msvc";
+    let dir = out.join("kep_helper");
+    let status = Command::new(env::var_os("CARGO").unwrap())
+        .args(["build", "--release", "--locked", "--package", "kep_helper", "--bin", "kep_helper", "--target", TARGET, "--target-dir"])
+        .arg(&dir)
+        // Прапорці зовнішньої збірки призначені для 64-бітної цілі.
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .env_remove("RUSTFLAGS")
+        .status()
+        .expect("не вдалося запустити Cargo для kep_helper");
+    assert!(status.success(), "не вдалося зібрати kep_helper; виконайте: rustup target add {TARGET}");
+    let built = dir.join(TARGET).join("release/kep_helper.exe");
+    println!("cargo:rustc-env=KEP_HELPER={}", built.display());
+    fs::copy(&built, profile_dir.join("kep_helper.exe")).expect("не вдалося скопіювати kep_helper.exe");
 }

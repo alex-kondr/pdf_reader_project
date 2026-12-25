@@ -3,8 +3,12 @@
 use crate::{
     branding,
     compressor::dialog_ui::{self as shrink_ui, Dialog as ShrinkDialog},
-    config::{self, DropMode, StampSettings, Settings, WindowGeometry, WindowMode},
-    documents::{Documents, UiMessage, is_a6, spawn_window},
+    config::{self, DropMode, KepAutoSave, KepSettings, StampSettings, Settings, WindowGeometry, WindowMode},
+    documents::{Documents, SignJob, UiMessage, is_a6, spawn_window},
+    kep_crypto::{
+        Summary, auto_pair, client,
+        panel::{self as sign_ui, Panel as SignPanel},
+    },
     ocr_lasso::{Copied, Outcome},
     page_editor::{PageAction, Thumbs, ask},
     pdf_engine::{
@@ -24,6 +28,7 @@ use crate::{
     },
     viewer::{self, Action, TextureCache, View, Zoom},
 };
+use kep_helper::{Failure as KepFailure, Status};
 use eframe::egui::{self, Align, Color32, Key, KeyboardShortcut, Layout, Modifiers, RichText, Ui, ViewportCommand};
 use std::{
     collections::HashMap,
@@ -36,10 +41,19 @@ use std::{
 };
 
 enum TabState {
-    Loading { converting: bool },
+    Loading(&'static str),
+    /// Окремий підпис, до якого треба вказати файл-оригінал. `ask` - ще не питали.
+    OriginalNeeded { ask: bool },
     Password { input: String, wrong: bool, focus: bool },
     Failed(String),
     Open(Box<View>),
+}
+
+/// Перевірений підпис документа.
+struct Kep {
+    summary: Summary,
+    /// Перша сторінка протоколу.
+    report: Page,
 }
 
 struct Tab {
@@ -55,12 +69,15 @@ struct Tab {
     converted: bool,
     /// Файл має вбудований цифровий підпис.
     signed: bool,
+    kep: Option<Kep>,
+    /// Чому підпис поруч із документом не перевірено.
+    kep_note: Option<String>,
     saving: bool,
     close_after_save: bool,
     /// Користувач відмовився зберігати зміни.
     discard: bool,
     stamps: StampDraft,
-    /// Масштаб до відкриття панелі штампів: з нею сторінку показано цілою.
+    /// Масштаб до розміщення штампів чи відмітки КЕП: тоді сторінку показано цілою.
     zoom_before: Option<Zoom>,
 }
 
@@ -74,6 +91,22 @@ impl Tab {
             TabState::Open(view) => Some(view),
             _ => None,
         }
+    }
+
+    /// Назва для PDF, якого ще немає на диску. Оригінал поруч із підписом перезаписувати не пропонуємо.
+    fn save_name(&self) -> String {
+        if self.kep.is_none() {
+            return format!("{}.pdf", stem(&self.path));
+        }
+        let [plain, with_report] = auto_pair::report_names(&self.path);
+        let path = if plain.exists() { with_report } else { plain };
+        path.file_name().unwrap_or_default().to_string_lossy().into_owned()
+    }
+
+    /// Місце першої сторінки протоколу в документі.
+    fn report_page(&self) -> Option<usize> {
+        let report = self.kep.as_ref()?.report;
+        self.view()?.model().pages().iter().position(|p| p.is_same_sheet(&report))
     }
 
     fn is_dirty(&self) -> bool {
@@ -144,6 +177,8 @@ pub struct App {
     gemini_input: String,
     has_gemini_key: bool,
     stamps: StampPanel,
+    signer: SignPanel,
+    updating_authorities: bool,
 }
 
 const THUMB_CACHE_MB: usize = 48;
@@ -162,6 +197,8 @@ impl App {
             thumb_cache: TextureCache::new(THUMB_CACHE_MB),
             geometry: settings.window,
             stamps: StampPanel::new(&settings.stamps),
+            signer: SignPanel::new(),
+            updating_authorities: false,
             settings,
             tabs: Vec::new(),
             active: 0,
@@ -191,6 +228,10 @@ impl App {
 
     fn select(&mut self, index: usize) {
         self.active = index;
+        // Панель підписання належить документу, для якого її відкрили.
+        if self.signer.doc().is_some_and(|d| self.tabs.get(index).is_none_or(|t| t.id != *d)) {
+            self.close_signer();
+        }
         self.page_input = None;
     }
 
@@ -205,7 +246,7 @@ impl App {
                 }
                 UiMessage::Converting(id) => {
                     if let Some(tab) = self.tab_mut(&id) {
-                        tab.state = TabState::Loading { converting: true };
+                        tab.state = TabState::Loading("Перетворення на PDF...");
                     }
                 }
                 UiMessage::Opened { id, info, converted } => {
@@ -213,6 +254,31 @@ impl App {
                         (tab.file_size, tab.signed, tab.converted) = (info.file_size, info.signed, converted);
                         tab.state = TabState::Open(Box::new(View::new(info.sizes)));
                     }
+                }
+                UiMessage::Checking(id) => {
+                    if let Some(tab) = self.tab_mut(&id) {
+                        tab.state = TabState::Loading("Перевірка КЕП...");
+                    }
+                }
+                UiMessage::OriginalNeeded(id) => {
+                    if let Some(tab) = self.tab_mut(&id) {
+                        tab.state = TabState::OriginalNeeded { ask: true };
+                    }
+                }
+                UiMessage::Report { id, sources, summary } => self.show_report(ctx, &id, sources, summary),
+                UiMessage::KepNote { id, text } => {
+                    if let Some(tab) = self.tab_mut(&id) {
+                        tab.kep_note = Some(text);
+                    }
+                }
+                UiMessage::KeyAliases(names) => self.signer.set_aliases(names),
+                UiMessage::KeyDevices(devices) => self.signer.set_devices(devices),
+                UiMessage::KeyOpened(result) => self.key_opened(ctx, result),
+                UiMessage::Signed(result) => self.finish_signing(ctx, result),
+                UiMessage::AuthoritiesUpdated(result) => {
+                    self.updating_authorities = false;
+                    let text = result.err().unwrap_or_else(|| "Сертифікати надавачів оновлено.".into());
+                    self.show_message(ctx, &text, 5.0);
                 }
                 UiMessage::Attached { id, token, sources, errors } => self.finish_adding(ctx, &id, token, sources, errors),
                 UiMessage::Saved { id, path, info, stamped } => self.finish_save(ctx, &id, path, info, stamped),
@@ -356,6 +422,12 @@ impl App {
                         self.docs.load_text(&id, page);
                     }
                 }
+                Action::StampMoved { at, .. } if self.signer.doc().is_some() => {
+                    let page = self.signer.badge_page();
+                    if let Some(size) = page.and_then(|p| Some(self.view_mut()?.page_size(p))) {
+                        self.signer.drag(size, at);
+                    }
+                }
                 Action::StampMoved { id, at } => {
                     if let Some(Tab { state: TabState::Open(view), stamps, .. }) = self.tabs.get_mut(self.active) {
                         StampPanel::drag(stamps, view.page_size(0), id, at);
@@ -476,6 +548,9 @@ impl App {
         self.prompt.take_if(|p| matches!(p, Prompt::Unsaved(i) | Prompt::Signed(i, _) if i == id));
         self.shrink.take_if(|d| d.doc == *id);
         self.print.take_if(|d| d.doc == *id);
+        if self.signer.doc() == Some(id) {
+            self.close_signer();
+        }
         if i < self.active || self.active >= self.tabs.len() {
             self.select(self.active.saturating_sub(1));
         }
@@ -527,12 +602,14 @@ impl App {
             id,
             path,
             file_size: 0,
-            state: TabState::Loading { converting: false },
+            state: TabState::Loading("Відкриття..."),
             painted: false,
             ready_sent: false,
             thumbs: Thumbs::default(),
             converted: false,
             signed: false,
+            kep: None,
+            kep_note: None,
             saving: false,
             close_after_save: false,
             discard: false,
@@ -665,7 +742,7 @@ impl App {
     fn save(&mut self, ctx: &egui::Context, frame: &eframe::Frame, index: usize, choose: bool) -> bool {
         let Some(tab) = self.tabs.get(index).filter(|t| !t.saving && t.view().is_some()) else { return false };
         let target = if choose || tab.converted {
-            let name = format!("{}.pdf", stem(&tab.path));
+            let name = tab.save_name();
             pick_target(frame, "Зберегти як", &tab.path, &name)
         } else if tab.is_dirty() {
             Some(tab.path.clone())
@@ -695,6 +772,7 @@ impl App {
         if self.view_mut().is_none() {
             return;
         }
+        self.close_signer();
         let docs = &self.docs;
         self.stamps.show_up(&mut |r| docs.stamp(r));
     }
@@ -704,13 +782,15 @@ impl App {
         let Some(tab) = self.tabs.get_mut(self.active) else { return };
         let TabState::Open(view) = &mut tab.state else { return };
         view.overlays.clear();
-        match tab.zoom_before {
-            None if self.stamps.open => {
-                // Штампи стоять угорі й унизу першої сторінки: показуємо її всю.
-                view.go_to(0);
+        // Штампи стоять угорі й унизу першої сторінки, відмітка КЕП - де завгодно: показуємо всю сторінку.
+        let badge = self.signer.badge_page().filter(|_| self.signer.doc() == Some(&tab.id));
+        let whole = badge.or(self.stamps.open.then_some(0));
+        match (tab.zoom_before, whole) {
+            (None, Some(page)) => {
+                view.go_to(page);
                 tab.zoom_before = Some(std::mem::replace(&mut view.zoom, Zoom::FitPage));
             }
-            Some(zoom) if !self.stamps.open => {
+            (Some(zoom), None) => {
                 if view.zoom == Zoom::FitPage {
                     view.zoom = zoom;
                 }
@@ -734,9 +814,13 @@ impl App {
 
     fn receive_stamp(&mut self, ctx: &egui::Context, reply: StampReply) {
         match reply {
+            StampReply::Badge(picture) => self.signer.receive_badge(ctx, picture),
             StampReply::Page { doc, page, ink, stamped } => {
-                if let Some(Tab { state: TabState::Open(view), stamps, .. }) = self.tab_mut(&doc) {
-                    stamps.receive(page, view.page_size(0), ink, stamped);
+                let badge = self.signer.badge_page().filter(|_| self.signer.doc() == Some(&doc));
+                let Some(Tab { state: TabState::Open(view), stamps, .. }) = self.tabs.iter_mut().find(|t| t.id == doc) else { return };
+                stamps.receive(page, view.page_size(0), ink.clone(), stamped);
+                if let Some(at) = badge.filter(|b| *b < view.page_count() && view.page(*b) == page) {
+                    self.signer.receive_page(page, view.page_size(at), ink);
                 }
             }
             reply => {
@@ -795,6 +879,191 @@ impl App {
         }
     }
 
+    fn change_kep_settings(&mut self, change: impl Fn(&mut KepSettings)) {
+        change(&mut self.settings.kep);
+        if let Err(e) = Settings::update(|s| change(&mut s.kep)) {
+            self.notice = Some(format!("Не вдалося зберегти налаштування: {e}"));
+        }
+    }
+
+    /// Підпис перевірено: додає протокол у кінець документа.
+    fn show_report(&mut self, ctx: &egui::Context, id: &DocId, sources: Vec<(u32, Arc<[[f32; 2]]>)>, summary: Summary) {
+        let auto_save = self.settings.kep.auto_save_mode == KepAutoSave::AutoSaveAlongside;
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == *id) else { return };
+        let TabState::Open(view) = &mut tab.state else { return };
+        // Без доданих файлів протокол і є документом.
+        let report = sources.last().map_or(Page::main(0), |(source, _)| Page { source: *source, index: 0, turn: 0 });
+        view.edit(|m| sources.into_iter().for_each(|(source, sizes)| m.append(source, sizes)));
+        tab.stamps.kep = summary.status != Status::Invalid;
+        tab.kep = Some(Kep { summary, report });
+        // Протоколу в самому файлі немає, тому документ зберігається під новим іменем.
+        tab.converted = true;
+        let (sizes, dirty, path) = (view.model().sizes(), view.model().is_dirty(), tab.path.clone());
+        self.docs.report_shown(id, sizes, dirty);
+        if auto_save {
+            match auto_pair::report_names(&path).into_iter().find(|p| !p.exists()) {
+                Some(target) => self.start_save(ctx, id, target),
+                None => self.show_message(ctx, "PDF із протоколом поруч уже є, тому новий не записано.", 5.0),
+            }
+        }
+    }
+
+    /// Смужка зі станом підпису над документом.
+    fn kep_banner(&mut self, ui: &mut Ui) {
+        let Some(tab) = self.tabs.get(self.active) else { return };
+        let (status, text) = match (&tab.kep, &tab.kep_note) {
+            (Some(kep), _) => (kep.summary.status, &kep.summary.text),
+            (None, Some(note)) => (Status::Unconfirmed, note),
+            _ => return,
+        };
+        let (mark, color) = match status {
+            Status::Valid => ("✔", Color32::from_rgb(24, 120, 60)),
+            Status::Unconfirmed => ("⚠", Color32::from_rgb(170, 95, 0)),
+            Status::Invalid => ("✖", Color32::from_rgb(175, 30, 30)),
+        };
+        let report = tab.report_page();
+        let mut go = false;
+        egui::Panel::top("kep").frame(egui::Frame::new().fill(color).inner_margin(egui::Margin::symmetric(8, 4))).show(ui, |ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                go = report.is_some() && ui.button("Протокол").on_hover_text("Перейти до сторінки протоколу").clicked();
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    let text = RichText::new(format!("{mark} {text}")).color(Color32::WHITE).strong();
+                    ui.add(egui::Label::new(text).truncate());
+                });
+            });
+        });
+        if let (true, Some(page), Some(view)) = (go, report, self.view_mut()) {
+            view.go_to(page);
+        }
+    }
+
+    /// Вибір документа, якого стосується окремий підпис.
+    fn pick_original(&mut self, frame: &eframe::Frame, id: &DocId, sign: &Path) {
+        let dialog = rfd::FileDialog::new().set_parent(frame).set_title("Оберіть файл-оригінал для цього підпису .p7s");
+        let picked = sign.parent().map_or(dialog.clone(), |dir| dialog.set_directory(dir)).pick_file();
+        if let Some(original) = picked {
+            self.docs.unpack(id.clone(), Some(original));
+        }
+    }
+
+    fn open_signer(&mut self) {
+        let Some(id) = self.tabs.get(self.active).filter(|t| t.view().is_some()).map(|t| t.id.clone()) else { return };
+        self.stamps.open = false;
+        self.signer.show_up(id);
+        // Ключ і пристрій могли вибрати в іншому вікні.
+        self.settings.kep = Settings::load().kep;
+        self.docs.warm_kep();
+        self.docs.find_aliases(self.settings.kep.key_path.clone().into());
+    }
+
+    fn close_signer(&mut self) {
+        if self.signer.doc().is_some() {
+            self.signer.close();
+            self.docs.close_key();
+        }
+    }
+
+    fn layout_badge(&mut self, ctx: &egui::Context) {
+        let Some(at) = self.signer.badge_page() else { return };
+        let Some(Tab { state: TabState::Open(view), .. }) = self.tabs.get_mut(self.active) else { return };
+        if at >= view.page_count() || view.scale() <= 0.0 {
+            return;
+        }
+        let zoom = view.scale() as f32 * ctx.pixels_per_point();
+        let docs = &self.docs;
+        view.overlays.extend(self.signer.layout(view.page(at), view.page_size(at), zoom, |r| docs.stamp(r)));
+    }
+
+    /// Остання сторінка самого документа, без протоколу.
+    fn last_own_page(&self) -> usize {
+        let Some(tab) = self.tabs.get(self.active) else { return 0 };
+        let count = tab.view().map_or(1, |v| v.page_count());
+        tab.report_page().filter(|p| *p > 0).unwrap_or(count) - 1
+    }
+
+    fn sign_panel(&mut self, ui: &mut Ui, frame: &eframe::Frame, keys: bool) {
+        if self.signer.doc().is_none() {
+            return;
+        }
+        let last = self.last_own_page();
+        let Some(view) = self.tabs.get(self.active).and_then(|t| t.view()) else { return };
+        let shown = sign_ui::Shown { current: view.current_page(), last, count: view.page_count() };
+        let (panel, settings) = (&mut self.signer, &self.settings.kep);
+        let answers = egui::Panel::right("sign")
+            .resizable(false)
+            .exact_size(270.0)
+            .show(ui, |ui| egui::ScrollArea::vertical().show(ui, |ui| panel.show(ui, settings, shown, keys)).inner)
+            .inner;
+        for answer in answers {
+            match answer {
+                sign_ui::Answer::Close => self.close_signer(),
+                sign_ui::Answer::PickKey => self.pick_key(frame),
+                sign_ui::Answer::FindDevices => self.docs.find_devices(),
+                sign_ui::Answer::OpenKey(password) => self.docs.open_key(self.settings.kep.clone(), password),
+                sign_ui::Answer::Sign { timestamp } => self.start_signing(timestamp),
+                sign_ui::Answer::Settings(new) => self.change_kep_settings(|s| *s = new.clone()),
+                sign_ui::Answer::GoTo(page) => {
+                    if let Some(view) = self.view_mut() {
+                        view.go_to(page);
+                    }
+                }
+            }
+        }
+    }
+
+    fn pick_key(&mut self, frame: &eframe::Frame) {
+        let mut dialog = rfd::FileDialog::new()
+            .set_parent(frame)
+            .set_title("Файл особистого ключа")
+            .add_filter("Ключі", &["dat", "zs2", "jks", "pfx", "p12", "pk8"])
+            .add_filter("Усі файли", &["*"]);
+        if let Some(dir) = Path::new(&self.settings.kep.key_path).parent().filter(|d| d.is_dir()) {
+            dialog = dialog.set_directory(dir);
+        }
+        let Some(path) = dialog.pick_file() else { return };
+        self.change_kep_settings(|s| {
+            s.key_path = path.to_string_lossy().into_owned();
+            s.key_alias.clear();
+        });
+        self.signer.set_aliases(Vec::new());
+        self.docs.find_aliases(path);
+    }
+
+    fn key_opened(&mut self, ctx: &egui::Context, result: Result<kep_helper::Signer, KepFailure>) {
+        if self.signer.doc().is_none() {
+            // Панель закрили, поки ключ читався.
+            return self.docs.close_key();
+        }
+        let last = self.last_own_page();
+        if self.signer.key_opened(result, self.settings.kep.badge, last) {
+            self.start_signing(true);
+        }
+        ctx.request_repaint();
+    }
+
+    fn start_signing(&mut self, timestamp: bool) {
+        let Some(tab) = self.tabs.get(self.active).filter(|t| !t.saving && self.signer.doc() == Some(&t.id)) else { return };
+        let (Some(view), Ok(badge)) = (tab.view(), self.signer.badge()) else { return };
+        let on_disk = !tab.converted && !tab.is_dirty() && badge.is_none();
+        let format = self.settings.kep.format;
+        let targets = auto_pair::sign_targets(&tab.path, format, on_disk);
+        let job = SignJob { pages: view.model().pages().clone(), badge, format, timestamp, targets };
+        self.docs.sign(&tab.id, job);
+        self.signer.signing();
+    }
+
+    fn finish_signing(&mut self, ctx: &egui::Context, result: Result<PathBuf, KepFailure>) {
+        match result {
+            Ok(path) => {
+                self.close_signer();
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                self.show_message(ctx, &format!("Підписано. Поруч із документом створено:\n{name}"), 8.0);
+            }
+            Err(e) if self.signer.doc().is_some() => self.signer.failed(e),
+            Err(e) => self.show_message(ctx, &e.text, 12.0),
+        }
+    }
+
     fn delete_template(&mut self, slot: Slot) {
         let error = std::fs::remove_file(slot.path()).err().filter(|e| e.kind() != std::io::ErrorKind::NotFound);
         self.stamps.forget(slot, error.map(|e| format!("Не вдалося видалити шаблон: {e}")));
@@ -808,8 +1077,7 @@ impl App {
     fn apply_stamps(&mut self, ctx: &egui::Context, frame: &eframe::Frame, stamping: Stamping, copy: bool) {
         let Some(tab) = self.tabs.get(self.active).filter(|t| !t.saving && t.view().is_some()) else { return };
         let target = if copy || tab.converted {
-            let suffix = if copy && !tab.converted { " (зі штампом)" } else { "" };
-            let name = format!("{}{suffix}.pdf", stem(&tab.path));
+            let name = if copy && !tab.converted { format!("{} (зі штампом).pdf", stem(&tab.path)) } else { tab.save_name() };
             pick_target(frame, "Зберегти зі штампами", &tab.path, &name)
         } else {
             Some(tab.path.clone())
@@ -854,6 +1122,7 @@ impl App {
         }
         let (Some(info), Some(i)) = (info, self.tabs.iter().position(|t| t.id == *id)) else { return };
         let tab = &mut self.tabs[i];
+        let report = tab.report_page();
         if let TabState::Open(view) = &mut tab.state {
             let old = view.model().pages().clone();
             self.cache.renumber(id, &old);
@@ -863,6 +1132,9 @@ impl App {
                 self.cache.expire(id, view.page(0));
                 self.thumb_cache.expire(id, view.page(0));
             }
+        }
+        if let (Some(kep), Some(at)) = (&mut tab.kep, report) {
+            kep.report = Page::main(at);
         }
         // Сторінки мають нові джерела, а на першій могли з'явитися штампи.
         tab.stamps.file_changed(stamped);
@@ -1128,6 +1400,9 @@ impl App {
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F2)) {
             if self.stamps.open { self.stamps.open = false } else { self.open_stamps() }
         }
+        if self.signer.doc().is_some() && ctx.egui_wants_keyboard_input() && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            self.close_signer();
+        }
         if self.stamps.open && ctx.egui_wants_keyboard_input() && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             self.stamps.open = false;
         }
@@ -1176,7 +1451,9 @@ impl App {
             }
             if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
                 let drawing = self.view_mut().is_some_and(View::cancel_lasso);
-                if !drawing && !std::mem::take(&mut self.lasso_tool) && !std::mem::take(&mut self.stamps.open) {
+                if !drawing && self.signer.doc().is_some() {
+                    self.close_signer();
+                } else if !drawing && !std::mem::take(&mut self.lasso_tool) && !std::mem::take(&mut self.stamps.open) {
                     self.toast.take_if(|t| t.until < f64::MAX);
                     if let Some(Tab { state: TabState::Open(view), thumbs, .. }) = self.tabs.get_mut(self.active) {
                         view.selection.clear();
@@ -1276,6 +1553,11 @@ impl App {
         }
         if ui.selectable_label(self.stamps.open, "Штампи").on_hover_text("Вхідний номер і штампи (F2)").clicked() && !saving {
             if self.stamps.open { self.stamps.open = false } else { self.open_stamps() }
+        }
+        let signing = self.signer.doc().is_some();
+        let hint = "Підписати документ власним КЕП";
+        if ui.selectable_label(signing, "Підписати").on_hover_text(hint).clicked() && !saving {
+            if signing { self.close_signer() } else { self.open_signer() }
         }
         if ui.add_enabled(!saving, egui::Button::new("Друк")).on_hover_text("Ctrl+P").clicked() {
             self.open_print(ui.ctx());
@@ -1393,6 +1675,8 @@ impl App {
         let mut drop_mode = self.settings.drop_mode;
         let (mut save_key, mut delete_key) = (false, false);
         let (mut intercept, mut a6_printer) = (self.settings.auto_intercept_a6, self.settings.a6_printer.clone());
+        let (mut auto_save, mut update) = (self.settings.kep.auto_save_mode, false);
+        let library = client::is_available();
         // Список принтерів відкривається поза вікном: клацання в ньому не закриває налаштування.
         let popup = egui::Popup::is_any_open(ctx);
         let window = egui::Window::new("Налаштування").open(&mut open).collapsible(false).resizable(false).anchor(egui::Align2::RIGHT_TOP, [-16.0, 60.0]).show(ctx, |ui| {
@@ -1412,6 +1696,22 @@ impl App {
                 ui.label("Принтер:");
                 print_ui::printer_box(ui, "a6-printer", &self.printers, &mut a6_printer, 260.0);
             });
+            ui.separator();
+            ui.label(RichText::new("Електронний підпис (КЕП)").strong());
+            ui.label("Документ із підписаного файлу:");
+            ui.radio_value(&mut auto_save, KepAutoSave::MemoryOnly, "Не записувати на диск, доки не збережу");
+            ui.radio_value(&mut auto_save, KepAutoSave::AutoSaveAlongside, "Одразу зберігати поруч PDF із протоколом");
+            ui.horizontal(|ui| {
+                let button = egui::Button::new("Оновити сертифікати надавачів");
+                let hint = "Завантажити свіжі списки з iit.com.ua. Потрібно, якщо підпис нового надавача не перевіряється.";
+                update = ui.add_enabled(!self.updating_authorities, button).on_hover_text(hint).clicked();
+                if self.updating_authorities {
+                    ui.spinner();
+                }
+            });
+            if !library {
+                ui.colored_label(ui.visuals().warn_fg_color, "⚠ Бібліотеку EUSignCP.dll не знайдено.").on_hover_text(client::NO_LIBRARY);
+            }
             ui.separator();
             ui.label(RichText::new("ШІ-OCR рукописного тексту (Gemini)").strong());
             ui.label(if self.has_gemini_key { "Ключ API збережено." } else { "Ключ API не додано." });
@@ -1447,6 +1747,13 @@ impl App {
                 self.notice = Some(format!("Не вдалося зберегти налаштування: {e}"));
             }
         }
+        if auto_save != self.settings.kep.auto_save_mode {
+            self.change_kep_settings(|s| s.auto_save_mode = auto_save);
+        }
+        if update {
+            self.updating_authorities = true;
+            self.docs.update_authorities();
+        }
         if drop_mode != self.settings.drop_mode {
             self.settings.drop_mode = drop_mode;
             if let Err(e) = Settings::update(|s| s.drop_mode = drop_mode) {
@@ -1468,16 +1775,29 @@ impl App {
         }
     }
 
-    fn content(&mut self, ui: &mut Ui, wanted: &mut Vec<RenderRequest>) {
+    /// Повертає підпис, до якого треба вибрати оригінал.
+    fn content(&mut self, ui: &mut Ui, wanted: &mut Vec<RenderRequest>) -> Option<(DocId, PathBuf)> {
+        let mut pick_original = None;
         let Some(tab) = self.tabs.get_mut(self.active) else {
-            ui.centered_and_justified(|ui| ui.label("Перетягніть сюди PDF, Word чи зображення або натисніть Ctrl+O"));
-            return;
+            ui.centered_and_justified(|ui| ui.label("Перетягніть сюди PDF, Word, зображення чи файл із КЕП або натисніть Ctrl+O"));
+            return None;
         };
-        let mut close = false;
+        let (mut close, mut pick) = (false, false);
         match &mut tab.state {
-            TabState::Loading { converting } => {
-                let text = if *converting { "Перетворення на PDF..." } else { "Відкриття..." };
-                ui.centered_and_justified(|ui| ui.label(text));
+            TabState::Loading(text) => {
+                ui.centered_and_justified(|ui| ui.label(*text));
+            }
+            TabState::OriginalNeeded { ask } => {
+                // Вікно вибору відкриваємо самі, але лише раз: далі - кнопкою.
+                pick = std::mem::take(ask);
+                ui.vertical_centered(|ui| {
+                    ui.add_space(ui.available_height() * 0.35);
+                    ui.heading("Потрібен файл-оригінал");
+                    ui.label("Це окремий підпис: самого документа в ньому немає, і поруч його не знайдено.");
+                    ui.add_space(8.0);
+                    pick |= ui.button("Вибрати файл-оригінал...").clicked();
+                    close = ui.button("Закрити").clicked();
+                });
             }
             TabState::Failed(text) => {
                 ui.vertical_centered(|ui| {
@@ -1507,16 +1827,20 @@ impl App {
                 });
                 if submit {
                     self.docs.retry_with_password(&tab.id, std::mem::take(input));
-                    tab.state = TabState::Loading { converting: false };
+                    tab.state = TabState::Loading("Відкриття...");
                 }
             }
             TabState::Open(view) => {
                 tab.painted |= view.show(ui, &tab.id, &mut self.cache, wanted, self.lasso_tool);
             }
         }
+        if pick {
+            pick_original = Some((tab.id.clone(), tab.path.clone()));
+        }
         if close {
             self.request_close(self.active);
         }
+        pick_original
     }
 
     /// Перша сторінка документів, яких користувач ще не бачить.
@@ -1577,6 +1901,7 @@ impl eframe::App for App {
         // Enter у полі з номером сторінки не накладає штампів.
         let stamp_keys = !self.has_dialog() && !self.show_settings && self.page_input.is_none();
         self.layout_stamps(&ctx);
+        self.layout_badge(&ctx);
         let dropped: Vec<PathBuf> =
             ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_owned()).collect());
         // Під час перетягування з Провідника Windows не надсилає рухів миші, тож питаємо самі.
@@ -1600,6 +1925,7 @@ impl eframe::App for App {
         if self.settings.window_mode == WindowMode::Tabs || self.tabs.len() > 1 {
             egui::Panel::top("tabs").show(ui, |ui| self.tab_bar(ui));
         }
+        self.kep_banner(ui);
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
         let background = if ui.visuals().dark_mode { Color32::from_gray(38) } else { Color32::from_gray(200) };
         let (mut wanted, mut thumbs) = (Vec::new(), Vec::new());
@@ -1608,12 +1934,17 @@ impl eframe::App for App {
         let after = ui.available_rect_before_wrap();
         self.thumbs_area = egui::Rect::from_min_max(before.min, egui::pos2(after.min.x, before.max.y));
         self.stamp_panel(ui, frame, stamp_keys);
-        egui::CentralPanel::no_frame()
+        self.sign_panel(ui, frame, stamp_keys);
+        let original = egui::CentralPanel::no_frame()
             .frame(egui::Frame::new().fill(background))
             .show(ui, |ui| {
                 self.docs.set_viewport(ui.available_size().into(), ctx.pixels_per_point());
-                self.content(ui, &mut wanted);
-            });
+                self.content(ui, &mut wanted)
+            })
+            .inner;
+        if let Some((id, path)) = original {
+            self.pick_original(frame, &id, &path);
+        }
         // Спершу сторінка, яку читають, потім мініатюри.
         wanted.append(&mut thumbs);
         for action in actions {
@@ -1652,7 +1983,7 @@ impl eframe::App for App {
 
 fn unsupported_text(kind: FileKind) -> &'static str {
     match kind {
-        FileKind::Cms | FileKind::Asic => "Це файл з електронним підписом (КЕП). Перевірка КЕП ще не реалізована.",
+        FileKind::Cms | FileKind::Asic => "Файл пошкоджено або це не електронний підпис.",
         _ => "Непідтримуваний тип файлу.",
     }
 }
@@ -1667,7 +1998,7 @@ fn pick_files(frame: &eframe::Frame, title: &str) -> Vec<PathBuf> {
         .set_title(title)
         .add_filter(
             "Документи",
-            &["pdf", "docx", "doc", "rtf", "jpg", "jpeg", "png", "bmp", "webp", "tif", "tiff"],
+            &["pdf", "docx", "doc", "rtf", "jpg", "jpeg", "png", "bmp", "webp", "tif", "tiff", "p7s", "asice", "asics"],
         )
         .add_filter("Усі файли", &["*"])
         .pick_files()

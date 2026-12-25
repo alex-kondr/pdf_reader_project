@@ -36,6 +36,8 @@ pub struct Draft {
     asked: Option<Page>,
     ink: Option<Arc<Ink>>,
     stamped: bool,
+    /// Документ має перевірений підпис: верхній штамп - «КЕП».
+    pub kep: bool,
 }
 
 impl Draft {
@@ -114,6 +116,8 @@ pub struct Panel {
     pub manager: bool,
     /// Верхній і нижній штампи; `None` - не ставити.
     chosen: [Option<Slot>; 2],
+    /// Для якого документа й результату перевірки КЕП вибрано верхній штамп.
+    chosen_for: Option<(DocId, bool)>,
     date: String,
     /// Намальовані штампи поточного документа.
     shown: HashMap<Slot, Shown>,
@@ -157,6 +161,7 @@ impl Panel {
             focus_number: false,
             manager: false,
             chosen: [settings.top, settings.bottom],
+            chosen_for: None,
             date: Date::today().to_string(),
             shown: HashMap::new(),
             asked: HashMap::new(),
@@ -174,6 +179,7 @@ impl Panel {
             self.date = Date::today().to_string();
             self.refresh(send);
         }
+        self.chosen_for = None;
         (self.open, self.focus_number, self.queued) = (true, true, None);
     }
 
@@ -224,7 +230,7 @@ impl Panel {
                 self.install_error = result.err().map(|e| format!("«{}»: {e}", slot.name()));
                 self.refresh(send);
             }
-            StampReply::Page { .. } => {}
+            StampReply::Page { .. } | StampReply::Badge(_) => {}
         }
     }
 
@@ -251,6 +257,10 @@ impl Panel {
             draft.reset_page(page);
             send(StampRequest::Page { doc: doc.clone(), page });
         }
+        if self.chosen_for.as_ref().is_none_or(|(d, kep)| d != doc || *kep != draft.kep) {
+            self.chosen[0] = if draft.kep { Some(Slot::Kep) } else { settings.top };
+            self.chosen_for = Some((doc.clone(), draft.kep));
+        }
         let grid = Grid::of(size);
         let active = self.active();
         let date = self.date().unwrap_or_else(Date::today);
@@ -273,7 +283,7 @@ impl Panel {
             .filter_map(|(id, (shown, spot))| {
                 let (shown, spot) = (shown?, spot?);
                 let covers = draft.ink.as_ref().is_some_and(|i| i.score(spot.rect, spot.empty) > TOLERANCE);
-                Some(Overlay { id, texture: shown.texture.id(), rect: grid.to_view(spot.rect), warn: covers })
+                Some(Overlay { id, page: 0, texture: shown.texture.id(), rect: grid.to_view(spot.rect), warn: covers })
             })
             .collect()
     }
@@ -372,7 +382,9 @@ impl Panel {
                 ui.radio_value(&mut self.chosen[row], slot, text);
             }
         }
-        [new.top, new.bottom] = self.chosen;
+        // Штамп, підставлений за перевіркою підпису, не стає звичним вибором.
+        new.top = if draft.kep { settings.top } else { self.chosen[0] };
+        new.bottom = self.chosen[1];
 
         ui.add_space(6.0);
         if ui.button("Шаблони штампів...").clicked() {
@@ -507,7 +519,7 @@ impl Panel {
 impl Draft {
     fn reset_page(&mut self, page: Page) {
         let number = std::mem::take(&mut self.number);
-        *self = Self { number, asked: Some(page), ..Self::default() };
+        *self = Self { number, asked: Some(page), kep: self.kep, ..Self::default() };
     }
 
     /// Рушій перевірив сторінку.
@@ -568,7 +580,7 @@ mod tests {
                         let ink = Ink::new([595, 842], &vec![255; 595 * 842]);
                         self.draft.receive(page, A4, Some(Arc::new(ink)), false);
                     }
-                    StampRequest::Install { .. } => {}
+                    StampRequest::Install { .. } | StampRequest::Badge { .. } => {}
                 }
             }
         }
@@ -667,5 +679,33 @@ mod tests {
         assert!(r[0] >= 0.0 && r[3] <= A4[1] + 0.01, "{r:?}");
         // Верхній штамп лишився на місці.
         assert!((bench.overlays[0].rect[0] - TOP[0]).abs() < 0.01);
+    }
+
+    #[test]
+    fn verified_document_gets_the_kep_stamp_only_for_itself() {
+        let mut bench = Bench::new();
+        let run = |bench: &mut Bench| {
+            let mut answers = Vec::new();
+            for _ in 0..3 {
+                answers.extend(bench.frame(vec![]));
+                bench.answer();
+            }
+            answers
+        };
+        let usual = bench.settings.top;
+        run(&mut bench);
+        assert_eq!(bench.panel.chosen[0], usual);
+        // Перевірка закінчилася, коли панель уже відкрито.
+        bench.draft.kep = true;
+        let answers = run(&mut bench);
+        assert_eq!(bench.panel.chosen[0], Some(Slot::Kep));
+        assert!(!answers.iter().any(|a| matches!(a, Answer::Settings(_))), "звичний вибір не змінюється");
+        // Користувач усе одно може вибрати інший штамп.
+        bench.panel.chosen[0] = Some(Slot::NoKep);
+        run(&mut bench);
+        assert_eq!(bench.panel.chosen[0], Some(Slot::NoKep));
+        bench.draft.kep = false;
+        run(&mut bench);
+        assert_eq!(bench.panel.chosen[0], usual);
     }
 }

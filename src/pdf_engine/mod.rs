@@ -21,7 +21,7 @@ pub use save::same_path;
 use page_model::{Page, Pages};
 use shrink::{Shrink, Step};
 use sniffer::FileKind;
-use stamping::{StampReply, StampRequest, Stamps};
+use stamping::{Badge, StampReply, StampRequest, Stamps};
 use crate::stamps::Stamping;
 use text_layer::{PageText, PtRect, RawChar};
 use std::{
@@ -164,10 +164,14 @@ pub struct Input {
     pub temporary: bool,
 }
 
+/// Викликається в потоці рушія.
+type Exported = Box<dyn FnOnce(Result<(), String>) + Send>;
+
 enum Command {
     Open { id: DocId, input: Input, password: Option<String> },
     Attach { id: DocId, token: u64, files: Vec<Result<Input, String>> },
     Save { id: DocId, pages: Pages, target: PathBuf, copy: bool, stamping: Option<Stamping> },
+    Export { id: DocId, pages: Pages, target: PathBuf, badge: Option<Badge>, done: Exported },
     Stamp(StampRequest),
     Close { id: DocId },
     Text { id: DocId, page: Page },
@@ -234,6 +238,18 @@ impl Engine {
     /// Записує `pages` у `target`. `copy` - окремий файл, документ лишається при своєму.
     pub fn save(&self, id: DocId, pages: Pages, target: PathBuf, copy: bool, stamping: Option<Stamping>) {
         self.push(Command::Save { id, pages, target, copy, stamping });
+    }
+
+    /// Записує сторінки в новий файл; документ лишається при своєму і вважається не збереженим.
+    pub fn export(
+        &self,
+        id: DocId,
+        pages: Pages,
+        target: PathBuf,
+        badge: Option<Badge>,
+        done: impl FnOnce(Result<(), String>) + Send + 'static,
+    ) {
+        self.push(Command::Export { id, pages, target, badge, done: Box::new(done) });
     }
 
     /// Підготовка штампів; відповідь - `EngineEvent::Stamp`.
@@ -364,6 +380,10 @@ fn run(dll: &Path, shared: &Shared, on_event: impl Fn(EngineEvent)) {
                     });
                 }
             }
+            Task::Command(Command::Export { id, pages, target, badge, done }) => done(match (docs.get_mut(&id), &pdfium) {
+                (Some(doc), Ok(api)) => doc.export(api, &pages, &target, badge.as_ref()),
+                _ => Err("Документ закрито.".into()),
+            }),
             Task::Command(Command::Close { id }) => {
                 if let (Some(doc), Ok(api)) = (docs.remove(&id), &pdfium) {
                     doc.close(api);

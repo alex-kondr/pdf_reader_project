@@ -1,0 +1,4 @@
+# 32-бітна ціль потрібна для kep_helper: бібліотека підпису EUSignCP.dll офіційно є лише 32-бітною.
+[toolchain]
+channel = "stable"
+targets = ["i686-pc-windows-msvc"]

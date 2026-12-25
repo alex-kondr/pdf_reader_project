@@ -1,3 +1,6 @@
+[workspace]
+members = ["kep_helper"]
+
 [package]
 name = "pdf_workstation"
 version = "0.1.0"
@@ -11,17 +14,20 @@ arboard = { version = "3", default-features = false }
 eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts", "clipboard"] }
 flate2 = "1"
 jpeg-encoder = { version = "0.6", features = ["simd"] }
+kep_helper = { path = "kep_helper" }
 libloading = "0.8"
 lopdf = { version = "0.48", default-features = false, features = ["rayon"] }
 raw-window-handle = "0.6"
 rfd = "0.18"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11"
 subsetter = { version = "0.2.6", default-features = false }
 ttf-parser = "0.25"
 ureq = "3"
 windows = { version = "0.101", features = [
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Imaging",
     "Win32_Graphics_Printing",
@@ -40,6 +46,7 @@ windows = { version = "0.101", features = [
     "Win32_UI_HiDpi",
     "Win32_UI_WindowsAndMessaging",
 ] }
+zeroize = "1"
 
 [build-dependencies]
 winresource = "0.1"

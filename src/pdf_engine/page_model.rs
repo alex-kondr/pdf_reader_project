@@ -128,6 +128,16 @@ impl PageModel {
         new
     }
 
+    /// Додає в кінець сторінки, які належать самому документу (протокол КЕП): це не правка,
+    /// тому скасувати її не можна і документ не стає зміненим.
+    pub fn append(&mut self, source: u32, sizes: Arc<[PageSize]>) {
+        let new: Vec<Page> = (0..sizes.len() as u32).map(|index| Page { source, index, turn: 0 }).collect();
+        self.sizes.insert(source, sizes);
+        for list in [&mut self.pages, &mut self.saved].into_iter().chain(&mut self.undo).chain(&mut self.redo) {
+            *list = [&list[..], &new].concat().into();
+        }
+    }
+
     /// Вставляє всі сторінки файлів однією операцією. Повертає їхні місця.
     pub fn insert(&mut self, at: usize, sources: Vec<(u32, Arc<[PageSize]>)>) -> Range<usize> {
         let at = at.min(self.pages.len());
@@ -179,6 +189,20 @@ mod tests {
         m.undo();
         m.rotate(&[0].into(), 1);
         assert!(!m.can_redo());
+    }
+
+    #[test]
+    fn appended_pages_belong_to_the_document() {
+        let mut m = PageModel::new(vec![A4; 2].into());
+        m.append(1, vec![A4].into());
+        assert!(!m.is_dirty() && !m.can_undo());
+        assert_eq!(order(&m), [(0, 0, 0), (0, 1, 0), (1, 0, 0)]);
+        // Правки, зроблені ще до появи протоколу, скасовуються, а протокол лишається.
+        m.delete(&[0].into());
+        m.append(2, vec![A4].into());
+        m.undo();
+        assert!(!m.is_dirty());
+        assert_eq!(order(&m), [(0, 0, 0), (0, 1, 0), (1, 0, 0), (2, 0, 0)]);
     }
 
     #[test]

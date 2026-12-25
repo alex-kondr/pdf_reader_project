@@ -868,80 +868,93 @@ impl App {
     }
 
     fn toolbar(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
-        ui.horizontal(|ui| {
-            if ui.button("Відкрити").on_hover_text("Ctrl+O").clicked() {
-                self.open_dialog(frame);
-            }
-            if let Some(tab) = self.tabs.get(self.active).filter(|t| t.view().is_some()) {
-                let (saving, changed) = (tab.saving, tab.is_dirty() || tab.converted);
-                let save = ui.add_enabled(changed && !saving, egui::Button::new("Зберегти")).on_hover_text("Ctrl+S");
-                let save_as = ui
-                    .add_enabled(!saving, egui::Button::new("Зберегти як..."))
-                    .on_hover_text("Ctrl+Shift+S");
-                if save.clicked() || save_as.clicked() {
-                    self.save(ui.ctx(), frame, self.active, save_as.clicked());
-                }
-                ui.separator();
-                let hint = "Панель мініатюр (F4)";
-                if ui.selectable_label(self.settings.thumbnails, "Сторінки").on_hover_text(hint).clicked() {
-                    self.toggle_thumbnails();
-                }
-            }
-            ui.separator();
-            let mut page_input = self.page_input.take();
-            if let Some(view) = self.view_mut() {
-                let (current, count) = (view.current_page(), view.page_count());
-                if ui.add_enabled(current > 0, egui::Button::new("<")).on_hover_text("Попередня сторінка").clicked() {
-                    view.go_to(current - 1);
-                }
-                let mut text = page_input.clone().unwrap_or_else(|| (current + 1).to_string());
-                let edit = ui.add(egui::TextEdit::singleline(&mut text).desired_width(44.0));
-                if edit.lost_focus() {
-                    if let Ok(n) = text.trim().parse::<usize>()
-                        && page_input.is_some()
-                    {
-                        view.go_to(n.saturating_sub(1));
-                    }
-                    page_input = None;
-                } else {
-                    page_input = edit.has_focus().then_some(text);
-                }
-                ui.label(format!("/ {count}"));
-                if ui.add_enabled(current + 1 < count, egui::Button::new(">")).on_hover_text("Наступна сторінка").clicked()
-                {
-                    view.go_to(current + 1);
-                }
-                ui.separator();
-                if ui.button("-").on_hover_text("Зменшити (Ctrl+-)").clicked() {
-                    view.zoom_by(1.0 / 1.2);
-                }
-                ui.add_sized([48.0, 20.0], egui::Label::new(format!("{:.0}%", view.zoom_factor() * 100.0)));
-                if ui.button("+").on_hover_text("Збільшити (Ctrl++)").clicked() {
-                    view.zoom_by(1.2);
-                }
-                for (zoom, text) in [(Zoom::FitWidth, "По ширині"), (Zoom::FitPage, "Сторінка"), (Zoom::Custom(1.0), "100%")] {
-                    if ui.selectable_label(view.zoom == zoom, text).clicked() {
-                        view.zoom = zoom;
-                    }
-                }
-            }
-            self.page_input = page_input;
+        // «Налаштування» завжди праворуч угорі, решта за браком місця переходить на наступний рядок.
+        let area = ui.available_rect_before_wrap();
+        let mut corner = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(egui::Rect::from_min_size(area.min, egui::vec2(area.width(), ui.spacing().interact_size.y)))
+                .layout(Layout::right_to_left(Align::Center)),
+        );
+        let button = corner.button("Налаштування");
+        self.settings_button = button.rect;
+        if button.clicked() {
+            self.show_settings = !self.show_settings;
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.set_max_width(area.width() - button.rect.width() - 2.0 * ui.spacing().item_spacing.x);
+            toolbar_group(ui, "file", |ui| self.file_buttons(ui, frame));
             if self.view_mut().is_some() {
-                ui.separator();
-                ui.toggle_value(&mut self.lasso_tool, "Ласо").on_hover_text(
-                    "Розпізнати й скопіювати обведений фрагмент.\n\
-                     Без кнопки: права кнопка миші або Shift + ліва.\n\
-                     З Alt - через Gemini, для рукописного тексту.",
-                );
+                toolbar_group(ui, "page", |ui| self.page_buttons(ui));
+                toolbar_group(ui, "zoom", |ui| self.zoom_buttons(ui));
+                toolbar_group(ui, "lasso", |ui| {
+                    ui.toggle_value(&mut self.lasso_tool, "Ласо").on_hover_text(
+                        "Розпізнати й скопіювати обведений фрагмент.\n\
+                         Без кнопки: права кнопка миші або Shift + ліва.\n\
+                         З Alt - через Gemini, для рукописного тексту.",
+                    );
+                });
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let button = ui.button("Налаштування");
-                self.settings_button = button.rect;
-                if button.clicked() {
-                    self.show_settings = !self.show_settings;
-                }
-            });
         });
+    }
+
+    fn file_buttons(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
+        if ui.button("Відкрити").on_hover_text("Ctrl+O").clicked() {
+            self.open_dialog(frame);
+        }
+        let Some(tab) = self.tabs.get(self.active).filter(|t| t.view().is_some()) else { return };
+        let (saving, changed) = (tab.saving, tab.is_dirty() || tab.converted);
+        let save = ui.add_enabled(changed && !saving, egui::Button::new("Зберегти")).on_hover_text("Ctrl+S");
+        let save_as = ui.add_enabled(!saving, egui::Button::new("Зберегти як...")).on_hover_text("Ctrl+Shift+S");
+        if save.clicked() || save_as.clicked() {
+            self.save(ui.ctx(), frame, self.active, save_as.clicked());
+        }
+        ui.separator();
+        let hint = "Панель мініатюр (F4)";
+        if ui.selectable_label(self.settings.thumbnails, "Сторінки").on_hover_text(hint).clicked() {
+            self.toggle_thumbnails();
+        }
+    }
+
+    fn page_buttons(&mut self, ui: &mut Ui) {
+        let mut page_input = self.page_input.take();
+        let Some(view) = self.view_mut() else { return };
+        let (current, count) = (view.current_page(), view.page_count());
+        if ui.add_enabled(current > 0, egui::Button::new("<")).on_hover_text("Попередня сторінка").clicked() {
+            view.go_to(current - 1);
+        }
+        let mut text = page_input.clone().unwrap_or_else(|| (current + 1).to_string());
+        let edit = ui.add(egui::TextEdit::singleline(&mut text).desired_width(44.0));
+        if edit.lost_focus() {
+            if let Ok(n) = text.trim().parse::<usize>()
+                && page_input.is_some()
+            {
+                view.go_to(n.saturating_sub(1));
+            }
+            page_input = None;
+        } else {
+            page_input = edit.has_focus().then_some(text);
+        }
+        ui.label(format!("/ {count}"));
+        if ui.add_enabled(current + 1 < count, egui::Button::new(">")).on_hover_text("Наступна сторінка").clicked() {
+            view.go_to(current + 1);
+        }
+        self.page_input = page_input;
+    }
+
+    fn zoom_buttons(&mut self, ui: &mut Ui) {
+        let Some(view) = self.view_mut() else { return };
+        if ui.button("-").on_hover_text("Зменшити (Ctrl+-)").clicked() {
+            view.zoom_by(1.0 / 1.2);
+        }
+        ui.add_sized([48.0, 20.0], egui::Label::new(format!("{:.0}%", view.zoom_factor() * 100.0)));
+        if ui.button("+").on_hover_text("Збільшити (Ctrl++)").clicked() {
+            view.zoom_by(1.2);
+        }
+        for (zoom, text) in [(Zoom::FitWidth, "По ширині"), (Zoom::FitPage, "Сторінка"), (Zoom::Custom(1.0), "100%")] {
+            if ui.selectable_label(view.zoom == zoom, text).clicked() {
+                view.zoom = zoom;
+            }
+        }
     }
 
     fn tab_bar(&mut self, ui: &mut Ui) {
@@ -1287,6 +1300,30 @@ fn size_text(bytes: u64) -> String {
 }
 
 /// Системний шрифт Windows: звичний вигляд і повна кирилиця.
+/// Група кнопок панелі: якщо не вміщується в рядок, переходить на наступний цілою.
+/// Ширину беремо з попереднього кадру.
+fn toolbar_group(ui: &mut Ui, name: &str, add: impl FnOnce(&mut Ui)) {
+    let id = ui.scope_id().with(name);
+    let known: f32 = ui.data(|d| d.get_temp(id)).unwrap_or(0.0);
+    if ui.cursor().min.x > ui.max_rect().min.x + 1.0 {
+        let separator = 6.0 + 2.0 * ui.spacing().item_spacing.x;
+        if known + separator > ui.available_size_before_wrap().x {
+            ui.end_row();
+        } else {
+            ui.separator();
+        }
+    }
+    let start = ui.cursor().min;
+    add(ui);
+    let end = ui.cursor().min;
+    // Групу розірвало: наступного кадру вона почнеться з нового рядка.
+    let width = if end.y > start.y + 1.0 { f32::INFINITY } else { end.x - start.x - ui.spacing().item_spacing.x };
+    if width != known {
+        ui.data_mut(|d| d.insert_temp(id, width));
+        ui.ctx().request_repaint();
+    }
+}
+
 fn setup_style(ctx: &egui::Context) {
     let fonts_dir = std::env::var_os("WINDIR").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from).join("Fonts");
     let mut fonts = egui::FontDefinitions::default();
@@ -1303,4 +1340,38 @@ fn setup_style(ctx: &egui::Context) {
     ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
     // Ctrl+/- змінює масштаб документа, а не інтерфейсу.
     ctx.options_mut(|o| o.zoom_with_keyboard = false);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toolbar_groups_wrap_whole_and_stay_visible() {
+        let ctx = egui::Context::default();
+        for width in [900.0, 480.0, 330.0, 700.0, 250.0, 1200.0] {
+            let mut rows = Vec::new();
+            for _ in 0..4 {
+                rows.clear();
+                let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 400.0));
+                let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                let mut output = ctx.run_ui(input, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for name in ["a", "b", "c"] {
+                            toolbar_group(ui, name, |ui| {
+                                rows.push([0; 3].map(|_| ui.add_sized([60.0, 20.0], egui::Button::new(name)).rect));
+                            });
+                        }
+                    });
+                });
+                output.textures_delta.clear();
+            }
+            for group in &rows {
+                assert!(group.iter().all(|r| r.max.x <= width), "{width}: {group:?}");
+                assert!(group.iter().all(|r| (r.min.y - group[0].min.y).abs() < 1.0), "{width}: {group:?}");
+            }
+            let one_row = rows.iter().all(|g| (g[0].min.y - rows[0][0].min.y).abs() < 1.0);
+            assert_eq!(one_row, width >= 700.0, "{width}: {rows:?}");
+        }
+    }
 }

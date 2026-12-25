@@ -1,0 +1,671 @@
+//! Права панель штампів, менеджер шаблонів і живий макет.
+
+use super::{Date, Grid, Placed, Rect, Slot, Stamping, ink_finder::Ink, ink_finder::{MAX_EMPTY, TOLERANCE}, moved};
+use crate::{
+    config::StampSettings,
+    pdf_engine::{
+        DocId,
+        page_model::Page,
+        stamping::{Look, Picture, StampReply, StampRequest},
+    },
+    viewer::Overlay,
+};
+use eframe::egui::{self, Color32, ColorImage, Key, Modifiers, RichText, TextureHandle, TextureOptions, Ui, vec2};
+use std::{collections::HashMap, sync::Arc};
+
+/// Місце одного штампа на сторінці.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Spot {
+    /// Де штамп стояв би без пошуку місця.
+    home: Rect,
+    /// Поточне місце.
+    rect: Rect,
+    /// Прозора смуга знизу.
+    empty: f32,
+    /// Користувач поставив штамп сам: більше не рухаємо.
+    manual: bool,
+}
+
+/// Стан штампування одного документа.
+#[derive(Default)]
+pub struct Draft {
+    pub number: String,
+    /// Верхній і нижній штампи.
+    spots: [Option<Spot>; 2],
+    /// Сторінка, яку просили перевірити, і що там знайдено.
+    asked: Option<Page>,
+    ink: Option<Arc<Ink>>,
+    stamped: bool,
+}
+
+impl Draft {
+    pub fn is_stamped(&self) -> bool {
+        self.stamped
+    }
+
+    /// Документ збережено: першу сторінку треба перевірити наново.
+    pub fn file_changed(&mut self, stamped: bool) {
+        self.asked = None;
+        if stamped {
+            self.number.clear();
+        }
+    }
+
+    /// `stamps` - місце на А4 і прозора смуга знизу.
+    fn place(&mut self, grid: &Grid, stamps: [Option<(Rect, f32)>; 2]) {
+        let homes = stamps.map(|s| s.map(|s| grid.home(s.0)));
+        // Нічого не змінилося: шукати місце наново не треба.
+        if std::array::from_fn(|i| self.spots[i].map(|s| s.home)) == homes {
+            return;
+        }
+        for (i, home) in homes.into_iter().enumerate() {
+            let old = self.spots[i].filter(|s| s.manual);
+            let empty = stamps[i].map_or(0.0, |s| s.1);
+            self.spots[i] = home.map(|home| match old {
+                // Інший штамп лишається там, куди перетягнули попередній.
+                Some(old) => {
+                    let shift = [old.rect[0] - old.home[0], old.rect[1] - old.home[1]];
+                    Spot { home, rect: grid.clamp(moved(home, shift)), empty, manual: true }
+                }
+                None => Spot { home, rect: home, empty, manual: false },
+            });
+        }
+        self.find_places(grid);
+    }
+
+    fn find_places(&mut self, grid: &Grid) {
+        let Some(ink) = &self.ink else { return };
+        let mut ink = ink.clone();
+        for (i, spot) in self.spots.iter_mut().enumerate() {
+            let Some(spot) = spot else { continue };
+            if !spot.manual {
+                spot.rect = grid.clamp(ink.place(spot.home, spot.empty, i == 0));
+            }
+            ink = Arc::new(ink.with_taken(spot.rect));
+        }
+    }
+
+    /// Чи закриває якийсь штамп текст.
+    fn covers_text(&self) -> bool {
+        let Some(ink) = &self.ink else { return false };
+        self.spots.iter().flatten().any(|s| ink.score(s.rect, s.empty) > TOLERANCE)
+    }
+}
+
+struct Shown {
+    look: Look,
+    texture: TextureHandle,
+    rect: Rect,
+    empty: f32,
+}
+
+enum Status {
+    Empty,
+    Broken(String),
+    Ready(TextureHandle),
+}
+
+/// Зразок для менеджера шаблонів: пікселів на пункт.
+const SAMPLE: f32 = 2.0;
+
+pub struct Panel {
+    pub open: bool,
+    focus_number: bool,
+    pub manager: bool,
+    /// Верхній і нижній штампи; `None` - не ставити.
+    chosen: [Option<Slot>; 2],
+    date: String,
+    /// Намальовані штампи поточного документа.
+    shown: HashMap<Slot, Shown>,
+    asked: HashMap<Slot, Look>,
+    errors: HashMap<Slot, String>,
+    slots: HashMap<Slot, Status>,
+    /// Помилка останнього завантаження шаблону.
+    install_error: Option<String>,
+    /// Накласти, щойно буде готовий макет; `true` - в окремий файл.
+    queued: Option<bool>,
+}
+
+pub enum Answer {
+    /// Накласти й зберегти; `copy` - в окремий файл.
+    Apply { stamping: Stamping, copy: bool },
+    PickTemplate(Slot),
+    DeleteTemplate(Slot),
+    /// Змінено калібрування або вибір штампів.
+    Settings(StampSettings),
+}
+
+/// Документ, для якого показано панель.
+pub struct Subject<'a> {
+    pub doc: &'a DocId,
+    pub page: Page,
+    /// Розмір першої сторінки, як її видно.
+    pub size: [f32; 2],
+    /// Пікселів екрана на пункт сторінки.
+    pub zoom: f32,
+    pub draft: &'a mut Draft,
+}
+
+fn slot_label(slot: Option<Slot>) -> &'static str {
+    slot.map_or("Не ставити", Slot::name)
+}
+
+impl Panel {
+    pub fn new(settings: &StampSettings) -> Self {
+        Self {
+            open: false,
+            focus_number: false,
+            manager: false,
+            chosen: [settings.top, settings.bottom],
+            date: Date::today().to_string(),
+            shown: HashMap::new(),
+            asked: HashMap::new(),
+            errors: HashMap::new(),
+            slots: HashMap::new(),
+            install_error: None,
+            queued: None,
+        }
+    }
+
+    /// Відкриває панель і ставить курсор у поле номера.
+    pub fn show_up(&mut self, send: &mut impl FnMut(StampRequest)) {
+        if !self.open {
+            // Програма могла працювати з учорашнього дня.
+            self.date = Date::today().to_string();
+            self.refresh(send);
+        }
+        (self.open, self.focus_number, self.queued) = (true, true, None);
+    }
+
+    /// Перечитує шаблони: їх могли змінити в іншому вікні.
+    pub fn refresh(&mut self, send: &mut impl FnMut(StampRequest)) {
+        self.asked.clear();
+        self.shown.clear();
+        for slot in Slot::ALL {
+            send(StampRequest::Look(Look { slot, text: None, shift: [0.0; 2], scale: [SAMPLE; 2] }));
+        }
+    }
+
+    fn is_sample(look: &Look) -> bool {
+        look.text.is_none() && look.shift == [0.0; 2] && look.scale == [SAMPLE; 2]
+    }
+
+    /// Відповідь рушія, крім `StampReply::Page`: вона належить документу.
+    pub fn receive(&mut self, ctx: &egui::Context, reply: StampReply, send: &mut impl FnMut(StampRequest)) {
+        match reply {
+            StampReply::Look { look, picture } => {
+                let slot = look.slot;
+                let picture = picture.map(|p| p.map(|p| (load(ctx, &p), p.rect, p.empty)));
+                if Self::is_sample(&look) {
+                    self.slots.insert(slot, match &picture {
+                        Ok(Some((texture, ..))) => Status::Ready(texture.clone()),
+                        Ok(None) => Status::Empty,
+                        Err(e) => Status::Broken(e.clone()),
+                    });
+                }
+                if self.asked.get(&slot) != Some(&look) {
+                    return;
+                }
+                self.errors.remove(&slot);
+                match picture {
+                    Ok(Some((texture, rect, empty))) => {
+                        self.shown.insert(slot, Shown { look, texture, rect, empty: empty.min(MAX_EMPTY) });
+                    }
+                    Ok(None) => {
+                        self.shown.remove(&slot);
+                    }
+                    Err(e) => {
+                        self.shown.remove(&slot);
+                        self.errors.insert(slot, e);
+                    }
+                }
+            }
+            StampReply::Installed { result, slot, .. } => {
+                self.install_error = result.err().map(|e| format!("«{}»: {e}", slot.name()));
+                self.refresh(send);
+            }
+            StampReply::Page { .. } => {}
+        }
+    }
+
+    fn date(&self) -> Option<Date> {
+        Date::parse(&self.date)
+    }
+
+    fn is_ready(&self, slot: Slot) -> bool {
+        matches!(self.slots.get(&slot), Some(Status::Ready(_)))
+    }
+
+    /// Вибрані штампи, для яких є шаблони.
+    fn active(&self) -> [Option<Slot>; 2] {
+        self.chosen.map(|s| s.filter(|s| self.is_ready(*s)))
+    }
+
+    /// Просить потрібні картинки й розставляє штампи. Повертає макет для першої сторінки.
+    pub fn layout(&mut self, subject: Subject, settings: &StampSettings, mut send: impl FnMut(StampRequest)) -> Vec<Overlay> {
+        let Subject { doc, page, size, zoom, draft } = subject;
+        if !self.open {
+            return Vec::new();
+        }
+        if draft.asked != Some(page) {
+            draft.reset_page(page);
+            send(StampRequest::Page { doc: doc.clone(), page });
+        }
+        let grid = Grid::of(size);
+        let active = self.active();
+        let date = self.date().unwrap_or_else(Date::today);
+        for slot in active.into_iter().flatten() {
+            let text = slot.entry_text(draft.number.trim(), date);
+            let shift = if text.is_some() { settings.shift(slot) } else { [0.0; 2] };
+            let look = Look { slot, text, shift, scale: grid.scale.map(|s| s * zoom) };
+            if self.asked.get(&slot) != Some(&look) {
+                self.asked.insert(slot, look.clone());
+                send(StampRequest::Look(look));
+            }
+        }
+        // Поки малюється новий вигляд, показуємо попередній того самого штампа.
+        let shown = active.map(|s| s.and_then(|s| self.shown.get(&s)));
+        draft.place(&grid, shown.map(|s| s.map(|s| (s.rect, s.empty))));
+        shown
+            .into_iter()
+            .zip(draft.spots)
+            .enumerate()
+            .filter_map(|(id, (shown, spot))| {
+                let (shown, spot) = (shown?, spot?);
+                let covers = draft.ink.as_ref().is_some_and(|i| i.score(spot.rect, spot.empty) > TOLERANCE);
+                Some(Overlay { id, texture: shown.texture.id(), rect: grid.to_view(spot.rect), warn: covers })
+            })
+            .collect()
+    }
+
+    /// Користувач перетягнув штамп: `at` - новий лівий верхній кут у пунктах сторінки.
+    pub fn drag(draft: &mut Draft, size: [f32; 2], id: usize, at: [f32; 2]) {
+        let grid = Grid::of(size);
+        if let Some(spot) = draft.spots.get_mut(id).and_then(Option::as_mut) {
+            let height = spot.rect[3] - spot.rect[1];
+            let to = [at[0] / grid.scale[0], grid.size[1] - at[1] / grid.scale[1] - height];
+            let shift = [to[0] - spot.rect[0], to[1] - spot.rect[1]];
+            spot.rect = grid.clamp(moved(spot.rect, shift));
+            spot.manual = true;
+        }
+    }
+
+    /// Що вшити в документ; `None` - макет ще малюється. Помилка - підказка користувачеві.
+    fn stamping(&self, draft: &Draft, settings: &StampSettings) -> Result<Option<Stamping>, String> {
+        let date = self.date().ok_or("Перевірте дату: потрібно ДД.ММ.РРРР.")?;
+        let chosen = || self.chosen.into_iter().flatten();
+        if let Some(slot) = chosen().find(|s| matches!(self.slots.get(s), Some(Status::Empty | Status::Broken(_)))) {
+            return Err(format!("Для штампа «{}» не завантажено шаблон.", slot.name()));
+        }
+        let number = draft.number.trim().to_owned();
+        let bottom = self.chosen[1];
+        if bottom.is_some() && number.is_empty() {
+            return Err("Введіть вхідний номер.".into());
+        }
+        if !chosen().all(|s| self.is_ready(s)) {
+            return Ok(None);
+        }
+        let mut stamps = Vec::new();
+        for (slot, spot) in self.chosen.into_iter().zip(draft.spots) {
+            let Some(slot) = slot else { continue };
+            if let Some(e) = self.errors.get(&slot) {
+                return Err(e.clone());
+            }
+            let text = slot.entry_text(&number, date);
+            let shift = if text.is_some() { settings.shift(slot) } else { [0.0; 2] };
+            // Макет має показувати саме те, що збережеться.
+            let current = self.shown.get(&slot).is_some_and(|s| s.look.text == text && s.look.shift == shift);
+            let Some(spot) = spot.filter(|_| current && draft.ink.is_some()) else { return Ok(None) };
+            stamps.push(Placed { slot, text, shift, at: [spot.rect[0], spot.rect[1]] });
+        }
+        if stamps.is_empty() {
+            return Err("Виберіть хоча б один штамп.".into());
+        }
+        Ok(Some(Stamping { number: if bottom.is_some() { number } else { String::new() }, stamps }))
+    }
+
+    /// Вміст бічної панелі. `keys` - чи належить `Enter` панелі.
+    pub fn show(&mut self, ui: &mut Ui, draft: &mut Draft, size: [f32; 2], settings: &StampSettings, keys: bool) -> Vec<Answer> {
+        let mut answers = Vec::new();
+        let mut new = settings.clone();
+        ui.horizontal(|ui| {
+            ui.heading("Штампи");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("×").on_hover_text("Закрити (F2 або Esc)").clicked() {
+                    self.open = false;
+                }
+            });
+        });
+        ui.add_space(4.0);
+        egui::Grid::new("stamp-fields").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
+            ui.label("Вхідний номер:");
+            let number = ui.add(egui::TextEdit::singleline(&mut draft.number).desired_width(110.0));
+            if std::mem::take(&mut self.focus_number) {
+                number.request_focus();
+            }
+            ui.end_row();
+            ui.label("Дата:");
+            let date = ui.add(egui::TextEdit::singleline(&mut self.date).desired_width(110.0));
+            ui.end_row();
+            let enter = ui.input(|i| i.modifiers.is_none() && i.key_pressed(Key::Enter));
+            let ours = number.lost_focus() || date.lost_focus() || ui.memory(|m| m.focused().is_none());
+            if keys && enter && ours {
+                self.queued = Some(false);
+            } else if number.changed() || date.changed() {
+                self.queued = None;
+            }
+            if enter || number.changed() || date.changed() {
+                // Макет із новим текстом замовляється на початку наступного кадру.
+                ui.ctx().request_repaint();
+            }
+        });
+        if self.date().is_none() {
+            ui.colored_label(ui.visuals().error_fg_color, "Дата має бути у вигляді ДД.ММ.РРРР.");
+        }
+
+        for (row, (title, slots)) in [("Верхній штамп", Slot::TOP), ("Нижній штамп", Slot::BOTTOM)].into_iter().enumerate() {
+            ui.add_space(6.0);
+            ui.label(RichText::new(title).strong());
+            for slot in slots.into_iter().map(Some).chain([None]) {
+                let missing = slot.is_some_and(|s| matches!(self.slots.get(&s), Some(Status::Empty | Status::Broken(_))));
+                let text = if missing { format!("{} (немає шаблону)", slot_label(slot)) } else { slot_label(slot).into() };
+                ui.radio_value(&mut self.chosen[row], slot, text);
+            }
+        }
+        [new.top, new.bottom] = self.chosen;
+
+        ui.add_space(6.0);
+        if ui.button("Шаблони штампів...").clicked() {
+            self.manager = true;
+        }
+        if let Some(slot) = self.chosen[1] {
+            ui.collapsing("Положення рядка з номером", |ui| {
+                let shift = new.shift_mut(slot);
+                for (axis, text) in ["Праворуч, мм:", "Вниз, мм:"].into_iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.label(text);
+                        ui.add(egui::DragValue::new(&mut shift[axis]).speed(0.1).range(-300.0..=300.0).max_decimals(1));
+                    });
+                }
+                ui.label(RichText::new(format!("Окремо для штампа «{}».", slot.name())).weak());
+            });
+        }
+
+        ui.separator();
+        let ready = self.stamping(draft, settings);
+        let loading = self.chosen.iter().flatten().any(|s| !self.slots.contains_key(s));
+        if draft.stamped {
+            ui.colored_label(ui.visuals().warn_fg_color, "⚠ Документ уже містить вхідний штамп.");
+        }
+        let covers = draft.covers_text();
+        match self.errors.values().next() {
+            Some(e) => ui.colored_label(ui.visuals().error_fg_color, e),
+            None if loading => ui.label("Завантаження шаблонів..."),
+            None if draft.spots.iter().all(Option::is_none) => ui.label("Штампів на сторінці немає."),
+            None if draft.ink.is_none() => ui.label("Пошук вільного місця..."),
+            None if covers => ui.colored_label(ui.visuals().warn_fg_color, "⚠ Штамп закриває вміст сторінки."),
+            None => ui.label("Місце вільне."),
+        };
+        ui.label(RichText::new("Штампи можна перетягнути мишею.").weak());
+        if draft.spots.iter().flatten().any(|s| s.manual) && ui.button("Знайти місце автоматично").clicked() {
+            draft.spots.iter_mut().flatten().for_each(|s| (s.manual, s.rect) = (false, s.home));
+            draft.find_places(&Grid::of(size));
+        }
+        ui.add_space(8.0);
+        let wide = vec2(ui.available_width(), 30.0);
+        let apply = egui::Button::new(RichText::new("Накласти штампи і зберегти").strong()).min_size(wide);
+        if ui.add_enabled(keys && ready.is_ok(), apply).on_hover_text("Enter").clicked() {
+            self.queued = Some(false);
+        }
+        let copy = egui::Button::new("Зберегти копію як...").min_size(vec2(wide.x, 24.0));
+        if ui.add_enabled(keys && ready.is_ok(), copy).clicked() {
+            self.queued = Some(true);
+        }
+        match ready {
+            Err(e) => {
+                self.queued = None;
+                ui.label(RichText::new(e).weak());
+            }
+            Ok(Some(stamping)) if new == *settings => {
+                answers.extend(self.queued.take().map(|copy| Answer::Apply { stamping, copy }));
+            }
+            Ok(_) => {}
+        }
+        if new != *settings {
+            answers.push(Answer::Settings(new));
+        }
+        answers
+    }
+
+    /// Вікно з чотирма шаблонами.
+    pub fn show_manager(&mut self, ctx: &egui::Context, settings: &StampSettings) -> Option<Answer> {
+        if !self.manager {
+            return None;
+        }
+        let mut answer = None;
+        let response = egui::Modal::new(egui::Id::unique("stamp-manager")).show(ctx, |ui| {
+            ui.set_width(560.0);
+            ui.heading("Шаблони штампів");
+            ui.label(
+                RichText::new("PDF зі штампом на першій сторінці. Старий файл із двома штампами теж підходить: програма візьме потрібний.")
+                    .weak(),
+            );
+            for slot in Slot::ALL {
+                ui.separator();
+                ui.horizontal(|ui| {
+                    let (rect, _) = ui.allocate_exact_size(vec2(210.0, 76.0), egui::Sense::hover());
+                    ui.painter().rect_filled(rect, 3.0, Color32::WHITE);
+                    let status = self.slots.get(&slot);
+                    if let Some(Status::Ready(texture)) = status {
+                        let size = texture.resolution_vec2() / SAMPLE;
+                        let fit = ((rect.width() - 8.0) / size.x).min((rect.height() - 8.0) / size.y).min(1.0);
+                        let at = egui::Rect::from_center_size(rect.center(), size * fit);
+                        ui.painter().image(texture.id(), at, crate::viewer::UNIT_UV, Color32::WHITE);
+                    }
+                    ui.vertical(|ui| {
+                        let place = if slot.is_top() { "верхній" } else { "нижній" };
+                        ui.label(RichText::new(format!("{} ({place})", slot.name())).strong());
+                        let name = settings.names.get(&slot).map_or("завантажено", String::as_str);
+                        match status {
+                            None => ui.label("Перевірка..."),
+                            Some(Status::Empty) => ui.colored_label(ui.visuals().warn_fg_color, "⚠ Не завантажено"),
+                            Some(Status::Broken(e)) => ui.colored_label(ui.visuals().error_fg_color, e),
+                            Some(Status::Ready(_)) => ui.add(egui::Label::new(format!("✔ {name}")).truncate()),
+                        };
+                        let empty = matches!(status, None | Some(Status::Empty));
+                        ui.horizontal(|ui| {
+                            if ui.button(if empty { "Завантажити PDF" } else { "Замінити" }).clicked() {
+                                answer = Some(Answer::PickTemplate(slot));
+                            }
+                            if ui.add_enabled(!empty, egui::Button::new("Видалити")).clicked() {
+                                answer = Some(Answer::DeleteTemplate(slot));
+                            }
+                        });
+                    });
+                });
+            }
+            ui.separator();
+            if let Some(e) = &self.install_error {
+                ui.colored_label(ui.visuals().error_fg_color, e);
+            }
+            ui.button("Закрити").clicked()
+        });
+        if response.inner || ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            (self.manager, self.install_error) = (false, None);
+        }
+        answer
+    }
+
+    /// Шаблон вилучено або замінюється.
+    pub fn forget(&mut self, slot: Slot, error: Option<String>) {
+        self.slots.remove(&slot);
+        self.shown.remove(&slot);
+        self.install_error = error;
+    }
+}
+
+impl Draft {
+    fn reset_page(&mut self, page: Page) {
+        let number = std::mem::take(&mut self.number);
+        *self = Self { number, asked: Some(page), ..Self::default() };
+    }
+
+    /// Рушій перевірив сторінку.
+    pub fn receive(&mut self, page: Page, size: [f32; 2], ink: Option<Arc<Ink>>, stamped: bool) {
+        if self.asked != Some(page) {
+            return;
+        }
+        // Сторінка, яку не вдалося намалювати, вважається порожньою.
+        self.ink = Some(ink.unwrap_or_else(|| Arc::new(Ink::new([1, 1], &[255]))));
+        self.stamped = stamped;
+        self.find_places(&Grid::of(size));
+    }
+}
+
+fn load(ctx: &egui::Context, picture: &Picture) -> TextureHandle {
+    let image = ColorImage::from_rgba_unmultiplied(picture.size.map(|v| v as usize), &picture.rgba);
+    ctx.load_texture("stamp", image, TextureOptions::LINEAR)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stamps::A4;
+
+    const TOP: Rect = [30.0, 720.0, 230.0, 800.0];
+    const BOTTOM: Rect = [380.0, 40.0, 580.0, 100.0];
+
+    /// Панель разом із «рушієм», який відповідає порожніми картинками.
+    struct Bench {
+        ctx: egui::Context,
+        panel: Panel,
+        draft: Draft,
+        settings: StampSettings,
+        sent: Vec<StampRequest>,
+        overlays: Vec<Overlay>,
+    }
+
+    impl Bench {
+        fn new() -> Self {
+            let settings = StampSettings::default();
+            let mut sent = Vec::new();
+            let mut panel = Panel::new(&settings);
+            panel.show_up(&mut |r| sent.push(r));
+            let ctx = egui::Context::default();
+            Self { ctx, panel, draft: Draft::default(), settings, sent, overlays: Vec::new() }
+        }
+
+        fn answer(&mut self) {
+            for request in std::mem::take(&mut self.sent) {
+                match request {
+                    StampRequest::Look(look) => {
+                        let rect = if look.slot.is_top() { TOP } else { BOTTOM };
+                        let picture = Picture { rect, empty: 0.0, size: [1, 1], rgba: vec![255; 4] };
+                        let reply = StampReply::Look { look, picture: Ok(Some(picture)) };
+                        self.panel.receive(&self.ctx, reply, &mut |r| self.sent.push(r));
+                    }
+                    StampRequest::Page { page, .. } => {
+                        let ink = Ink::new([595, 842], &vec![255; 595 * 842]);
+                        self.draft.receive(page, A4, Some(Arc::new(ink)), false);
+                    }
+                    StampRequest::Install { .. } => {}
+                }
+            }
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) -> Vec<Answer> {
+            let subject = Subject { doc: &"d".into(), page: Page::main(0), size: A4, zoom: 1.0, draft: &mut self.draft };
+            self.overlays = self.panel.layout(subject, &self.settings, |r| self.sent.push(r));
+            let input = egui::RawInput { events, ..Default::default() };
+            let mut answers = Vec::new();
+            let mut output = self.ctx.run_ui(input, |ui| {
+                answers.extend(self.panel.show(ui, &mut self.draft, A4, &self.settings, true));
+            });
+            output.textures_delta.clear();
+            answers
+        }
+    }
+
+    fn enter() -> egui::Event {
+        egui::Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }
+    }
+
+    #[test]
+    fn enter_right_after_typing_stamps_the_new_number() {
+        let mut bench = Bench::new();
+        for _ in 0..3 {
+            bench.frame(vec![]);
+            bench.answer();
+        }
+        assert_eq!(bench.overlays.len(), 2);
+        // Шаблони ще перечитуються, а користувач уже натискає клавіші.
+        bench.panel.slots.clear();
+        bench.panel.refresh(&mut |r| bench.sent.push(r));
+        // Без номера Enter нічого не робить.
+        assert!(bench.frame(vec![enter()]).is_empty());
+        bench.panel.focus_number = true;
+        bench.frame(vec![]);
+        // Номер і Enter в одному кадрі, як зі сканера штрихкодів.
+        assert!(bench.frame(vec![egui::Event::Text("14528".into()), enter()]).is_empty());
+        let mut found = Vec::new();
+        for _ in 0..4 {
+            found.extend(bench.frame(vec![]));
+            bench.answer();
+        }
+        let [Answer::Apply { stamping, copy: false }] = &found[..] else { panic!("{}", found.len()) };
+        assert_eq!(stamping.number, "14528");
+        assert_eq!(stamping.stamps[1].at, [BOTTOM[0], BOTTOM[1]]);
+        assert!(stamping.stamps[1].text.as_ref().is_some_and(|t| t.starts_with("14528/")));
+        assert_eq!(stamping.stamps[0].text, None);
+    }
+
+    #[test]
+    fn replaced_template_is_shown_and_bad_file_is_reported() {
+        let mut bench = Bench::new();
+        for _ in 0..3 {
+            bench.frame(vec![]);
+            bench.answer();
+        }
+        // Невдала заміна: старий шаблон лишається, причину видно в менеджері.
+        let installed = |result| StampReply::Installed { slot: Slot::Incoming, name: "Новий.pdf".into(), result };
+        bench.panel.forget(Slot::Incoming, None);
+        let ctx = bench.ctx.clone();
+        bench.panel.receive(&ctx, installed(Err("немає штампа".into())), &mut |r| bench.sent.push(r));
+        assert_eq!(bench.panel.install_error.as_deref(), Some("«Вх»: немає штампа"));
+        for _ in 0..3 {
+            bench.answer();
+            bench.frame(vec![]);
+        }
+        assert_eq!(bench.overlays.len(), 2);
+        // Вдала: штамп перемальовується з нового файлу.
+        bench.panel.receive(&ctx, installed(Ok(())), &mut |r| bench.sent.push(r));
+        assert!(bench.panel.install_error.is_none());
+        bench.frame(vec![]);
+        let again = bench.sent.iter().filter(|r| matches!(r, StampRequest::Look(l) if l.slot == Slot::Incoming)).count();
+        assert_eq!(again, 2, "зразок для менеджера і макет на сторінці");
+    }
+
+    #[test]
+    fn dragged_stamp_stays_and_does_not_leave_the_page() {
+        let mut bench = Bench::new();
+        for _ in 0..3 {
+            bench.frame(vec![]);
+            bench.answer();
+        }
+        Panel::drag(&mut bench.draft, A4, 1, [100.0, 300.0]);
+        bench.draft.number = "7".into();
+        for _ in 0..3 {
+            bench.frame(vec![]);
+            bench.answer();
+        }
+        bench.frame(vec![]);
+        let r = bench.overlays[1].rect;
+        assert!((r[0] - 100.0).abs() < 0.01 && (r[1] - 300.0).abs() < 0.01, "{r:?}");
+        Panel::drag(&mut bench.draft, A4, 1, [-500.0, 5000.0]);
+        bench.frame(vec![]);
+        let r = bench.overlays[1].rect;
+        assert!(r[0] >= 0.0 && r[3] <= A4[1] + 0.01, "{r:?}");
+        // Верхній штамп лишився на місці.
+        assert!((bench.overlays[0].rect[0] - TOP[0]).abs() < 0.01);
+    }
+}

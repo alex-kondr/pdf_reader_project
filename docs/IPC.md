@@ -13,6 +13,7 @@
 | `DOCUMENT_OPENING` | почато відкриття | |
 | `DOCUMENT_READY` | перша сторінка вже на екрані | `hwnd`, `pages`, `is_a6`, `kep_verified`, `has_report_page`, `visible` |
 | `DOCUMENT_PRINTED` | усі сторінки передано на принтер | `paper`: `A4`, `A6` або `ACTUAL` (справжній розмір); `printer` |
+| `DOCUMENT_STAMPED` | штампи накладено, файл записано | `entry_number` (порожній, якщо нижнього штампа немає), `output_path` |
 | `DOCUMENT_CLOSED` | файл закрито **і розблоковано** | `final_path`, `file_unlocked`, `reason` |
 | `DOCUMENT_OPEN_FAILED` | документ не відкрився, файл вільний | `reason`: `cannot_open`, `unsupported_type`, `cancelled` |
 
@@ -24,6 +25,7 @@
 - `final_path` у `DOCUMENT_CLOSED`: де документ лежить насправді; після «Зберегти як...» відрізняється від `path` у `DOCUMENT_OPENING`.
 - Файли Word і зображення теж відкриваються: `DOCUMENT_READY` приходить після перетворення на PDF (Word - кілька секунд). `unsupported_type` лишається для інших типів.
 - **Документ А6**, відкритий запуском `.exe`: спершу програма питає «Відразу роздрукувати?», і до відповіді подій немає. «Так» - після друку приходять `DOCUMENT_OPENING`, `DOCUMENT_PRINTED`, `DOCUMENT_CLOSED` з одним `doc_id`, потім процес завершується. «Ні» - звичайні події відкриття. Якщо вікно закрито хрестиком, подій не буде. Якщо програма ще не запущена, після друку канал існує щонайменше 1,5 с, доки до нього не підключаться. `OPEN_FILE` про друк не питає.
+- `output_path` у `DOCUMENT_STAMPED`: проштампований файл. Відрізняється від `path` для окремої копії та для документів Word і зображень. Файл ще відкрито у програмі; розблокування - подія `DOCUMENT_CLOSED`.
 - Документ, який друкується, закривається після передачі останньої сторінки: `DOCUMENT_CLOSED` приходить після `DOCUMENT_PRINTED`.
 - `kep_verified` і `has_report_page` поки завжди `false` (етап 6).
 

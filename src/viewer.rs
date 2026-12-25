@@ -95,12 +95,27 @@ pub enum Action {
     Lasso { page: usize, rect: PtRect, ai: bool },
     /// Користувач намагався виділити текст на сторінці без текстового шару.
     NoText,
+    /// Штамп перетягнуто; `at` - лівий верхній кут у пунктах першої сторінки.
+    StampMoved { id: usize, at: [f32; 2] },
+}
+
+/// Штамп поверх першої сторінки, який можна перетягнути.
+#[derive(Clone, Copy, Debug)]
+pub struct Overlay {
+    pub id: usize,
+    pub texture: egui::TextureId,
+    /// У пунктах сторінки, вісь Y згори вниз.
+    pub rect: PtRect,
+    /// Штамп закриває вміст сторінки.
+    pub warn: bool,
 }
 
 #[derive(Clone, Copy)]
 enum Drag {
     Select { from: Place, unit: Unit },
     Lasso(Lasso),
+    /// `grab` - за яке місце тримають штамп.
+    Stamp { id: usize, grab: [f32; 2] },
 }
 
 pub struct View {
@@ -116,6 +131,8 @@ pub struct View {
     pub selection: Selection,
     drag: Option<Drag>,
     pub actions: Vec<Action>,
+    /// Макет штампів; задається щокадру.
+    pub overlays: Vec<Overlay>,
 }
 
 impl View {
@@ -132,6 +149,7 @@ impl View {
             selection: Selection::default(),
             drag: None,
             actions: Vec::new(),
+            overlays: Vec::new(),
         }
     }
 
@@ -181,6 +199,11 @@ impl View {
 
     pub fn page_size(&self, page: usize) -> PageSize {
         self.layout.sizes[page]
+    }
+
+    /// Точок інтерфейсу на пункт сторінки; 0 до першого показу.
+    pub fn scale(&self) -> f64 {
+        self.scale
     }
 
     pub fn zoom_factor(&self) -> f64 {
@@ -274,6 +297,12 @@ impl View {
         active
     }
 
+    fn overlay_at(&self, place: Place) -> Option<&Overlay> {
+        let [x, y] = place.at;
+        let hit = |r: PtRect| (r[0]..=r[2]).contains(&x) && (r[1]..=r[3]).contains(&y);
+        self.overlays.iter().rev().find(|o| place.page == 0 && hit(o.rect))
+    }
+
     /// Виділення тексту (ліва кнопка) і ласо (права, Shift/Alt + ліва або ліва з увімкненим інструментом).
     fn select_with_mouse(&mut self, ui: &Ui, area: Rect, response: &egui::Response, lasso_tool: bool, panning: bool) {
         let (pointer, origin, modifiers) =
@@ -288,6 +317,9 @@ impl View {
                 self.drag = Some(Drag::Lasso(Lasso { from, to: from.at, ai: modifiers.alt }));
                 self.selection.clear();
                 self.actions.push(Action::LassoStarted);
+            } else if let Some(o) = self.overlay_at(from).filter(|_| left) {
+                let grab = [from.at[0] - o.rect[0], from.at[1] - o.rect[1]];
+                self.drag = Some(Drag::Stamp { id: o.id, grab });
             } else if left {
                 self.drag = Some(Drag::Select { from, unit: Unit::Char });
             }
@@ -307,6 +339,11 @@ impl View {
                 Some(Drag::Lasso(lasso)) => {
                     let to = self.locate(area, p, Some(lasso.from.page)).at;
                     self.drag = Some(Drag::Lasso(Lasso { to, ..lasso }));
+                }
+                Some(Drag::Stamp { id, grab }) => {
+                    let [x, y] = self.locate(area, p, Some(0)).at;
+                    self.actions.push(Action::StampMoved { id, at: [x - grab[0], y - grab[1]] });
+                    ui.ctx().request_repaint();
                 }
                 None => {}
             }
@@ -329,7 +366,9 @@ impl View {
             && let Some(p) = pointer
         {
             let at = self.locate(area, p, None);
-            if response.triple_clicked() {
+            if self.overlay_at(at).is_some() {
+                // Клацання по штампу текст під ним не чіпає.
+            } else if response.triple_clicked() {
                 self.selection.select(at, at, Unit::Line);
             } else if response.double_clicked() {
                 self.selection.select(at, at, Unit::Word);
@@ -392,8 +431,12 @@ impl View {
         self.scrollbars(ui, outer, area);
         let hovered = hover.map(|p| self.locate(area, p, None));
         if !space && hover.is_some() && !response.dragged_by(egui::PointerButton::Middle) {
-            if lasso_tool || matches!(self.drag, Some(Drag::Lasso(_))) {
+            if matches!(self.drag, Some(Drag::Stamp { .. })) {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            } else if lasso_tool || matches!(self.drag, Some(Drag::Lasso(_))) {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+            } else if self.drag.is_none() && hovered.is_some_and(|h| self.overlay_at(h).is_some()) {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
             } else if matches!(self.drag, Some(Drag::Select { .. }))
                 || hovered.is_some_and(|h| self.selection.text(h.page).is_some_and(|t| t.is_over(h.at)))
             {
@@ -468,6 +511,12 @@ impl View {
                 for r in text.rects(range) {
                     painter.rect_filled(to_screen(r), 0.0, Color32::from_rgba_unmultiplied(30, 110, 255, 80));
                 }
+            }
+            for o in self.overlays.iter().filter(|_| page == 0) {
+                let at = to_screen(o.rect);
+                let color = if o.warn { Color32::from_rgb(220, 90, 0) } else { Color32::from_rgb(20, 110, 230) };
+                painter.image(o.texture, at, UNIT_UV, Color32::from_white_alpha(220));
+                painter.rect_stroke(at, 0.0, Stroke::new(1.0, color), StrokeKind::Outside);
             }
             if let Some(Drag::Lasso(lasso)) = &self.drag
                 && lasso.from.page == page
@@ -626,6 +675,14 @@ impl TextureCache {
             let page = Page::main(i);
             [&mut textures.whole, &mut textures.detail].into_iter().flatten().for_each(|t| t.request.page = page);
             self.pages.insert((doc.clone(), page), textures);
+        }
+    }
+
+    /// Вміст сторінки змінився: стара картинка лишається на екрані, доки не буде нової.
+    pub fn expire(&mut self, doc: &DocId, page: Page) {
+        if let Some(textures) = self.pages.get_mut(&(doc.clone(), page)) {
+            textures.detail = None;
+            textures.whole.iter_mut().for_each(|t| t.request.full = [0, 0]);
         }
     }
 
@@ -824,6 +881,15 @@ mod tests {
             assert!(rect.iter().zip(expected).all(|(a, b)| (a - b).abs() < 0.1), "{rect:?}");
             assert_eq!(v.selection.range(), None);
         }
+
+        // Штамп перехоплює ліву кнопку раніше за виділення, а права й далі обводить ласо.
+        v.overlays = vec![Overlay { id: 1, texture: egui::TextureId::default(), rect: [130.0, 100.0, 250.0, 130.0], warn: false }];
+        let actions = drag(&mut v, egui::PointerButton::Primary, egui::Modifiers::NONE, a, screen(181.0, 310.0));
+        let Some(Action::StampMoved { id: 1, at }) = actions.last() else { panic!("{actions:?}") };
+        assert!((at[0] - 170.0).abs() < 0.1 && (at[1] - 300.0).abs() < 0.1, "{at:?}");
+        assert_eq!(v.selection.range(), None);
+        let actions = drag(&mut v, egui::PointerButton::Secondary, egui::Modifiers::NONE, a, screen(300.0, 200.0));
+        assert_eq!(actions[0], Action::LassoStarted);
     }
 
     #[test]

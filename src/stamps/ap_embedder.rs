@@ -1,0 +1,401 @@
+//! Шаблони штампів і їх вшивання в PDF анотаціями `/Stamp` із рядком `/EntryText` у `/AP/N`.
+
+use super::{
+    Grid, Rect, Slot,
+    font::{Line, add_stream},
+    moved, union,
+};
+use lopdf::{Dictionary, Document, IncrementalDocument, LoadOptions, Object, ObjectId, dictionary};
+use std::collections::HashMap;
+
+const NO_STAMP: &str = "На першій сторінці файлу немає штампа.";
+
+/// Матриця PDF: x' = a*x + c*y + e, y' = b*x + d*y + f.
+type Matrix = [f32; 6];
+
+/// Штамп, витягнутий із файлу користувача.
+pub struct Template {
+    /// Файл шаблону: звідси копіюються потоки й шрифти.
+    doc: Document,
+    stamp: Dictionary,
+    popup: Option<(Dictionary, Rect)>,
+    form: ObjectId,
+    /// Місце на базовій сторінці А4.
+    rect: Rect,
+    /// Переводить вигляд штампа у `rect`.
+    fit: Matrix,
+}
+
+fn real(v: f32) -> Object {
+    Object::Real(v.into())
+}
+
+fn numbers<const N: usize>(doc: &Document, dict: &Dictionary, key: &[u8]) -> Option<[f32; N]> {
+    let array = dict.get_deref(key, doc).ok()?.as_array().ok()?;
+    let values: Vec<f32> = array.iter().filter_map(|v| doc.dereference(v).ok()?.1.as_float().ok()).collect();
+    values.try_into().ok()
+}
+
+fn rect(doc: &Document, dict: &Dictionary, key: &[u8]) -> Option<Rect> {
+    let r = numbers::<4>(doc, dict, key)?;
+    let r = [r[0].min(r[2]), r[1].min(r[3]), r[0].max(r[2]), r[1].max(r[3])];
+    (r[2] - r[0] > 0.01 && r[3] - r[1] > 0.01).then_some(r)
+}
+
+/// Властивість сторінки, яку можна успадкувати від вузлів дерева.
+fn inherited<'a>(doc: &'a Document, page: &'a Dictionary, key: &[u8]) -> Option<&'a Object> {
+    let mut node = page;
+    for _ in 0..64 {
+        if let Ok(value) = node.get_deref(key, doc)
+            && !value.is_null()
+        {
+            return Some(value);
+        }
+        node = node.get_deref(b"Parent", doc).ok()?.as_dict().ok()?;
+    }
+    None
+}
+
+/// Видима частина сторінки: `CropBox` у межах `MediaBox`.
+fn page_box(doc: &Document, page: &Dictionary) -> Rect {
+    let read = |key: &[u8]| {
+        let mut holder = Dictionary::new();
+        holder.set("Box", inherited(doc, page, key)?.clone());
+        rect(doc, &holder, b"Box")
+    };
+    let media = read(b"MediaBox").unwrap_or([0.0, 0.0, 612.0, 792.0]);
+    let Some(crop) = read(b"CropBox") else { return media };
+    let r = [crop[0].max(media[0]), crop[1].max(media[1]), crop[2].min(media[2]), crop[3].min(media[3])];
+    if r[2] > r[0] && r[3] > r[1] { r } else { media }
+}
+
+fn first_page(doc: &Document) -> Option<(ObjectId, &Dictionary)> {
+    let id = doc.page_iter().next()?;
+    Some((id, doc.get_dictionary(id).ok()?))
+}
+
+fn annotations<'a>(doc: &'a Document, page: &'a Dictionary) -> Vec<(Option<ObjectId>, &'a Dictionary)> {
+    let list = page.get_deref(b"Annots", doc).and_then(Object::as_array);
+    let list = list.map(Vec::as_slice).unwrap_or_default();
+    list.iter()
+        .filter_map(|a| doc.dereference(a).ok())
+        .filter_map(|(id, a)| Some((id, a.as_dict().ok()?)))
+        .collect()
+}
+
+fn is_subtype(dict: &Dictionary, name: &[u8]) -> bool {
+    dict.get(b"Subtype").and_then(Object::as_name).is_ok_and(|n| n == name)
+}
+
+/// Потік звичайного вигляду анотації `/AP/N`.
+fn appearance(doc: &Document, annotation: &Dictionary) -> Option<ObjectId> {
+    let normal = annotation.get_deref(b"AP", doc).ok()?.as_dict().ok()?.get(b"N").ok()?;
+    let (id, object) = doc.dereference(normal).ok()?;
+    if object.as_stream().is_ok() {
+        return id;
+    }
+    // Кілька станів: беремо вибраний.
+    let state = annotation.get(b"AS").ok()?.as_name().ok()?;
+    let (id, object) = doc.dereference(object.as_dict().ok()?.get(state).ok()?).ok()?;
+    object.as_stream().ok().and(id)
+}
+
+fn apply(m: Matrix, [x, y]: [f32; 2]) -> [f32; 2] {
+    [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]]
+}
+
+/// Матриця, що переводить вигляд (`BBox` після `Matrix`) у прямокутник, як цього вимагає стандарт.
+fn fit(doc: &Document, form: &Dictionary, to: Rect) -> Option<Matrix> {
+    let b = rect(doc, form, b"BBox")?;
+    let m = numbers(doc, form, b"Matrix").unwrap_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+    let corners = [[b[0], b[1]], [b[2], b[1]], [b[0], b[3]], [b[2], b[3]]].map(|p| apply(m, p));
+    let from = corners.iter().map(|p| [p[0], p[1], p[0], p[1]]).reduce(union)?;
+    let [w, h] = [from[2] - from[0], from[3] - from[1]];
+    if w < 0.01 || h < 0.01 {
+        return None;
+    }
+    let [x, y] = [(to[2] - to[0]) / w, (to[3] - to[1]) / h];
+    Some([x, 0.0, 0.0, y, to[0] - from[0] * x, to[1] - from[1] * y])
+}
+
+/// Записи, які належать сторінці шаблону або задаються заново.
+const OWN_KEYS: [&[u8]; 12] = [
+    b"P", b"Parent", b"Popup", b"AP", b"AS", b"Rect", b"NM", b"IRT", b"StructParent", b"OC", b"Open", b"QuadPoints",
+];
+
+impl Template {
+    /// `pdf` - одна сторінка, записана PDFium. `drawn` дає межі намальованого, якщо штамп - звичайний вміст сторінки.
+    pub fn read(pdf: &[u8], slot: Slot, drawn: impl FnOnce() -> Option<Rect>) -> Result<Self, String> {
+        let mut doc = Document::load_mem(pdf).map_err(|e| format!("Не вдалося прочитати шаблон: {e}"))?;
+        let (page_id, page) = first_page(&doc).ok_or(NO_STAMP)?;
+        let page_box = page_box(&doc, page);
+        // Шаблон могли зробити не на А4.
+        let grid = Grid::of([page_box[2] - page_box[0], page_box[3] - page_box[1]]);
+        let to_a4 = |r: Rect| {
+            let r = moved(r, [-page_box[0], -page_box[1]]);
+            [r[0] / grid.scale[0], r[1] / grid.scale[1], r[2] / grid.scale[0], r[3] / grid.scale[1]]
+        };
+
+        let all = annotations(&doc, page);
+        let mut stamps: Vec<(Option<ObjectId>, &Dictionary, Rect, ObjectId)> = all
+            .iter()
+            .filter(|(_, a)| is_subtype(a, b"Stamp"))
+            .filter_map(|(id, a)| Some((*id, *a, to_a4(rect(&doc, a, b"Rect")?), appearance(&doc, a)?)))
+            .collect();
+        // Старі файли містили верхній і нижній штампи разом.
+        stamps.sort_by(|a, b| a.2[1].total_cmp(&b.2[1]));
+        let found = if slot.is_top() { stamps.last() } else { stamps.first() };
+        if let Some((id, annotation, place, form)) = found.cloned() {
+            let is_mine = |(own, a): &&(Option<ObjectId>, &Dictionary)| {
+                let parent = a.get(b"Parent").and_then(Object::as_reference).ok();
+                let linked = annotation.get(b"Popup").and_then(Object::as_reference).ok();
+                is_subtype(a, b"Popup") && (parent.is_some() && parent == id || linked.is_some() && linked == *own)
+            };
+            let popup = all.iter().find(is_mine).and_then(|(_, a)| Some(((*a).clone(), to_a4(rect(&doc, a, b"Rect")?))));
+            let look = &doc.get_object(form).and_then(Object::as_stream).map_err(|e| e.to_string())?.dict;
+            let fit = fit(&doc, look, place).ok_or(NO_STAMP)?;
+            let stamp = annotation.clone();
+            return Ok(Self { doc, stamp, popup, form, rect: place, fit });
+        }
+
+        // Штамп намальовано просто на сторінці: робимо з неї вигляд анотації.
+        let bounds = drawn().ok_or(NO_STAMP)?;
+        let mut look = dictionary! { "Type" => "XObject", "Subtype" => "Form", "BBox" => bounds.map(real).to_vec() };
+        if let Some(resources) = inherited(&doc, page, b"Resources") {
+            look.set("Resources", resources.clone());
+        }
+        if let Ok(group) = page.get(b"Group") {
+            look.set("Group", group.clone());
+        }
+        let content = doc.get_page_content(page_id);
+        let place = to_a4(bounds);
+        let fit = fit(&doc, &look, place).ok_or(NO_STAMP)?;
+        let form = add_stream(&mut doc, look, content);
+        let stamp = dictionary! { "Type" => "Annot", "Subtype" => "Stamp", "Name" => "Draft" };
+        Ok(Self { doc, stamp, popup: None, form, rect: place, fit })
+    }
+
+    /// Місце штампа разом із рядком номера на базовій А4.
+    pub fn bounds(&self, line: Option<&Line>) -> Rect {
+        line.map_or(self.rect, |l| union(self.rect, l.bounds))
+    }
+
+    /// Додає анотацію до документа. `target` описує сторінку, `at` - лівий нижній кут на її сітці.
+    fn add_to(&self, doc: &mut Document, page: &Target, line: Option<&Line>, font: &[u8], at: [f32; 2]) -> Result<Vec<Object>, String> {
+        let bounds = self.bounds(line);
+        let shift = [at[0] - bounds[0], at[1] - bounds[1]];
+        let mut copier = Copier { from: &self.doc, done: HashMap::new() };
+        let look = copier.reference(doc, self.form);
+        let mut objects = dictionary! { "Stamp" => look };
+        let [a, b, c, d, e, f] = self.fit;
+        let mut content = format!("q\n{a:.6} {b:.6} {c:.6} {d:.6} {e:.4} {f:.4} cm\n/Stamp Do\nQ");
+        if let Some(line) = line {
+            objects.set("EntryText", line.add_to(doc, font)?);
+            content += "\nq\n1 0 0 1 0 0 cm\n/EntryText Do\nQ";
+        }
+        // Повернута сторінка: штамп має стояти рівно, коли її показують.
+        let turn: [i64; 6] = match page.turn {
+            0 => [1, 0, 0, 1, 0, 0],
+            1 => [0, 1, -1, 0, 0, 0],
+            2 => [-1, 0, 0, -1, 0, 0],
+            _ => [0, -1, 1, 0, 0, 0],
+        };
+        let normal = add_stream(
+            doc,
+            dictionary! {
+                "Type" => "XObject", "Subtype" => "Form", "BBox" => bounds.map(real).to_vec(),
+                "Matrix" => turn.map(Object::Integer).to_vec(),
+                "Resources" => dictionary! { "XObject" => objects },
+            },
+            content.into_bytes(),
+        );
+
+        let mut copy = |doc: &mut Document, dict: &Dictionary, rect: Rect| {
+            let mut new = Dictionary::new();
+            for (key, value) in dict.iter().filter(|(k, _)| !OWN_KEYS.contains(&k.as_slice())) {
+                new.set(key.clone(), copier.value(doc, value));
+            }
+            new.set("Rect", page.to_page(moved(rect, shift)).map(real).to_vec());
+            if let Some(id) = page.id {
+                new.set("P", id);
+            }
+            new
+        };
+        let mut stamp = copy(doc, &self.stamp, bounds);
+        // Друкується завжди, не ховається й обертається разом зі сторінкою.
+        const PRINT: i64 = 4;
+        const LOCKED: i64 = 128 | 512;
+        let flags = self.stamp.get(b"F").and_then(Object::as_i64).unwrap_or(0);
+        stamp.set("F", flags & LOCKED | PRINT);
+        stamp.set("AP", dictionary! { "N" => normal });
+        let stamp_id = doc.new_object_id();
+        let mut added = vec![Object::Reference(stamp_id)];
+        if let Some((popup, rect)) = &self.popup {
+            let mut popup = copy(doc, popup, *rect);
+            popup.set("Parent", stamp_id);
+            let id = doc.add_object(popup);
+            stamp.set("Popup", id);
+            added.push(id.into());
+        }
+        doc.objects.insert(stamp_id, stamp.into());
+        Ok(added)
+    }
+
+    /// PDF із самим штампом, щоб показати його таким, яким він буде в документі.
+    pub fn preview(&self, line: Option<&Line>, font: &[u8]) -> Result<Vec<u8>, String> {
+        let r = self.bounds(line);
+        let page = Target { id: None, page: r, turn: 0, grid: Grid { size: [r[2] - r[0], r[3] - r[1]], scale: [1.0; 2] } };
+        let mut doc = Document::with_version("1.7");
+        let annots = self.add_to(&mut doc, &page, line, font, [0.0; 2])?;
+        let pages = doc.new_object_id();
+        let page = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages, "MediaBox" => r.map(real).to_vec(), "Annots" => annots,
+        });
+        doc.objects.insert(pages, dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1 }.into());
+        let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+        doc.trailer.set("Root", catalog);
+        let mut out = Vec::new();
+        doc.save_to(&mut out).map_err(|e| e.to_string())?;
+        Ok(out)
+    }
+}
+
+/// Сторінка, на яку ставлять штампи.
+struct Target {
+    id: Option<ObjectId>,
+    page: Rect,
+    /// Чверті оберту за годинниковою стрілкою.
+    turn: i64,
+    grid: Grid,
+}
+
+impl Target {
+    /// Прямокутник сітки видимої сторінки в координатах PDF.
+    fn to_page(&self, r: Rect) -> Rect {
+        let [sx, sy] = self.grid.scale;
+        let [w, h] = [self.page[2] - self.page[0], self.page[3] - self.page[1]];
+        let point = |x: f32, y: f32| {
+            let (x, y) = (x * sx, y * sy);
+            let (x, y) = match self.turn {
+                0 => (x, y),
+                1 => (w - y, x),
+                2 => (w - x, h - y),
+                _ => (y, h - x),
+            };
+            [x + self.page[0], y + self.page[1]]
+        };
+        let (a, b) = (point(r[0], r[1]), point(r[2], r[3]));
+        [a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1])]
+    }
+}
+
+/// Переносить об'єкти між документами разом з усім, на що вони посилаються.
+struct Copier<'a> {
+    from: &'a Document,
+    done: HashMap<ObjectId, ObjectId>,
+}
+
+impl Copier<'_> {
+    fn reference(&mut self, to: &mut Document, id: ObjectId) -> Object {
+        if let Some(new) = self.done.get(&id) {
+            return (*new).into();
+        }
+        let Ok(object) = self.from.get_object(id) else { return Object::Null };
+        // Сторінка шаблону штампу не потрібна.
+        if object.as_dict().is_ok_and(|d| d.has_type(b"Page") || d.has_type(b"Pages") || d.has_type(b"Catalog")) {
+            return Object::Null;
+        }
+        let new = to.new_object_id();
+        self.done.insert(id, new);
+        let copy = self.value(to, object);
+        to.objects.insert(new, copy);
+        new.into()
+    }
+
+    fn value(&mut self, to: &mut Document, value: &Object) -> Object {
+        match value {
+            Object::Reference(id) => self.reference(to, *id),
+            Object::Array(items) => Object::Array(items.iter().map(|v| self.value(to, v)).collect()),
+            Object::Dictionary(dict) => self.dictionary(to, dict).into(),
+            Object::Stream(stream) => {
+                let mut copy = stream.clone();
+                copy.dict = self.dictionary(to, &stream.dict);
+                copy.into()
+            }
+            other => other.clone(),
+        }
+    }
+
+    fn dictionary(&mut self, to: &mut Document, dict: &Dictionary) -> Dictionary {
+        let mut new = Dictionary::new();
+        for (key, value) in dict.iter() {
+            new.set(key.clone(), self.value(to, value));
+        }
+        new
+    }
+}
+
+/// Штамп і рядок номера для вшивання.
+pub struct Item<'a> {
+    pub template: &'a Template,
+    pub line: Option<Line>,
+    pub at: [f32; 2],
+}
+
+/// Вміст зображень для вшивання не потрібен, а пам'яті займає найбільше.
+fn without_images(id: ObjectId, object: &mut Object) -> Option<(ObjectId, Object)> {
+    if let Object::Stream(stream) = object
+        && is_subtype(&stream.dict, b"Image")
+    {
+        stream.content = Vec::new();
+    }
+    Some((id, object.clone()))
+}
+
+/// Дописує штампи на першу сторінку. Наявні байти файлу не змінюються.
+pub fn embed(pdf: Vec<u8>, password: Option<&str>, items: &[Item], font: &[u8], out: &mut impl std::io::Write) -> Result<(), String> {
+    const FAILED: &str = "Не вдалося додати штамп до документа";
+    let options = LoadOptions {
+        password: password.map(str::to_owned),
+        filter: Some(without_images),
+        ..Default::default()
+    };
+    let old = Document::load_mem_with_options(&pdf, options).map_err(|e| format!("{FAILED}: {e}"))?;
+    if old.xref_start == 0 || old.is_encrypted() {
+        return Err(format!("{FAILED}: пошкоджена структура файлу."));
+    }
+    let (id, page) = first_page(&old).ok_or_else(|| format!("{FAILED}: немає сторінок."))?;
+    let turn = inherited(&old, page, b"Rotate").and_then(|r| r.as_i64().ok()).unwrap_or(0);
+    let turn = (turn / 90).rem_euclid(4);
+    let area = page_box(&old, page);
+    let mut seen = [area[2] - area[0], area[3] - area[1]];
+    if turn % 2 == 1 {
+        seen.reverse();
+    }
+    let target = Target { id: Some(id), page: area, turn, grid: Grid::of(seen) };
+    let mut page = page.clone();
+    let mut annots =
+        page.get_deref(b"Annots", &old).and_then(Object::as_array).cloned().unwrap_or_default();
+
+    let mut file = IncrementalDocument::create_from(pdf, old);
+    for item in items {
+        annots.append(&mut item.template.add_to(&mut file.new_document, &target, item.line.as_ref(), font, item.at)?);
+    }
+    page.set("Annots", annots);
+    file.new_document.set_object(id, page);
+    file.save_to(out).map_err(|e| format!("{FAILED}: {e}"))
+}
+
+/// Чи має перша сторінка вхідний штамп із номером.
+pub fn is_stamped(pdf: &[u8]) -> bool {
+    let Ok(doc) = Document::load_mem(pdf) else { return false };
+    let Some((_, page)) = first_page(&doc) else { return false };
+    annotations(&doc, page).iter().any(|(_, a)| {
+        let has_text = || {
+            let form = doc.get_object(appearance(&doc, a)?).ok()?.as_stream().ok()?;
+            let resources = form.dict.get_deref(b"Resources", &doc).ok()?.as_dict().ok()?;
+            Some(resources.get_deref(b"XObject", &doc).ok()?.as_dict().ok()?.has(b"EntryText"))
+        };
+        has_text().unwrap_or(false)
+    })
+}

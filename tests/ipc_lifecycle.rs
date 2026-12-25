@@ -335,13 +335,22 @@ fn press(hwnd: isize, key: u16) {
         Foundation::{HWND, LPARAM, WPARAM},
         UI::WindowsAndMessaging::{PostMessageW, WM_KEYDOWN, WM_KEYUP},
     };
-    let scan = if key == ENTER { 0x1C } else { 0x01 };
+    let scan = match key {
+        ENTER => 0x1C,
+        F2 => 0x3C,
+        DIGIT_1..=0x39 => (key - DIGIT_1) as isize + 2,
+        _ => 0x01,
+    };
     for (message, flags) in [(WM_KEYDOWN, 1 | scan << 16), (WM_KEYUP, 1 | scan << 16 | 0xC000_0000u32 as i32 as isize)] {
         unsafe { PostMessageW(Some(HWND(hwnd as _)), message, WPARAM(key.into()), LPARAM(flags)) }.unwrap();
+        // Символ від натискання має випередити відпускання.
+        thread::sleep(Duration::from_millis(30));
     }
 }
 
 const ENTER: u16 = 0x0D;
+const F2: u16 = 0x71;
+const DIGIT_1: u16 = 0x31;
 const ESCAPE: u16 = 0x1B;
 
 impl Env {
@@ -406,6 +415,40 @@ fn a6_popup_prints_and_leaves_on_enter() {
     assert!(is_unlocked(&envelope));
     env.wait_exit(pid);
     assert!(fs::metadata(env.dir.join("print.pdf")).unwrap().len() > 0);
+}
+
+#[test]
+fn stamping_keeps_the_file_name_and_reports() {
+    let mut env = Env::new("stamp", "Tabs");
+    fs::create_dir_all(env.dir.join("stamps")).unwrap();
+    fs::write(env.dir.join("stamps/incoming_reg.pdf"), make_pdf(1, [595, 842])).unwrap();
+    let settings = env.dir.join("settings.json");
+    let mut values: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+    values["stamps"] = json!({"top": null, "bottom": "Incoming"});
+    fs::write(&settings, values.to_string()).unwrap();
+
+    let letter = env.pdf("Лист.pdf", 2, [595, 842]);
+    let before = fs::read(&letter).unwrap();
+    env.launch(&[&letter]);
+    let mut client = env.client();
+    let ready = client.event("DOCUMENT_READY", &letter);
+    let hwnd = ready["hwnd"].as_i64().unwrap() as isize;
+    // F2, номер і Enter - одразу, не чекаючи на макет.
+    for key in [F2, DIGIT_1, DIGIT_1 + 3, DIGIT_1 + 4, ENTER] {
+        press(hwnd, key);
+        thread::sleep(Duration::from_millis(60));
+    }
+    let stamped = client.event("DOCUMENT_STAMPED", &letter);
+    assert_eq!((&stamped["doc_id"], &stamped["entry_number"]), (&ready["doc_id"], &json!("145")));
+    assert_eq!(stamped["output_path"], json!(letter));
+    let after = fs::read(&letter).unwrap();
+    assert!(after.starts_with(&before) && after.len() > before.len());
+    let list = client.send(json!({"cmd": "GET_OPEN_DOCUMENTS"}));
+    assert_eq!((&list["documents"][0]["pages"], &list["documents"][0]["is_dirty"]), (&json!(2), &json!(false)));
+    let names: Vec<_> = fs::read_dir(&env.dir).unwrap().flatten().map(|e| e.file_name()).collect();
+    assert!(!names.iter().any(|n| n.to_string_lossy().ends_with(".tmp")), "{names:?}");
+    close_window(&ready["hwnd"]);
+    client.event("DOCUMENT_CLOSED", &letter);
 }
 
 fn close_window(hwnd: &Value) {

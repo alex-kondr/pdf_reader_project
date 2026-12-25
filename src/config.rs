@@ -1,8 +1,9 @@
 //! settings.json та розташування користувацьких даних.
 
-use crate::branding;
+use crate::{branding, stamps::Slot};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     env, fs, io,
     path::{Path, PathBuf},
 };
@@ -56,6 +57,42 @@ pub struct Settings {
     pub a6_tray: Option<i16>,
     /// Питати про друк замість відкриття, якщо документ формату А6.
     pub auto_intercept_a6: bool,
+    pub stamps: StampSettings,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StampSettings {
+    /// Останній вибір; порожньо - не ставити.
+    pub top: Option<Slot>,
+    pub bottom: Option<Slot>,
+    /// Як називалися файли шаблонів у користувача.
+    pub names: BTreeMap<Slot, String>,
+    /// Зсув рядка з номером у міліметрах: праворуч і вниз.
+    pub incoming_shift: [f32; 2],
+    pub incoming_email_shift: [f32; 2],
+}
+
+impl StampSettings {
+    pub fn shift(&self, slot: Slot) -> [f32; 2] {
+        if slot == Slot::IncomingEmail { self.incoming_email_shift } else { self.incoming_shift }
+    }
+
+    pub fn shift_mut(&mut self, slot: Slot) -> &mut [f32; 2] {
+        if slot == Slot::IncomingEmail { &mut self.incoming_email_shift } else { &mut self.incoming_shift }
+    }
+}
+
+impl Default for StampSettings {
+    fn default() -> Self {
+        Self {
+            top: Some(Slot::NoKep),
+            bottom: Some(Slot::Incoming),
+            names: BTreeMap::new(),
+            incoming_shift: [0.0; 2],
+            incoming_email_shift: [0.0; 2],
+        }
+    }
 }
 
 impl Default for Settings {
@@ -76,6 +113,7 @@ impl Default for Settings {
             a6_printer: String::new(),
             a6_tray: None,
             auto_intercept_a6: true,
+            stamps: StampSettings::default(),
         }
     }
 }

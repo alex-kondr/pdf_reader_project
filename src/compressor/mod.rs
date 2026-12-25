@@ -5,7 +5,7 @@
 
 pub mod dialog_ui;
 mod jbig2;
-mod raster;
+pub mod raster;
 
 use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
 use raster::Map;

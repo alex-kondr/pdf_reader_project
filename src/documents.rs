@@ -15,9 +15,11 @@ use crate::{
         page_model::{Page, Pages},
         same_path, shrink,
         sniffer::FileKind,
+        stamping::{StampReply, StampRequest},
         text_layer::PageText,
     },
     printing::{self, Failure, Options, Paper, Sheet},
+    stamps::Stamping,
     viewer,
     win_pipe::BrokerLock,
 };
@@ -60,7 +62,9 @@ pub enum UiMessage {
     /// Файли готові до вставлення; `token` - з `Documents::attach`.
     Attached { id: DocId, token: u64, sources: Vec<(u32, Arc<[PageSize]>)>, errors: Vec<String> },
     /// `info` немає, якщо збережено лише окрему копію сторінок.
-    Saved { id: DocId, path: PathBuf, info: Option<pdf_engine::DocInfo> },
+    /// `stamped` - документ проштамповано.
+    Saved { id: DocId, path: PathBuf, info: Option<pdf_engine::DocInfo>, stamped: bool },
+    Stamp(StampReply),
     SaveFailed { id: DocId, error: String },
     /// Зовнішня програма просить закрити документ із незбереженими змінами.
     CloseRequested(DocId),
@@ -305,7 +309,7 @@ impl Documents {
     }
 
     /// Результат - `UiMessage::Saved` або `UiMessage::SaveFailed`.
-    pub fn save(&self, id: &DocId, pages: Pages, target: PathBuf, copy: bool) {
+    pub fn save(&self, id: &DocId, pages: Pages, target: PathBuf, copy: bool, stamping: Option<Stamping>) {
         let error = {
             let entries = self.entries.lock().unwrap();
             if entries.iter().any(|e| e.id != *id && same_path(&e.current, &target)) {
@@ -320,7 +324,12 @@ impl Documents {
         if let Some(error) = error.map(str::to_owned) {
             return self.notify(UiMessage::SaveFailed { id: id.clone(), error });
         }
-        self.engine().save(id.clone(), pages, target, copy);
+        self.engine().save(id.clone(), pages, target, copy, stamping);
+    }
+
+    /// Результат - `UiMessage::Stamp`.
+    pub fn stamp(&self, request: StampRequest) {
+        self.engine().stamp(request);
     }
 
     /// Стискає сторінки в новий файл; результат - `UiMessage::Shrunk` із тим самим `token`.
@@ -493,14 +502,23 @@ impl Documents {
             EngineEvent::Attached { id, token, sources, errors } => {
                 self.notify(UiMessage::Attached { id, token, sources, errors });
             }
-            EngineEvent::Saved { id, path, info } => {
+            EngineEvent::Stamp(reply) => self.notify(UiMessage::Stamp(reply)),
+            EngineEvent::Saved { id, path, info, stamped } => {
                 if let (Some(info), Some(e)) =
                     (&info, self.entries.lock().unwrap().iter_mut().find(|e| e.id == id))
                 {
                     (e.pages, e.dirty, e.converted) = (info.sizes.clone(), false, false);
                     e.current = path.clone();
                 }
-                self.notify(UiMessage::Saved { id, path, info });
+                if let Some(number) = &stamped {
+                    let opened = self.entries.lock().unwrap().iter().find(|e| e.id == id).map(|e| e.path.clone());
+                    self.emit(json!({
+                        "event": "DOCUMENT_STAMPED", "ts": now_ms(), "pid": std::process::id(),
+                        "doc_id": &*id, "path": opened.unwrap_or_default().to_string_lossy(),
+                        "entry_number": number, "output_path": path.to_string_lossy(),
+                    }));
+                }
+                self.notify(UiMessage::Saved { id, path, info, stamped: stamped.is_some() });
             }
             EngineEvent::Shrinking { token, done, total } => self.notify(UiMessage::Shrinking { token, done, total }),
             EngineEvent::Shrunk { token, outcome } => self.notify(UiMessage::Shrunk { token, outcome }),

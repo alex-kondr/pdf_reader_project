@@ -12,6 +12,7 @@ mod page_editor;
 mod pdf_engine;
 mod printing;
 mod selection;
+mod stamps;
 mod text_clean;
 mod viewer;
 mod win_pipe;

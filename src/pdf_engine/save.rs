@@ -5,7 +5,9 @@ use super::{
     ffi::{self, FileWrite, Pdfium},
     open_shared,
     page_model::{Page, main_pages},
+    stamping::Stamps,
 };
+use crate::stamps::Stamping;
 use std::{
     ffi::{c_int, c_ulong, c_void},
     fs::{self, File},
@@ -60,13 +62,27 @@ unsafe extern "C" fn write_block(this: *mut FileWrite, data: *const c_void, size
 impl SourceSet {
     /// Записує сторінки у `target`. Без `copy` документ далі живе в цьому файлі, а додані джерела закриваються.
     /// У разі помилки і файл, і відкритий документ лишаються без змін.
-    pub fn save(&mut self, api: &Pdfium, pages: &[Page], target: &Path, copy: bool) -> Result<(), String> {
+    pub fn save(
+        &mut self,
+        api: &Pdfium,
+        pages: &[Page],
+        target: &Path,
+        copy: bool,
+        stamps: Option<(&Stamping, &mut Stamps)>,
+    ) -> Result<(), String> {
         let own = self.path.as_deref().is_some_and(|p| same_path(p, target));
         if own && copy {
             return Err("Цей файл зараз відкрито. Оберіть іншу назву.".into());
         }
         let temporary = temporary(target);
-        let result = self.write(api, pages, &temporary, copy).and_then(|()| {
+        let written = match stamps {
+            // Проштампована копія зберігає все, що є в документі, а не лише сторінки.
+            Some((stamping, stamps)) => self
+                .write(api, pages, &temporary, false)
+                .and_then(|()| self.stamp(api, pages, &temporary, stamping, stamps)),
+            None => self.write(api, pages, &temporary, copy),
+        };
+        let result = written.and_then(|()| {
             if copy {
                 return replace(&temporary, target);
             }
@@ -110,7 +126,11 @@ impl SourceSet {
         if !saved {
             return Err(format!("{WRITE_FAILED}: PDFium не зміг скласти документ."));
         }
-        // Оригінал замінюємо лише файлом, який справді відкривається.
+        self.check(api, path, pages, locked)
+    }
+
+    /// Оригінал замінюємо лише файлом, який справді відкривається.
+    pub(super) fn check(&self, api: &Pdfium, path: &Path, pages: usize, locked: bool) -> Result<(), String> {
         let password = self.password.as_deref().filter(|_| locked);
         let check = open_shared(path)
             .map_err(|e| format!("{WRITE_FAILED}: {e}"))
@@ -217,7 +237,7 @@ impl SourceSet {
 }
 
 /// Тимчасовий файл поруч із `target`: перейменування на тому самому диску миттєве.
-pub(super) fn temporary(target: &Path) -> PathBuf {
+pub fn temporary(target: &Path) -> PathBuf {
     let name = target.file_name().unwrap_or_default().to_string_lossy();
     target.with_file_name(format!("~{name}.{}.tmp", std::process::id()))
 }
@@ -305,22 +325,22 @@ mod tests {
 
         // Окрема копія не чіпає документ.
         let part = dir.join("part.pdf");
-        set.save(&api, &[model.pages()[2], model.pages()[0]], &part, true).unwrap();
+        set.save(&api, &[model.pages()[2], model.pages()[0]], &part, true, None).unwrap();
         let mut copy = SourceSet::open(&api, input(&part), None).ok().unwrap();
         assert_eq!(texts(&api, &mut copy), ["x", "four"]);
         copy.close(&api);
-        assert!(set.save(&api, model.pages(), &main, true).is_err());
+        assert!(set.save(&api, model.pages(), &main, true, None).is_err());
 
         // Поки файл тримає інша програма, документ і правки мають уціліти.
         let busy = File::open(&main).unwrap();
         let blocked = std::os::windows::fs::OpenOptionsExt::share_mode(fs::OpenOptions::new().read(true), 1).open(&main).unwrap();
         drop(busy);
-        assert!(set.save(&api, model.pages(), &main, false).is_err());
+        assert!(set.save(&api, model.pages(), &main, false, None).is_err());
         assert_eq!(texts(&api, &mut set), ["one", "two", "three", "four"]);
         assert_eq!(set.sources.len(), 2);
         drop(blocked);
 
-        set.save(&api, model.pages(), &main, false).unwrap();
+        set.save(&api, model.pages(), &main, false, None).unwrap();
         assert_eq!(texts(&api, &mut set), ["four", "one", "x", "y", "three"]);
         let sizes = set.info().sizes;
         assert_eq!((sizes[0], sizes[2]), ([300.0, 500.0], [500.0, 300.0]));
@@ -355,12 +375,12 @@ mod tests {
         let open = || SourceSet::open(&api, Input { path: source.clone(), temporary: false }, Some("пароль1".into())).ok().unwrap();
 
         let mut set = open();
-        set.save(&api, &main_pages(2), &target, false).unwrap();
+        set.save(&api, &main_pages(2), &target, false, None).unwrap();
         assert_eq!(fs::read(&source).unwrap(), fs::read(&target).unwrap());
         // Далі документ живе в новому файлі: переставлена форма лишається формою, пароль - паролем.
         assert!(set.path.as_deref() == Some(&*target));
         let pages = [Page::main(1), Page::main(0)];
-        set.save(&api, &pages, &target, false).unwrap();
+        set.save(&api, &pages, &target, false, None).unwrap();
         assert!(set.sources[&0].form.is_some());
         assert!(set.info().sizes[0][0] > set.info().sizes[1][0]);
         let locked = SourceSet::open(&api, Input { path: target.clone(), temporary: false }, None);

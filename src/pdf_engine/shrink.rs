@@ -224,7 +224,7 @@ impl Shrink {
         }
         let size = main.file_size;
         let target = self.request.target.clone();
-        Some(match doc.save(api, &self.request.pages, &target, true) {
+        Some(match doc.save(api, &self.request.pages, &target, true, None) {
             Ok(()) => Outcome::Saved { files: vec![(target, size)], oversized: 0 },
             Err(e) => Outcome::Failed(e),
         })

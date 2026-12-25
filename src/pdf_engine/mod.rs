@@ -12,6 +12,7 @@ mod print;
 mod save;
 pub mod shrink;
 pub mod sniffer;
+pub mod stamping;
 pub mod text_layer;
 
 use ffi::Pdfium;
@@ -20,6 +21,8 @@ pub use save::same_path;
 use page_model::{Page, Pages};
 use shrink::{Shrink, Step};
 use sniffer::FileKind;
+use stamping::{StampReply, StampRequest, Stamps};
+use crate::stamps::Stamping;
 use text_layer::{PageText, PtRect, RawChar};
 use std::{
     collections::{HashMap, VecDeque},
@@ -136,8 +139,10 @@ pub enum EngineEvent {
     /// Файли додано до документа; їхні сторінки ще ніде не стоять.
     Attached { id: DocId, token: u64, sources: Vec<(u32, Arc<[PageSize]>)>, errors: Vec<String> },
     /// `info` - якщо документ тепер живе у збереженому файлі, `None` - якщо це окрема копія сторінок.
-    Saved { id: DocId, path: PathBuf, info: Option<DocInfo> },
+    /// `stamped` - вшитий вхідний номер.
+    Saved { id: DocId, path: PathBuf, info: Option<DocInfo>, stamped: Option<String> },
     SaveFailed { id: DocId, error: String },
+    Stamp(StampReply),
     /// Хід стиснення; `total` = 0, доки зображення ще шукають.
     Shrinking { token: u64, done: usize, total: usize },
     Shrunk { token: u64, outcome: shrink::Outcome },
@@ -162,7 +167,8 @@ pub struct Input {
 enum Command {
     Open { id: DocId, input: Input, password: Option<String> },
     Attach { id: DocId, token: u64, files: Vec<Result<Input, String>> },
-    Save { id: DocId, pages: Pages, target: PathBuf, copy: bool },
+    Save { id: DocId, pages: Pages, target: PathBuf, copy: bool, stamping: Option<Stamping> },
+    Stamp(StampRequest),
     Close { id: DocId },
     Text { id: DocId, page: Page },
     Shrink { id: DocId, token: u64, request: shrink::Request },
@@ -226,8 +232,13 @@ impl Engine {
     }
 
     /// Записує `pages` у `target`. `copy` - окремий файл, документ лишається при своєму.
-    pub fn save(&self, id: DocId, pages: Pages, target: PathBuf, copy: bool) {
-        self.push(Command::Save { id, pages, target, copy });
+    pub fn save(&self, id: DocId, pages: Pages, target: PathBuf, copy: bool, stamping: Option<Stamping>) {
+        self.push(Command::Save { id, pages, target, copy, stamping });
+    }
+
+    /// Підготовка штампів; відповідь - `EngineEvent::Stamp`.
+    pub fn stamp(&self, request: StampRequest) {
+        self.push(Command::Stamp(request));
     }
 
     pub fn close(&self, id: DocId) {
@@ -282,6 +293,7 @@ fn run(dll: &Path, shared: &Shared, on_event: impl Fn(EngineEvent)) {
     let mut job_turn = true;
     let mut shrinks: VecDeque<Box<Shrink>> = VecDeque::new();
     let mut shrink_turn = true;
+    let mut stamps = Stamps::new(crate::stamps::dir());
 
     loop {
         let task = {
@@ -333,10 +345,21 @@ fn run(dll: &Path, shared: &Shared, on_event: impl Fn(EngineEvent)) {
                     on_event(EngineEvent::Attached { id, token, sources, errors });
                 }
             }
-            Task::Command(Command::Save { id, pages, target, copy }) => {
+            Task::Command(Command::Stamp(request)) => {
+                if let Ok(api) = &pdfium
+                    && let Some(reply) = stamps.answer(api, &mut docs, request)
+                {
+                    on_event(EngineEvent::Stamp(reply));
+                }
+            }
+            Task::Command(Command::Save { id, pages, target, copy, stamping }) => {
                 if let (Some(doc), Ok(api)) = (docs.get_mut(&id), &pdfium) {
-                    on_event(match doc.save(api, &pages, &target, copy) {
-                        Ok(()) => EngineEvent::Saved { id, path: target, info: (!copy).then(|| doc.info()) },
+                    let stamp = stamping.as_ref().map(|s| (s, &mut stamps));
+                    on_event(match doc.save(api, &pages, &target, copy, stamp) {
+                        Ok(()) => {
+                            let info = (!copy).then(|| doc.info());
+                            EngineEvent::Saved { id, path: target, info, stamped: stamping.map(|s| s.number) }
+                        }
                         Err(error) => EngineEvent::SaveFailed { id, error },
                     });
                 }

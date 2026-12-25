@@ -3,7 +3,7 @@
 use crate::{
     branding,
     compressor::dialog_ui::{self as shrink_ui, Dialog as ShrinkDialog},
-    config::{self, DropMode, Settings, WindowGeometry, WindowMode},
+    config::{self, DropMode, StampSettings, Settings, WindowGeometry, WindowMode},
     documents::{Documents, UiMessage, is_a6, spawn_window},
     ocr_lasso::{Copied, Outcome},
     page_editor::{PageAction, Thumbs, ask},
@@ -12,10 +12,15 @@ use crate::{
         page_model::{Page, PageModel, Pages},
         shrink::{self, Goal},
         sniffer::FileKind,
+        stamping::{StampReply, StampRequest},
     },
     printing::{
         Catalog, Failure,
         dialog_ui::{self as print_ui, Dialog as PrintDialog},
+    },
+    stamps::{
+        Slot, Stamping,
+        panel::{self as stamp_ui, Draft as StampDraft, Panel as StampPanel, Subject},
     },
     viewer::{self, Action, TextureCache, View, Zoom},
 };
@@ -54,6 +59,9 @@ struct Tab {
     close_after_save: bool,
     /// Користувач відмовився зберігати зміни.
     discard: bool,
+    stamps: StampDraft,
+    /// Масштаб до відкриття панелі штампів: з нею сторінку показано цілою.
+    zoom_before: Option<Zoom>,
 }
 
 impl Tab {
@@ -81,6 +89,8 @@ enum Prompt {
     Drop(Vec<PathBuf>),
     /// Збереження зламає вбудований цифровий підпис.
     Signed(DocId, PathBuf),
+    /// Накладання штампів, яке потребує підтвердження: питання вже сформульовано.
+    Stamp { id: DocId, target: PathBuf, stamping: Stamping, copy: bool, text: String },
 }
 
 enum ToastState {
@@ -133,6 +143,7 @@ pub struct App {
     /// Введений у налаштуваннях ключ, ще не збережений.
     gemini_input: String,
     has_gemini_key: bool,
+    stamps: StampPanel,
 }
 
 const THUMB_CACHE_MB: usize = 48;
@@ -150,6 +161,7 @@ impl App {
             cache: TextureCache::new(settings.texture_cache_mb),
             thumb_cache: TextureCache::new(THUMB_CACHE_MB),
             geometry: settings.window,
+            stamps: StampPanel::new(&settings.stamps),
             settings,
             tabs: Vec::new(),
             active: 0,
@@ -203,7 +215,8 @@ impl App {
                     }
                 }
                 UiMessage::Attached { id, token, sources, errors } => self.finish_adding(ctx, &id, token, sources, errors),
-                UiMessage::Saved { id, path, info } => self.finish_save(ctx, &id, path, info),
+                UiMessage::Saved { id, path, info, stamped } => self.finish_save(ctx, &id, path, info, stamped),
+                UiMessage::Stamp(reply) => self.receive_stamp(ctx, reply),
                 UiMessage::SaveFailed { id, error } => {
                     if let Some(tab) = self.tab_mut(&id) {
                         (tab.saving, tab.close_after_save) = (false, false);
@@ -341,6 +354,11 @@ impl App {
                 Action::LoadText(page) => {
                     if let Some(page) = self.view_mut().map(|v| v.page(page)) {
                         self.docs.load_text(&id, page);
+                    }
+                }
+                Action::StampMoved { id, at } => {
+                    if let Some(Tab { state: TabState::Open(view), stamps, .. }) = self.tabs.get_mut(self.active) {
+                        StampPanel::drag(stamps, view.page_size(0), id, at);
                     }
                 }
                 Action::LassoStarted => self.docs.warm_ocr(),
@@ -518,6 +536,8 @@ impl App {
             saving: false,
             close_after_save: false,
             discard: false,
+            stamps: StampDraft::default(),
+            zoom_before: None,
         });
         self.select(self.tabs.len() - 1);
     }
@@ -591,7 +611,7 @@ impl App {
                 let id = tab.id.clone();
                 if let Some(target) = pick_target(frame, "Зберегти вибрані сторінки", &tab.path, &name) {
                     self.start_working(ctx, "Збереження сторінок...");
-                    self.docs.save(&id, pages, target, true);
+                    self.docs.save(&id, pages, target, true, None);
                 }
             }
         }
@@ -667,12 +687,171 @@ impl App {
         tab.saving = true;
         // Файли, які ще готуються, вже не потраплять у цей документ під старими номерами.
         self.start_working(ctx, "Збереження...");
-        self.docs.save(id, pages, target, false);
+        self.docs.save(id, pages, target, false, None);
     }
 
-    fn finish_save(&mut self, ctx: &egui::Context, id: &DocId, path: PathBuf, info: Option<DocInfo>) {
+    /// Відкриває панель штампів із курсором у полі номера.
+    fn open_stamps(&mut self) {
+        if self.view_mut().is_none() {
+            return;
+        }
+        let docs = &self.docs;
+        self.stamps.show_up(&mut |r| docs.stamp(r));
+    }
+
+    /// Макет штампів для поточного документа.
+    fn layout_stamps(&mut self, ctx: &egui::Context) {
+        let Some(tab) = self.tabs.get_mut(self.active) else { return };
+        let TabState::Open(view) = &mut tab.state else { return };
+        view.overlays.clear();
+        match tab.zoom_before {
+            None if self.stamps.open => {
+                // Штампи стоять угорі й унизу першої сторінки: показуємо її всю.
+                view.go_to(0);
+                tab.zoom_before = Some(std::mem::replace(&mut view.zoom, Zoom::FitPage));
+            }
+            Some(zoom) if !self.stamps.open => {
+                if view.zoom == Zoom::FitPage {
+                    view.zoom = zoom;
+                }
+                tab.zoom_before = None;
+            }
+            _ => {}
+        }
+        if view.scale() <= 0.0 || tab.saving {
+            return;
+        }
+        let subject = Subject {
+            doc: &tab.id,
+            page: view.page(0),
+            size: view.page_size(0),
+            zoom: view.scale() as f32 * ctx.pixels_per_point(),
+            draft: &mut tab.stamps,
+        };
+        let docs = &self.docs;
+        view.overlays = self.stamps.layout(subject, &self.settings.stamps, |r| docs.stamp(r));
+    }
+
+    fn receive_stamp(&mut self, ctx: &egui::Context, reply: StampReply) {
+        match reply {
+            StampReply::Page { doc, page, ink, stamped } => {
+                if let Some(Tab { state: TabState::Open(view), stamps, .. }) = self.tab_mut(&doc) {
+                    stamps.receive(page, view.page_size(0), ink, stamped);
+                }
+            }
+            reply => {
+                if let StampReply::Installed { slot, name, result: Ok(()) } = &reply {
+                    self.change_stamp_settings(|s| {
+                        s.names.insert(*slot, name.clone());
+                    });
+                }
+                let docs = &self.docs;
+                self.stamps.receive(ctx, reply, &mut |r| docs.stamp(r));
+            }
+        }
+    }
+
+    fn change_stamp_settings(&mut self, change: impl Fn(&mut StampSettings)) {
+        change(&mut self.settings.stamps);
+        if let Err(e) = Settings::update(|s| change(&mut s.stamps)) {
+            self.notice = Some(format!("Не вдалося зберегти налаштування: {e}"));
+        }
+    }
+
+    fn stamp_panel(&mut self, ui: &mut Ui, frame: &eframe::Frame, keys: bool) {
+        let Some(tab) = self.tabs.get_mut(self.active).filter(|_| self.stamps.open) else { return };
+        let (TabState::Open(view), false) = (&tab.state, tab.saving) else { return };
+        let (panel, settings, size) = (&mut self.stamps, &self.settings.stamps, view.page_size(0));
+        let answers = egui::Panel::right("stamps")
+            .resizable(false)
+            .exact_size(250.0)
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .show(ui, |ui| panel.show(ui, &mut tab.stamps, size, settings, keys))
+                    .inner
+            })
+            .inner;
+        for answer in answers {
+            self.stamp_answer(ui.ctx(), frame, answer);
+        }
+    }
+
+    fn stamp_answer(&mut self, ctx: &egui::Context, frame: &eframe::Frame, answer: stamp_ui::Answer) {
+        match answer {
+            stamp_ui::Answer::Apply { stamping, copy } => self.apply_stamps(ctx, frame, stamping, copy),
+            stamp_ui::Answer::Settings(new) => self.change_stamp_settings(|s| {
+                (s.top, s.bottom) = (new.top, new.bottom);
+                (s.incoming_shift, s.incoming_email_shift) = (new.incoming_shift, new.incoming_email_shift);
+            }),
+            stamp_ui::Answer::PickTemplate(slot) => {
+                let title = format!("Шаблон штампа «{}»", slot.name());
+                let picked = rfd::FileDialog::new().set_parent(frame).set_title(title).add_filter("PDF", &["pdf"]).pick_file();
+                if let Some(file) = picked {
+                    self.stamps.forget(slot, None);
+                    self.docs.stamp(StampRequest::Install { slot, file });
+                }
+            }
+            stamp_ui::Answer::DeleteTemplate(slot) => self.delete_template(slot),
+        }
+    }
+
+    fn delete_template(&mut self, slot: Slot) {
+        let error = std::fs::remove_file(slot.path()).err().filter(|e| e.kind() != std::io::ErrorKind::NotFound);
+        self.stamps.forget(slot, error.map(|e| format!("Не вдалося видалити шаблон: {e}")));
+        self.change_stamp_settings(|s| {
+            s.names.remove(&slot);
+        });
+        let docs = &self.docs;
+        self.stamps.refresh(&mut |r| docs.stamp(r));
+    }
+
+    fn apply_stamps(&mut self, ctx: &egui::Context, frame: &eframe::Frame, stamping: Stamping, copy: bool) {
+        let Some(tab) = self.tabs.get(self.active).filter(|t| !t.saving && t.view().is_some()) else { return };
+        let target = if copy || tab.converted {
+            let suffix = if copy && !tab.converted { " (зі штампом)" } else { "" };
+            let name = format!("{}{suffix}.pdf", stem(&tab.path));
+            pick_target(frame, "Зберегти зі штампами", &tab.path, &name)
+        } else {
+            Some(tab.path.clone())
+        };
+        let Some(target) = target else { return };
+        let mut warnings = Vec::new();
+        if tab.stamps.is_stamped() {
+            warnings.push("Документ уже містить вхідний штамп. Буде додано ще один.");
+        }
+        if tab.signed && tab.is_dirty() {
+            // Самі штампи лише дописуються в кінець файлу, а правки сторінок переписують його.
+            warnings.push("У файлі є цифровий підпис. Через змінені сторінки він стане недійсним.");
+        }
+        let id = tab.id.clone();
+        if warnings.is_empty() {
+            self.start_stamping(ctx, &id, target, stamping, copy);
+        } else {
+            self.prompt = Some(Prompt::Stamp { id, target, stamping, copy, text: warnings.join("\n") });
+        }
+    }
+
+    /// Окрема копія теж має всі правки, але відкритий документ лишається при своєму файлі.
+    fn start_stamping(&mut self, ctx: &egui::Context, id: &DocId, target: PathBuf, stamping: Stamping, copy: bool) {
+        let Some(tab) = self.tab_mut(id) else { return };
+        let Some(pages) = tab.view().map(|v| v.model().pages().clone()) else { return };
+        // Документ без власного файлу далі живе в щойно збереженому.
+        let copy = copy && !tab.converted;
+        tab.saving = true;
+        self.start_working(ctx, "Накладання штампів...");
+        self.docs.save(id, pages, target, copy, Some(stamping));
+    }
+
+    fn finish_save(&mut self, ctx: &egui::Context, id: &DocId, path: PathBuf, info: Option<DocInfo>, stamped: bool) {
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        self.show_message(ctx, &format!("Збережено: {name}"), 3.0);
+        let done = if stamped { "Штампи накладено" } else { "Збережено" };
+        self.show_message(ctx, &format!("{done}: {name}"), 3.0);
+        if stamped {
+            self.stamps.open = false;
+            if let Some(tab) = self.tab_mut(id) {
+                tab.saving = false;
+            }
+        }
         let (Some(info), Some(i)) = (info, self.tabs.iter().position(|t| t.id == *id)) else { return };
         let tab = &mut self.tabs[i];
         if let TabState::Open(view) = &mut tab.state {
@@ -680,7 +859,13 @@ impl App {
             self.cache.renumber(id, &old);
             self.thumb_cache.renumber(id, &old);
             view.saved(info.sizes);
+            if stamped {
+                self.cache.expire(id, view.page(0));
+                self.thumb_cache.expire(id, view.page(0));
+            }
         }
+        // Сторінки мають нові джерела, а на першій могли з'явитися штампи.
+        tab.stamps.file_changed(stamped);
         (tab.path, tab.file_size, tab.signed) = (path, info.file_size, info.signed);
         (tab.saving, tab.converted) = (false, false);
         if std::mem::take(&mut tab.close_after_save) {
@@ -690,7 +875,7 @@ impl App {
 
     /// Чи закриває документ вікно, якому належать клавіші.
     fn has_dialog(&self) -> bool {
-        self.prompt.is_some() || self.shrink.is_some() || self.print.is_some()
+        self.prompt.is_some() || self.shrink.is_some() || self.print.is_some() || self.stamps.manager
     }
 
     fn open_shrink(&mut self) {
@@ -842,6 +1027,13 @@ impl App {
                     None => self.prompt = Some(Prompt::Signed(id, target)),
                 }
             }
+            Prompt::Stamp { id, target, stamping, copy, text } => {
+                match ask(ctx, "Накласти штампи?", &text, &["Накласти", "Скасувати"]) {
+                    Some(0) => self.start_stamping(ctx, &id, target, stamping, copy),
+                    Some(_) => {}
+                    None => self.prompt = Some(Prompt::Stamp { id, target, stamping, copy, text }),
+                }
+            }
         }
     }
 
@@ -933,6 +1125,12 @@ impl App {
         if pressed(ctrl(Key::P)) {
             self.open_print(ctx);
         }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F2)) {
+            if self.stamps.open { self.stamps.open = false } else { self.open_stamps() }
+        }
+        if self.stamps.open && ctx.egui_wants_keyboard_input() && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            self.stamps.open = false;
+        }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F4)) {
             self.toggle_thumbnails();
         }
@@ -978,7 +1176,7 @@ impl App {
             }
             if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
                 let drawing = self.view_mut().is_some_and(View::cancel_lasso);
-                if !drawing && !std::mem::take(&mut self.lasso_tool) {
+                if !drawing && !std::mem::take(&mut self.lasso_tool) && !std::mem::take(&mut self.stamps.open) {
                     self.toast.take_if(|t| t.until < f64::MAX);
                     if let Some(Tab { state: TabState::Open(view), thumbs, .. }) = self.tabs.get_mut(self.active) {
                         view.selection.clear();
@@ -1075,6 +1273,9 @@ impl App {
         let hint = "Зберегти копію зі зменшеним розміром, наприклад для пошти";
         if ui.add_enabled(!saving, egui::Button::new("Стиснути")).on_hover_text(hint).clicked() {
             self.open_shrink();
+        }
+        if ui.selectable_label(self.stamps.open, "Штампи").on_hover_text("Вхідний номер і штампи (F2)").clicked() && !saving {
+            if self.stamps.open { self.stamps.open = false } else { self.open_stamps() }
         }
         if ui.add_enabled(!saving, egui::Button::new("Друк")).on_hover_text("Ctrl+P").clicked() {
             self.open_print(ui.ctx());
@@ -1373,6 +1574,9 @@ impl eframe::App for App {
         if !self.has_dialog() && !self.show_settings {
             self.shortcuts(&ctx, frame);
         }
+        // Enter у полі з номером сторінки не накладає штампів.
+        let stamp_keys = !self.has_dialog() && !self.show_settings && self.page_input.is_none();
+        self.layout_stamps(&ctx);
         let dropped: Vec<PathBuf> =
             ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_owned()).collect());
         // Під час перетягування з Провідника Windows не надсилає рухів миші, тож питаємо самі.
@@ -1403,6 +1607,7 @@ impl eframe::App for App {
         let actions = self.thumbnails(ui, files_at, &mut thumbs);
         let after = ui.available_rect_before_wrap();
         self.thumbs_area = egui::Rect::from_min_max(before.min, egui::pos2(after.min.x, before.max.y));
+        self.stamp_panel(ui, frame, stamp_keys);
         egui::CentralPanel::no_frame()
             .frame(egui::Frame::new().fill(background))
             .show(ui, |ui| {
@@ -1420,6 +1625,9 @@ impl eframe::App for App {
         }
         self.show_shrink(&ctx, frame);
         self.show_print(&ctx);
+        if let Some(answer) = self.stamps.show_manager(&ctx, &self.settings.stamps) {
+            self.stamp_answer(&ctx, frame, answer);
+        }
         self.show_prompt(&ctx, frame);
 
         self.view_actions(&ctx);

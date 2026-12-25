@@ -2,6 +2,7 @@
 
 use crate::{
     branding,
+    compressor::dialog_ui::{self as shrink_ui, Dialog as ShrinkDialog},
     config::{self, DropMode, Settings, WindowGeometry, WindowMode},
     documents::{Documents, UiMessage, is_a6, spawn_window},
     ocr_lasso::{Copied, Outcome},
@@ -9,7 +10,12 @@ use crate::{
     pdf_engine::{
         DocId, DocInfo, Mode, OpenError, RenderRequest, Source,
         page_model::{Page, PageModel, Pages},
+        shrink::{self, Goal},
         sniffer::FileKind,
+    },
+    printing::{
+        Catalog, Failure,
+        dialog_ui::{self as print_ui, Dialog as PrintDialog},
     },
     viewer::{self, Action, TextureCache, View, Zoom},
 };
@@ -17,7 +23,11 @@ use eframe::egui::{self, Align, Color32, Key, KeyboardShortcut, Layout, Modifier
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, mpsc::Receiver},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::Receiver,
+    },
 };
 
 enum TabState {
@@ -79,6 +89,7 @@ enum ToastState {
     /// `table` - рядки й колонки, якщо скопійовано таблицю.
     Copied { text: String, table: Option<(usize, usize)> },
     Message(String),
+    Printing { done: usize, total: usize, cancel: Arc<AtomicBool> },
 }
 
 /// Плашка біля курсора про результат дії.
@@ -107,6 +118,9 @@ pub struct App {
     settings_button: egui::Rect,
     thumbs_area: egui::Rect,
     prompt: Option<Prompt>,
+    shrink: Option<ShrinkDialog>,
+    print: Option<PrintDialog>,
+    printers: Catalog,
     /// Вікно закриється, щойно вирішиться доля незбережених змін.
     closing_window: bool,
     /// Файли, що готуються до вставлення: документ і аркуш, після якого вони стануть.
@@ -145,6 +159,9 @@ impl App {
             settings_button: egui::Rect::NOTHING,
             thumbs_area: egui::Rect::NOTHING,
             prompt: None,
+            shrink: None,
+            print: None,
+            printers: Catalog::default(),
             closing_window: false,
             adding: HashMap::new(),
             notice: None,
@@ -217,6 +234,27 @@ impl App {
                         && let Some(at) = view.model().pages().iter().position(|p| *p == page)
                     {
                         view.selection.set_text(at, text);
+                    }
+                }
+                UiMessage::Shrinking { token, done, total } => {
+                    if let Some(dialog) = &mut self.shrink {
+                        dialog.progress(token, done, total);
+                    }
+                }
+                UiMessage::Shrunk { token, outcome } => self.finish_shrink(ctx, token, outcome),
+                UiMessage::Printing { token, done, total } => {
+                    if let Some(toast) = self.toast.as_mut().filter(|t| t.token == token)
+                        && let ToastState::Printing { done: d, total: t, .. } = &mut toast.state
+                    {
+                        (*d, *t) = (done, total);
+                    }
+                }
+                UiMessage::Printed { token, result } => {
+                    self.toast.take_if(|t| t.token == token);
+                    match result {
+                        Ok(()) => self.show_message(ctx, "Надіслано на друк.", 3.0),
+                        Err(Failure::Cancelled) => self.show_message(ctx, "Друк скасовано.", 3.0),
+                        Err(Failure::Failed(e)) => self.show_message(ctx, &e, 12.0),
                     }
                 }
                 UiMessage::Skipped { token, pages } => {
@@ -371,6 +409,18 @@ impl App {
                     ToastState::Message(text) => {
                         ui.label(text);
                     }
+                    ToastState::Printing { done, total, cancel } => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(match total {
+                                0 => "Підготовка до друку...".into(),
+                                _ => format!("Друк: сторінка {} з {total}", (done + 1).min(*total)),
+                            });
+                            if ui.small_button("Скасувати").clicked() {
+                                cancel.store(true, Ordering::Relaxed);
+                            }
+                        });
+                    }
                 }
             });
         });
@@ -406,6 +456,8 @@ impl App {
         self.cache.forget(id);
         self.thumb_cache.forget(id);
         self.prompt.take_if(|p| matches!(p, Prompt::Unsaved(i) | Prompt::Signed(i, _) if i == id));
+        self.shrink.take_if(|d| d.doc == *id);
+        self.print.take_if(|d| d.doc == *id);
         if i < self.active || self.active >= self.tabs.len() {
             self.select(self.active.saturating_sub(1));
         }
@@ -636,6 +688,109 @@ impl App {
         }
     }
 
+    /// Чи закриває документ вікно, якому належать клавіші.
+    fn has_dialog(&self) -> bool {
+        self.prompt.is_some() || self.shrink.is_some() || self.print.is_some()
+    }
+
+    fn open_shrink(&mut self) {
+        let Some(tab) = self.tabs.get(self.active).filter(|t| !t.saving) else { return };
+        let Some(view) = tab.view() else { return };
+        let pages = view.model().pages().clone();
+        self.shrink =
+            Some(ShrinkDialog::new(tab.id.clone(), pages, tab.file_size, tab.signed, self.settings.mail_limit_mb));
+    }
+
+    fn show_shrink(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        let Some(answer) = self.shrink.as_mut().and_then(|d| d.show(ctx)) else { return };
+        let (goal, whiten) = match answer {
+            shrink_ui::Answer::Close => return self.shrink = None,
+            shrink_ui::Answer::Forecast { whiten } => (Goal::Forecast, whiten),
+            shrink_ui::Answer::Save { goal, whiten } => (goal, whiten),
+        };
+        let Some(dialog) = &mut self.shrink else { return };
+        let Some(tab) = self.tabs.iter().find(|t| t.id == dialog.doc) else { return };
+        let mut target = PathBuf::new();
+        if goal != Goal::Forecast {
+            // Частини дістануть номери самі, тому їхня спільна назва - без «(стиснутий)».
+            let suffix = if matches!(goal, Goal::Parts(_)) { "" } else { " (стиснутий)" };
+            let name = format!("{}{suffix}.pdf", stem(&tab.path));
+            match pick_target(frame, "Зберегти зі зменшеним розміром", &tab.path, &name) {
+                Some(path) => target = path,
+                None => return,
+            }
+            let limit = dialog.limit_mb;
+            if limit != self.settings.mail_limit_mb {
+                self.settings.mail_limit_mb = limit;
+                let _ = Settings::update(|s| s.mail_limit_mb = limit);
+            }
+        }
+        self.last_token += 1;
+        let cancel = dialog.started(self.last_token, goal);
+        let request = shrink::Request { pages: dialog.pages.clone(), goal, whiten, target, cancel };
+        self.docs.shrink(&dialog.doc, self.last_token, request);
+    }
+
+    fn finish_shrink(&mut self, ctx: &egui::Context, token: u64, outcome: shrink::Outcome) {
+        let Some(dialog) = &mut self.shrink else { return };
+        match outcome {
+            shrink::Outcome::Forecast(forecast) => return dialog.set_forecast(token, forecast),
+            _ if !dialog.is_saving(token) => return,
+            shrink::Outcome::TooLarge { parts } => return dialog.too_large(parts),
+            shrink::Outcome::Failed(error) => return dialog.failed(Some(error)),
+            shrink::Outcome::Cancelled => return dialog.failed(None),
+            shrink::Outcome::Saved { files, oversized } => {
+                let name = |p: &Path| p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                let mut text: Vec<String> =
+                    files.iter().take(6).map(|(path, size)| format!("{} - {}", name(path), size_text(*size))).collect();
+                text.insert(0, if files.len() > 1 { format!("Збережено частин: {}", files.len()) } else { "Збережено:".into() });
+                if files.len() > 6 {
+                    text.push("...".into());
+                }
+                if oversized > 0 {
+                    text.push(format!("Сторінок, які самі більші за ліміт: {oversized}"));
+                }
+                self.show_message(ctx, &text.join("\n"), 8.0);
+            }
+        }
+        self.shrink = None;
+    }
+
+    fn open_print(&mut self, ctx: &egui::Context) {
+        let Some(tab) = self.tabs.get(self.active).filter(|t| !t.saving) else { return };
+        let Some(view) = tab.view() else { return };
+        let ctx = ctx.clone();
+        self.printers.refresh(move || ctx.request_repaint());
+        // Принтер для конвертів могли щойно вибрати в іншому вікні.
+        let saved = Settings::load();
+        (self.settings.a6_printer, self.settings.a6_tray) = (saved.a6_printer, saved.a6_tray);
+        let model = view.model();
+        let selected = tab.thumbs.selected.iter().copied();
+        let document = (model.pages().clone(), model.sizes());
+        self.print =
+            Some(PrintDialog::new(tab.id.clone(), tab.title(), document, view.current_page(), selected, &self.settings));
+    }
+
+    fn show_print(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = &mut self.print else { return };
+        match dialog.show(ctx, &self.settings, &self.printers) {
+            None => {}
+            Some(print_ui::Answer::Cancel) => self.print = None,
+            Some(print_ui::Answer::Print { sheets, options }) => {
+                dialog.remember(&mut self.settings);
+                let _ = Settings::update(|s| dialog.remember(s));
+                let id = dialog.doc.clone();
+                self.print = None;
+                let cancel = Arc::new(AtomicBool::new(false));
+                self.show_message(ctx, "", f64::MAX);
+                if let Some(toast) = &mut self.toast {
+                    toast.state = ToastState::Printing { done: 0, total: 0, cancel: cancel.clone() };
+                }
+                self.docs.print(&id, sheets, options, self.last_token, cancel);
+            }
+        }
+    }
+
     /// Показує поточне питання й виконує відповідь.
     fn show_prompt(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         let Some(prompt) = self.prompt.take() else { return };
@@ -717,7 +872,7 @@ impl App {
 
     /// Файли з Провідника: на панелі мініатюр вони стають у вказаний проміжок.
     fn drop_files(&mut self, ctx: &egui::Context, files: Vec<PathBuf>) {
-        if files.is_empty() || self.prompt.is_some() {
+        if files.is_empty() || self.has_dialog() {
             return;
         }
         let Some(tab) = self.tabs.get_mut(self.active).filter(|t| !t.saving && t.view().is_some()) else {
@@ -743,7 +898,7 @@ impl App {
         files_at: Option<egui::Pos2>,
         wanted: &mut Vec<RenderRequest>,
     ) -> Vec<PageAction> {
-        let editable = self.prompt.is_none();
+        let editable = !self.has_dialog();
         let Some(tab) = self.tabs.get_mut(self.active) else { return Vec::new() };
         let TabState::Open(view) = &tab.state else { return Vec::new() };
         let (thumbs, id, cache) = (&mut tab.thumbs, &tab.id, &mut self.thumb_cache);
@@ -774,6 +929,9 @@ impl App {
             self.save(ctx, frame, self.active, true);
         } else if pressed(ctrl(Key::S)) {
             self.save(ctx, frame, self.active, false);
+        }
+        if pressed(ctrl(Key::P)) {
+            self.open_print(ctx);
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F4)) {
             self.toggle_thumbnails();
@@ -879,6 +1037,12 @@ impl App {
         self.settings_button = button.rect;
         if button.clicked() {
             self.show_settings = !self.show_settings;
+            if self.show_settings {
+                let ctx = ui.ctx().clone();
+                self.printers.refresh(move || ctx.request_repaint());
+                let saved = Settings::load();
+                (self.settings.a6_printer, self.settings.a6_tray) = (saved.a6_printer, saved.a6_tray);
+            }
         }
         ui.horizontal_wrapped(|ui| {
             ui.set_max_width(area.width() - button.rect.width() - 2.0 * ui.spacing().item_spacing.x);
@@ -904,9 +1068,16 @@ impl App {
         let Some(tab) = self.tabs.get(self.active).filter(|t| t.view().is_some()) else { return };
         let (saving, changed) = (tab.saving, tab.is_dirty() || tab.converted);
         let save = ui.add_enabled(changed && !saving, egui::Button::new("Зберегти")).on_hover_text("Ctrl+S");
-        let save_as = ui.add_enabled(!saving, egui::Button::new("Зберегти як...")).on_hover_text("Ctrl+Shift+S");
+        let save_as = ui.add_enabled(!saving, egui::Button::new("Зберегти як")).on_hover_text("Ctrl+Shift+S");
         if save.clicked() || save_as.clicked() {
             self.save(ui.ctx(), frame, self.active, save_as.clicked());
+        }
+        let hint = "Зберегти копію зі зменшеним розміром, наприклад для пошти";
+        if ui.add_enabled(!saving, egui::Button::new("Стиснути")).on_hover_text(hint).clicked() {
+            self.open_shrink();
+        }
+        if ui.add_enabled(!saving, egui::Button::new("Друк")).on_hover_text("Ctrl+P").clicked() {
+            self.open_print(ui.ctx());
         }
         ui.separator();
         let hint = "Панель мініатюр (F4)";
@@ -1020,6 +1191,9 @@ impl App {
         let mut mode = self.settings.window_mode;
         let mut drop_mode = self.settings.drop_mode;
         let (mut save_key, mut delete_key) = (false, false);
+        let (mut intercept, mut a6_printer) = (self.settings.auto_intercept_a6, self.settings.a6_printer.clone());
+        // Список принтерів відкривається поза вікном: клацання в ньому не закриває налаштування.
+        let popup = egui::Popup::is_any_open(ctx);
         let window = egui::Window::new("Налаштування").open(&mut open).collapsible(false).resizable(false).anchor(egui::Align2::RIGHT_TOP, [-16.0, 60.0]).show(ctx, |ui| {
             ui.label(RichText::new("Як відкривати документи").strong());
             ui.radio_value(&mut mode, WindowMode::Tabs, "Вкладки в одному вікні");
@@ -1030,6 +1204,13 @@ impl App {
             ui.radio_value(&mut drop_mode, DropMode::Ask, "Питати щоразу");
             ui.radio_value(&mut drop_mode, DropMode::Append, "Додавати в кінець документа");
             ui.radio_value(&mut drop_mode, DropMode::Open, "Відкривати як нові документи");
+            ui.separator();
+            ui.label(RichText::new("Конверти А6").strong());
+            ui.checkbox(&mut intercept, "Одразу пропонувати друк, якщо відкрито документ А6");
+            ui.horizontal(|ui| {
+                ui.label("Принтер:");
+                print_ui::printer_box(ui, "a6-printer", &self.printers, &mut a6_printer, 260.0);
+            });
             ui.separator();
             ui.label(RichText::new("ШІ-OCR рукописного тексту (Gemini)").strong());
             ui.label(if self.has_gemini_key { "Ключ API збережено." } else { "Ключ API не додано." });
@@ -1051,7 +1232,20 @@ impl App {
             !w.response.rect.contains(p) && !self.settings_button.contains(p)
         });
         let escape = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
-        self.show_settings = open && !outside && !escape;
+        self.show_settings = open && (popup || !outside && !escape);
+        if (intercept, &a6_printer) != (self.settings.auto_intercept_a6, &self.settings.a6_printer) {
+            if a6_printer != self.settings.a6_printer {
+                self.settings.a6_tray = None;
+            }
+            (self.settings.auto_intercept_a6, self.settings.a6_printer) = (intercept, a6_printer);
+            let new = self.settings.clone();
+            let saved = Settings::update(|s| {
+                (s.auto_intercept_a6, s.a6_printer, s.a6_tray) = (new.auto_intercept_a6, new.a6_printer, new.a6_tray);
+            });
+            if let Err(e) = saved {
+                self.notice = Some(format!("Не вдалося зберегти налаштування: {e}"));
+            }
+        }
         if drop_mode != self.settings.drop_mode {
             self.settings.drop_mode = drop_mode;
             if let Err(e) = Settings::update(|s| s.drop_mode = drop_mode) {
@@ -1176,7 +1370,7 @@ impl eframe::App for App {
         self.cache.begin_frame();
         self.thumb_cache.begin_frame();
         // Поки на екрані питання чи налаштування, клавіші належать їм.
-        if self.prompt.is_none() && !self.show_settings {
+        if !self.has_dialog() && !self.show_settings {
             self.shortcuts(&ctx, frame);
         }
         let dropped: Vec<PathBuf> =
@@ -1224,6 +1418,8 @@ impl eframe::App for App {
         if self.show_settings {
             self.settings_window(&ctx);
         }
+        self.show_shrink(&ctx, frame);
+        self.show_print(&ctx);
         self.show_prompt(&ctx, frame);
 
         self.view_actions(&ctx);
@@ -1294,7 +1490,7 @@ fn preview(text: &str) -> String {
     if line.chars().count() <= LIMIT { line } else { line.chars().take(LIMIT).chain("...".chars()).collect() }
 }
 
-fn size_text(bytes: u64) -> String {
+pub fn size_text(bytes: u64) -> String {
     let kb = bytes as f64 / 1024.0;
     if kb < 1024.0 { format!("{kb:.0} КБ") } else { format!("{:.1} МБ", kb / 1024.0) }
 }
@@ -1324,7 +1520,7 @@ fn toolbar_group(ui: &mut Ui, name: &str, add: impl FnOnce(&mut Ui)) {
     }
 }
 
-fn setup_style(ctx: &egui::Context) {
+pub fn setup_style(ctx: &egui::Context) {
     let fonts_dir = std::env::var_os("WINDIR").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from).join("Fonts");
     let mut fonts = egui::FontDefinitions::default();
     // Другий шрифт потрібен лише для значків на кнопках.

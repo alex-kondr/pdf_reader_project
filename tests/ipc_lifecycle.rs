@@ -21,6 +21,7 @@ use std::{
 use win_pipe::{LineReader, Pipe};
 
 const TIMEOUT: Duration = Duration::from_secs(20);
+const VIRTUAL_PRINTER: &str = "Microsoft Print to PDF";
 
 struct Env {
     dir: PathBuf,
@@ -33,8 +34,9 @@ impl Env {
         let pipe = format!("pdfws-test-{name}-{}", std::process::id());
         let dir = std::env::temp_dir().join(&pipe);
         fs::create_dir_all(&dir).unwrap();
-        let settings = json!({"window_mode": mode, "pipe_name": pipe,
-            "window": {"width": 700.0, "height": 600.0, "maximized": false}});
+        // Друкувати дозволено лише на віртуальному принтері, і то у файл.
+        let settings = json!({"window_mode": mode, "pipe_name": pipe, "a6_printer": VIRTUAL_PRINTER,
+            "auto_intercept_a6": name.starts_with("a6"), "window": {"width": 700.0, "height": 600.0, "maximized": false}});
         fs::write(dir.join("settings.json"), settings.to_string()).unwrap();
         Self { dir, pipe, children: Vec::new() }
     }
@@ -49,6 +51,7 @@ impl Env {
         let child = Command::new(env!("CARGO_BIN_EXE_pdf_workstation"))
             .args(args)
             .env("PDF_WORKSTATION_USER_DIR", &self.dir)
+            .env("PDF_WORKSTATION_PRINT_FILE", self.dir.join("print.pdf"))
             .spawn()
             .unwrap();
         self.children.push(child);
@@ -297,6 +300,112 @@ fn errors_are_reported() {
         assert_eq!(client.event("DOCUMENT_OPEN_FAILED", file)["reason"], reason);
         assert!(is_unlocked(file));
     }
+}
+
+/// Вікно процесу. Бібліотека вікон тримає ще й службове, без розміру.
+fn window_of(pid: u32) -> Option<isize> {
+    use windows::{
+        Win32::{
+            Foundation::{HWND, LPARAM, RECT},
+            UI::WindowsAndMessaging::{EnumWindows, GetClientRect, GetWindowThreadProcessId, IsWindowVisible},
+        },
+        core::BOOL,
+    };
+    unsafe extern "system" fn check(hwnd: HWND, param: LPARAM) -> BOOL {
+        // SAFETY: param - вказівник на локальну змінну нижче, живу протягом перебору.
+        unsafe {
+            let found = &mut *(param.0 as *mut (u32, Option<isize>));
+            let mut pid = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            let mut rect = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rect);
+            if pid == found.0 && IsWindowVisible(hwnd).as_bool() && rect.right > 100 {
+                found.1 = Some(hwnd.0 as isize);
+            }
+        }
+        true.into()
+    }
+    let mut found = (pid, None);
+    let _ = unsafe { EnumWindows(Some(check), LPARAM(&raw mut found as isize)) };
+    found.1
+}
+
+fn press(hwnd: isize, key: u16) {
+    use windows::Win32::{
+        Foundation::{HWND, LPARAM, WPARAM},
+        UI::WindowsAndMessaging::{PostMessageW, WM_KEYDOWN, WM_KEYUP},
+    };
+    let scan = if key == ENTER { 0x1C } else { 0x01 };
+    for (message, flags) in [(WM_KEYDOWN, 1 | scan << 16), (WM_KEYUP, 1 | scan << 16 | 0xC000_0000u32 as i32 as isize)] {
+        unsafe { PostMessageW(Some(HWND(hwnd as _)), message, WPARAM(key.into()), LPARAM(flags)) }.unwrap();
+    }
+}
+
+const ENTER: u16 = 0x0D;
+const ESCAPE: u16 = 0x1B;
+
+impl Env {
+    /// Маленьке вікно з питанням про друк, готове приймати клавіші.
+    fn popup(&mut self, pid: u32) -> isize {
+        let start = Instant::now();
+        loop {
+            if let Some(hwnd) = window_of(pid) {
+                thread::sleep(Duration::from_millis(800));
+                return hwnd;
+            }
+            assert!(self.child(pid).try_wait().unwrap().is_none(), "процес завершився без вікна");
+            assert!(start.elapsed() < TIMEOUT, "вікно не з'явилося");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+#[test]
+fn a6_popup_opens_the_viewer_on_escape() {
+    let mut env = Env::new("a6-no", "Tabs");
+    let envelope = env.pdf("конверт.pdf", 1, [420, 298]);
+    let pid = env.launch(&[&envelope]);
+    let popup = env.popup(pid);
+    assert!(win_pipe::connect(&env.pipe, Duration::from_millis(50)).is_err(), "до відповіді подій немає");
+    press(popup, ESCAPE);
+    let mut client = env.client();
+    let ready = client.event("DOCUMENT_READY", &envelope);
+    assert_eq!((&ready["pid"], &ready["is_a6"]), (&json!(pid), &json!(true)));
+    assert_ne!(ready["hwnd"], json!(popup));
+
+    // Інший розмір відкривається без питань у тому ж вікні.
+    let letter = env.pdf("лист.pdf", 1, [595, 842]);
+    let helper = env.launch(&[&letter]);
+    assert_eq!(client.event("DOCUMENT_READY", &letter)["pid"], pid);
+    env.wait_exit(helper);
+    assert!(!env.dir.join("print.pdf").exists());
+}
+
+#[test]
+fn a6_popup_prints_and_leaves_on_enter() {
+    let mut env = Env::new("a6-yes", "Tabs");
+    let envelope = env.pdf("конверт.pdf", 1, [298, 420]);
+    let pid = env.launch(&[&envelope]);
+    let popup = env.popup(pid);
+    press(popup, ENTER);
+    let start = Instant::now();
+    let mut client = loop {
+        if let Ok(pipe) = win_pipe::connect(&env.pipe, Duration::from_millis(50)) {
+            break Client::new(pipe);
+        }
+        if start.elapsed() > Duration::from_secs(5) && env.child(pid).try_wait().unwrap().is_none() {
+            eprintln!("«{VIRTUAL_PRINTER}» недоступний, перевірку друку пропущено");
+            return;
+        }
+        thread::sleep(Duration::from_millis(5));
+    };
+    let printed = client.event("DOCUMENT_PRINTED", &envelope);
+    assert_eq!((&printed["paper"], &printed["printer"]), (&json!("A6"), &json!(VIRTUAL_PRINTER)));
+    let closed = client.event("DOCUMENT_CLOSED", &envelope);
+    assert_eq!((&closed["doc_id"], &closed["file_unlocked"]), (&printed["doc_id"], &json!(true)));
+    assert!(is_unlocked(&envelope));
+    env.wait_exit(pid);
+    assert!(fs::metadata(env.dir.join("print.pdf")).unwrap().len() > 0);
 }
 
 fn close_window(hwnd: &Value) {

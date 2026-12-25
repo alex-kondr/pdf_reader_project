@@ -1,13 +1,16 @@
 #![windows_subsystem = "windows"]
 
+mod a6_interceptor;
 mod app;
 mod branding;
+mod compressor;
 mod config;
 mod documents;
 mod ipc_server;
 mod ocr_lasso;
 mod page_editor;
 mod pdf_engine;
+mod printing;
 mod selection;
 mod text_clean;
 mod viewer;
@@ -112,8 +115,17 @@ fn install_panic_log() {
 fn main() {
     install_panic_log();
     let settings = Settings::load();
+    let mut args: Vec<_> = std::env::args_os().skip(1).collect();
+    let internal = args.extract_if(.., |a| a == documents::OPEN_FLAG).count() > 0;
     let mut paths: Vec<PathBuf> =
-        std::env::args_os().skip(1).map(|p| std::path::absolute(&p).unwrap_or_else(|_| p.into())).collect();
+        args.into_iter().map(|p| std::path::absolute(&p).unwrap_or_else(|_| p.into())).collect();
+    if let [path] = &paths[..]
+        && settings.auto_intercept_a6
+        && !internal
+        && a6_interceptor::intercept(path, &settings) == a6_interceptor::Decision::Done
+    {
+        return;
+    }
 
     let lock = match settings.window_mode {
         WindowMode::Tabs => match single_instance(&settings.pipe_name, &paths) {

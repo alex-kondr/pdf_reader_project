@@ -10,13 +10,14 @@ use crate::{
     ocr_lasso::{self, Gemini, Outcome},
     page_editor::converters,
     pdf_engine::{
-        self, DocId, Engine, EngineEvent, Extracted, Input, Mode, OpenError, PageSize, Part, RenderRequest,
+        self, DocId, Drawing, Engine, EngineEvent, Extracted, Input, Mode, OpenError, PageSize, Part, RenderRequest,
         RenderedImage, Source,
         page_model::{Page, Pages},
-        same_path,
+        same_path, shrink,
         sniffer::FileKind,
         text_layer::PageText,
     },
+    printing::{self, Failure, Options, Paper, Sheet},
     viewer,
     win_pipe::BrokerLock,
 };
@@ -63,6 +64,12 @@ pub enum UiMessage {
     SaveFailed { id: DocId, error: String },
     /// Зовнішня програма просить закрити документ із незбереженими змінами.
     CloseRequested(DocId),
+    /// Хід стиснення; `token` - з `Documents::shrink`.
+    Shrinking { token: u64, done: usize, total: usize },
+    Shrunk { token: u64, outcome: shrink::Outcome },
+    /// Хід друку; `token` - з `Documents::print`.
+    Printing { token: u64, done: usize, total: usize },
+    Printed { token: u64, result: Result<(), Failure> },
     /// Стільки сторінок із битим шрифтом лишилися нерозпізнаними.
     Skipped { token: u64, pages: usize },
 }
@@ -80,6 +87,8 @@ struct Entry {
     pages: Arc<[PageSize]>,
     ready: bool,
     closing: bool,
+    /// Завдань друку, які ще малюють сторінки: до їх кінця файл не закривається.
+    printing: usize,
 }
 
 pub struct Documents {
@@ -103,9 +112,24 @@ pub fn is_a6([w, h]: PageSize) -> bool {
     (97.0..=115.0).contains(&mm(w.min(h))) && (140.0..=165.0).contains(&mm(w.max(h)))
 }
 
+/// Аргумент запуску: файл відкривають із самого застосунку, тож про друк А6 не питаємо.
+pub const OPEN_FLAG: &str = "--open";
+
 /// Документ у власному вікні (режим `SeparateWindows`).
 pub fn spawn_window(path: &Path) -> std::io::Result<Child> {
-    Command::new(std::env::current_exe()?).arg(path).spawn()
+    Command::new(std::env::current_exe()?).arg(OPEN_FLAG).arg(path).spawn()
+}
+
+pub fn printed_event(id: &str, path: &Path, options: &Options) -> Value {
+    let paper = match options.paper {
+        Paper::FitA4 => "A4",
+        Paper::A6 => "A6",
+        Paper::Actual => "ACTUAL",
+    };
+    json!({
+        "event": "DOCUMENT_PRINTED", "ts": now_ms(), "pid": std::process::id(),
+        "doc_id": id, "path": path.to_string_lossy(), "paper": paper, "printer": options.printer,
+    })
 }
 
 impl Documents {
@@ -211,6 +235,7 @@ impl Documents {
                 pages: Arc::new([]),
                 ready: false,
                 closing: false,
+                printing: 0,
             });
             id
         };
@@ -238,6 +263,10 @@ impl Documents {
                 return true;
             }
             e.closing = true;
+            if e.printing > 0 {
+                // Закриється, щойно піде на принтер остання сторінка.
+                return true;
+            }
             e.id.clone()
         };
         self.engine().close(id);
@@ -277,12 +306,66 @@ impl Documents {
 
     /// Результат - `UiMessage::Saved` або `UiMessage::SaveFailed`.
     pub fn save(&self, id: &DocId, pages: Pages, target: PathBuf, copy: bool) {
-        let busy = self.entries.lock().unwrap().iter().any(|e| e.id != *id && same_path(&e.current, &target));
-        if busy {
-            let error = "Цей файл відкрито в іншій вкладці. Оберіть іншу назву.".into();
+        let error = {
+            let entries = self.entries.lock().unwrap();
+            if entries.iter().any(|e| e.id != *id && same_path(&e.current, &target)) {
+                Some("Цей файл відкрито в іншій вкладці. Оберіть іншу назву.")
+            } else if !copy && entries.iter().any(|e| e.id == *id && e.printing > 0) {
+                // Після збереження сторінки мають інші номери, а друк ще йде за старими.
+                Some("Документ друкується. Збережіть його, щойно друк завершиться.")
+            } else {
+                None
+            }
+        };
+        if let Some(error) = error.map(str::to_owned) {
             return self.notify(UiMessage::SaveFailed { id: id.clone(), error });
         }
         self.engine().save(id.clone(), pages, target, copy);
+    }
+
+    /// Стискає сторінки в новий файл; результат - `UiMessage::Shrunk` із тим самим `token`.
+    pub fn shrink(&self, id: &DocId, token: u64, request: shrink::Request) {
+        let busy = request.goal != shrink::Goal::Forecast
+            && self.entries.lock().unwrap().iter().any(|e| same_path(&e.current, &request.target));
+        if busy {
+            let outcome = shrink::Outcome::Failed("Цей файл зараз відкрито. Оберіть іншу назву.".into());
+            return self.notify(UiMessage::Shrunk { token, outcome });
+        }
+        self.engine().shrink(id.clone(), token, request);
+    }
+
+    /// Друкує у власному потоці; результат - `UiMessage::Printed` із тим самим `token`.
+    pub fn print(self: &Arc<Self>, id: &DocId, sheets: Vec<Sheet>, options: Options, token: u64, cancel: Arc<AtomicBool>) {
+        let (id, path) = {
+            let mut entries = self.entries.lock().unwrap();
+            let Some(e) = entries.iter_mut().find(|e| e.id == *id && !e.closing) else { return };
+            e.printing += 1;
+            (e.id.clone(), e.path.clone())
+        };
+        let docs = self.clone();
+        std::thread::spawn(move || {
+            let title = path.file_name().unwrap_or_default().to_string_lossy();
+            let draw = |s: printing::Spot| {
+                docs.engine().draw(Drawing { doc: id.clone(), page: s.page, dc: s.dc, dpi: s.dpi, rect: s.rect })
+            };
+            let progress = |done, total| docs.notify(UiMessage::Printing { token, done, total });
+            let result = printing::run(&title, &sheets, &options, &cancel, draw, progress);
+            if result.is_ok() {
+                docs.emit(printed_event(&id, &path, &options));
+            }
+            docs.notify(UiMessage::Printed { token, result });
+            let close = {
+                let mut entries = docs.entries.lock().unwrap();
+                entries.iter_mut().find(|e| e.id == id).is_some_and(|e| {
+                    e.printing -= 1;
+                    e.printing == 0 && e.closing
+                })
+            };
+            docs.entries_changed.notify_all();
+            if close {
+                docs.engine().close(id);
+            }
+        });
     }
 
     /// Користувач змінив сторінки: зовнішня програма має бачити поточний стан.
@@ -419,6 +502,8 @@ impl Documents {
                 }
                 self.notify(UiMessage::Saved { id, path, info });
             }
+            EngineEvent::Shrinking { token, done, total } => self.notify(UiMessage::Shrinking { token, done, total }),
+            EngineEvent::Shrunk { token, outcome } => self.notify(UiMessage::Shrunk { token, outcome }),
             EngineEvent::SaveFailed { id, error } => self.notify(UiMessage::SaveFailed { id, error }),
         }
     }
@@ -449,6 +534,9 @@ impl Documents {
             self.close(&id);
         }
         let entries = self.entries.lock().unwrap();
+        // Розпочатий друк доводимо до кінця: вікно вже сховано, а папір уже йде.
+        let printing = |e: &mut Vec<Entry>| e.iter().any(|e| e.printing > 0);
+        let (entries, _) = self.entries_changed.wait_timeout_while(entries, Duration::from_secs(600), printing).unwrap();
         // Важка сторінка може ще рендеритися, тому запас часу великий.
         let _ = self.entries_changed.wait_timeout_while(entries, Duration::from_secs(20), |e| !e.is_empty());
         if let Some(node) = self.node.get() {

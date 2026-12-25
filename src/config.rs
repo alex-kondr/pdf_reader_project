@@ -44,6 +44,18 @@ pub struct Settings {
     pub drop_mode: DropMode,
     /// Чи показувати панель мініатюр.
     pub thumbnails: bool,
+    /// Ліміт пошти для стиснення.
+    pub mail_limit_mb: f32,
+    /// Останній вибраний принтер; порожньо - стандартний у Windows.
+    pub printer: String,
+    pub fit_a4: bool,
+    pub duplex: bool,
+    pub duplex_short_edge: bool,
+    /// Окремий принтер для конвертів А6; порожньо - ще не вибрано.
+    pub a6_printer: String,
+    pub a6_tray: Option<i16>,
+    /// Питати про друк замість відкриття, якщо документ формату А6.
+    pub auto_intercept_a6: bool,
 }
 
 impl Default for Settings {
@@ -56,6 +68,14 @@ impl Default for Settings {
             window: WindowGeometry { width: 1200.0, height: 860.0, maximized: false },
             drop_mode: DropMode::Ask,
             thumbnails: true,
+            mail_limit_mb: 2.85,
+            printer: String::new(),
+            fit_a4: true,
+            duplex: false,
+            duplex_short_edge: false,
+            a6_printer: String::new(),
+            a6_tray: None,
+            auto_intercept_a6: true,
         }
     }
 }

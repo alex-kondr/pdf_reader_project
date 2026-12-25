@@ -128,6 +128,17 @@ impl Node {
         }
     }
 
+    /// Чекає, доки з'явиться кому слухати: інший екземпляр застосунку або зовнішня програма.
+    pub fn wait_for_client(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline
+            && !matches!(self.state.lock().unwrap().role, Role::Peer(_))
+            && self.connections.lock().unwrap().is_empty()
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     /// Чекає, доки всі події записано в канали.
     pub fn flush(&self, timeout: Duration) {
         let deadline = Instant::now() + timeout;

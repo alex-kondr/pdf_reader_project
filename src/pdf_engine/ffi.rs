@@ -17,6 +17,9 @@ pub type Bitmap = *mut c_void;
 pub type TextPage = *mut c_void;
 pub type Form = *mut c_void;
 pub type PageObject = *mut c_void;
+pub type XObject = *mut c_void;
+pub type ClipPath = *const c_void;
+pub type PathSegment = *const c_void;
 
 pub const ERR_PASSWORD: c_ulong = 4;
 pub const ERR_SECURITY: c_ulong = 5;
@@ -28,6 +31,16 @@ pub const FLAG_REVERSE_BYTE_ORDER: c_int = 0x10;
 
 /// Невидимий текст: так сканери зберігають результат власного OCR поверх зображення.
 pub const TEXT_INVISIBLE: c_int = 3;
+pub const BITMAP_GRAY: c_int = 1;
+pub const BITMAP_BGR: c_int = 2;
+pub const BITMAP_BGRA: c_int = 4;
+pub const OBJECT_TEXT: c_int = 1;
+pub const OBJECT_IMAGE: c_int = 3;
+pub const OBJECT_SHADING: c_int = 4;
+pub const OBJECT_FORM: c_int = 5;
+/// Рендер на принтер.
+pub const FLAG_PRINTING: c_int = 0x800;
+
 /// Записати файл повністю, без старих версій об'єктів.
 pub const SAVE_NO_INCREMENTAL: c_ulong = 2;
 
@@ -46,6 +59,32 @@ pub struct RectF {
     pub top: f32,
     pub right: f32,
     pub bottom: f32,
+}
+
+/// FS_MATRIX: x' = a*x + c*y + e, y' = b*x + d*y + f.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Matrix {
+    pub a: f32,
+    pub b: f32,
+    pub c: f32,
+    pub d: f32,
+    pub e: f32,
+    pub f: f32,
+}
+
+/// FPDF_IMAGEOBJ_METADATA.
+#[repr(C)]
+#[derive(Default)]
+pub struct ImageMetadata {
+    pub width: c_uint,
+    pub height: c_uint,
+    pub horizontal_dpi: f32,
+    pub vertical_dpi: f32,
+    pub bits_per_pixel: c_uint,
+    /// 0 - невідомий: так позначено зображення-маски.
+    pub colorspace: c_int,
+    pub marked_content_id: c_int,
 }
 
 #[repr(C)]
@@ -197,6 +236,42 @@ pdfium_api! {
     fn FPDFPage_SetRotation(Page, c_int);
     fn FPDF_SaveAsCopy(Document, *mut FileWrite, c_ulong) -> c_int;
     fn FPDF_GetSignatureCount(Document) -> c_int;
+    fn FPDF_DestroyLibrary();
+    fn FPDF_LoadMemDocument64(*const c_void, usize, *const c_char) -> Document;
+    fn FPDF_GetPageBoundingBox(Page, *mut RectF) -> c_int;
+    fn FPDF_RenderPage(*mut c_void, Page, c_int, c_int, c_int, c_int, c_int, c_int) -> c_int;
+    fn FPDFPage_HasTransparency(Page) -> c_int;
+    fn FPDFPage_CountObjects(Page) -> c_int;
+    fn FPDFPage_GetObject(Page, c_int) -> PageObject;
+    fn FPDFPage_InsertObjectAtIndex(Page, PageObject, usize) -> c_int;
+    fn FPDFPage_RemoveObject(Page, PageObject) -> c_int;
+    fn FPDFPage_GenerateContent(Page) -> c_int;
+    fn FPDFPageObj_Destroy(PageObject);
+    fn FPDFPageObj_GetType(PageObject) -> c_int;
+    fn FPDFPageObj_GetBounds(PageObject, *mut f32, *mut f32, *mut f32, *mut f32) -> c_int;
+    fn FPDFPageObj_GetMatrix(PageObject, *mut Matrix) -> c_int;
+    fn FPDFPageObj_SetMatrix(PageObject, *const Matrix) -> c_int;
+    fn FPDFPageObj_HasTransparency(PageObject) -> c_int;
+    fn FPDFPageObj_GetClipPath(PageObject) -> ClipPath;
+    fn FPDFClipPath_CountPaths(ClipPath) -> c_int;
+    fn FPDFClipPath_CountPathSegments(ClipPath, c_int) -> c_int;
+    fn FPDFClipPath_GetPathSegment(ClipPath, c_int, c_int) -> PathSegment;
+    fn FPDFPathSegment_GetPoint(PathSegment, *mut f32, *mut f32) -> c_int;
+    fn FPDFTextObj_SetTextRenderMode(PageObject, c_int) -> c_int;
+    fn FPDFFormObj_CountObjects(PageObject) -> c_int;
+    fn FPDFFormObj_GetObject(PageObject, c_ulong) -> PageObject;
+    fn FPDFImageObj_GetBitmap(PageObject) -> Bitmap;
+    fn FPDFImageObj_GetImageDataRaw(PageObject, *mut c_void, c_ulong) -> c_ulong;
+    fn FPDFImageObj_GetImageMetadata(PageObject, Page, *mut ImageMetadata) -> c_int;
+    fn FPDFImageObj_GetImagePixelSize(PageObject, *mut c_uint, *mut c_uint) -> c_int;
+    fn FPDFBitmap_GetFormat(Bitmap) -> c_int;
+    fn FPDFBitmap_GetBuffer(Bitmap) -> *const u8;
+    fn FPDFBitmap_GetWidth(Bitmap) -> c_int;
+    fn FPDFBitmap_GetHeight(Bitmap) -> c_int;
+    fn FPDFBitmap_GetStride(Bitmap) -> c_int;
+    fn FPDF_NewXObjectFromPage(Document, Document, c_int) -> XObject;
+    fn FPDF_CloseXObject(XObject);
+    fn FPDF_NewFormObjectFromXObject(XObject) -> PageObject;
 }
 
 impl Pdfium {

@@ -22,21 +22,21 @@ pub fn same_path(a: &Path, b: &Path) -> bool {
 }
 
 /// Документ, який складається для запису.
-enum Draft {
+pub(super) enum Draft {
     /// Копія файлу: зберігає зміст, поля форм і властивості.
     Copy(OpenDocument),
     New(ffi::Document),
 }
 
 impl Draft {
-    fn handle(&self) -> ffi::Document {
+    pub(super) fn handle(&self) -> ffi::Document {
         match self {
             Self::Copy(doc) => doc.handle,
             Self::New(handle) => *handle,
         }
     }
 
-    fn close(self, api: &Pdfium) {
+    pub(super) fn close(self, api: &Pdfium) {
         match self {
             Self::Copy(doc) => doc.close(api),
             // SAFETY: створено в `compose`, більше ніде не використовується.
@@ -65,8 +65,7 @@ impl SourceSet {
         if own && copy {
             return Err("Цей файл зараз відкрито. Оберіть іншу назву.".into());
         }
-        let name = target.file_name().unwrap_or_default().to_string_lossy();
-        let temporary = target.with_file_name(format!("~{name}.{}.tmp", std::process::id()));
+        let temporary = temporary(target);
         let result = self.write(api, pages, &temporary, copy).and_then(|()| {
             if copy {
                 return replace(&temporary, target);
@@ -80,13 +79,25 @@ impl SourceSet {
     }
 
     fn write(&mut self, api: &Pdfium, pages: &[Page], path: &Path, copy: bool) -> Result<(), String> {
-        let file = File::create_new(path).map_err(|e| format!("{WRITE_FAILED}: {e}"))?;
         let main = self.sources.get(&0).ok_or("Документ закрито.")?;
         if pages == &main_pages(main.sizes.len())[..] {
+            let file = File::create_new(path).map_err(|e| format!("{WRITE_FAILED}: {e}"))?;
             // Без змін - байт у байт, щоб не зламати вбудований підпис.
             return copy_bytes(main.file(), main.file_size, file).map_err(|e| format!("{WRITE_FAILED}: {e}"));
         }
         let draft = self.compose(api, pages, copy)?;
+        self.write_draft(api, draft, path, pages.len(), !copy)
+    }
+
+    /// Записує чернетку в новий файл і перевіряє, що він відкривається. `locked` - чернетка успадкувала пароль документа.
+    pub(super) fn write_draft(&self, api: &Pdfium, draft: Draft, path: &Path, pages: usize, locked: bool) -> Result<(), String> {
+        let file = match File::create_new(path) {
+            Ok(file) => file,
+            Err(e) => {
+                draft.close(api);
+                return Err(format!("{WRITE_FAILED}: {e}"));
+            }
+        };
         let mut out = FileWrite { version: 1, write_block, out: BufWriter::with_capacity(1 << 20, file), error: None };
         // SAFETY: `out` живе довше за виклик.
         let saved = unsafe { (api.FPDF_SaveAsCopy)(draft.handle(), &mut out, ffi::SAVE_NO_INCREMENTAL) } != 0;
@@ -100,17 +111,17 @@ impl SourceSet {
             return Err(format!("{WRITE_FAILED}: PDFium не зміг скласти документ."));
         }
         // Оригінал замінюємо лише файлом, який справді відкривається.
-        let password = self.password.as_deref().filter(|_| !copy);
+        let password = self.password.as_deref().filter(|_| locked);
         let check = open_shared(path)
             .map_err(|e| format!("{WRITE_FAILED}: {e}"))
             .and_then(|f| OpenDocument::open(api, f, password).map_err(|_| format!("{WRITE_FAILED}: перевірка не пройшла.")))?;
         let count = check.sizes.len();
         check.close(api);
-        if count == pages.len() { Ok(()) } else { Err(format!("{WRITE_FAILED}: перевірка не пройшла.")) }
+        if count == pages { Ok(()) } else { Err(format!("{WRITE_FAILED}: перевірка не пройшла.")) }
     }
 
     /// Складає сторінки. Окрема копія починається з порожнього документа, щоб не нести зайвого.
-    fn compose(&mut self, api: &Pdfium, pages: &[Page], copy: bool) -> Result<Draft, String> {
+    pub(super) fn compose(&self, api: &Pdfium, pages: &[Page], copy: bool) -> Result<Draft, String> {
         let failed = || "Не вдалося скласти сторінки документа.".to_owned();
         let main = self.sources.get(&0).ok_or_else(failed)?;
         let draft = if copy || pages.iter().all(|p| p.source != 0) {
@@ -205,7 +216,13 @@ impl SourceSet {
     }
 }
 
-fn replace(from: &Path, to: &Path) -> Result<(), String> {
+/// Тимчасовий файл поруч із `target`: перейменування на тому самому диску миттєве.
+pub(super) fn temporary(target: &Path) -> PathBuf {
+    let name = target.file_name().unwrap_or_default().to_string_lossy();
+    target.with_file_name(format!("~{name}.{}.tmp", std::process::id()))
+}
+
+pub(super) fn replace(from: &Path, to: &Path) -> Result<(), String> {
     fs::rename(from, to).map_err(|e| {
         let shown = PathBuf::from(to.file_name().unwrap_or_default());
         format!("Не вдалося записати {}: файл відкрито в іншій програмі або захищено від запису ({e}).", shown.display())

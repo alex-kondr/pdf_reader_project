@@ -8,13 +8,17 @@
 
 mod ffi;
 pub mod page_model;
+mod print;
 mod save;
+pub mod shrink;
 pub mod sniffer;
 pub mod text_layer;
 
 use ffi::Pdfium;
+pub use print::Drawing;
 pub use save::same_path;
 use page_model::{Page, Pages};
+use shrink::{Shrink, Step};
 use sniffer::FileKind;
 use text_layer::{PageText, PtRect, RawChar};
 use std::{
@@ -24,8 +28,11 @@ use std::{
     os::windows::fs::{FileExt, OpenOptionsExt},
     path::{Path, PathBuf},
     ptr,
-    sync::{Arc, Condvar, Mutex},
-    thread,
+    sync::{
+        Arc, Condvar, Mutex,
+        mpsc::{Sender, channel},
+    },
+    thread::{self, JoinHandle},
 };
 
 pub type DocId = Arc<str>;
@@ -131,6 +138,9 @@ pub enum EngineEvent {
     /// `info` - якщо документ тепер живе у збереженому файлі, `None` - якщо це окрема копія сторінок.
     Saved { id: DocId, path: PathBuf, info: Option<DocInfo> },
     SaveFailed { id: DocId, error: String },
+    /// Хід стиснення; `total` = 0, доки зображення ще шукають.
+    Shrinking { token: u64, done: usize, total: usize },
+    Shrunk { token: u64, outcome: shrink::Outcome },
 }
 
 #[derive(Clone, Debug)]
@@ -155,6 +165,9 @@ enum Command {
     Save { id: DocId, pages: Pages, target: PathBuf, copy: bool },
     Close { id: DocId },
     Text { id: DocId, page: Page },
+    Shrink { id: DocId, token: u64, request: shrink::Request },
+    Draw { drawing: Drawing, reply: Sender<bool> },
+    Stop,
     Extract(Job),
 }
 
@@ -177,6 +190,7 @@ type Shared = Arc<(Mutex<Queue>, Condvar)>;
 
 pub struct Engine {
     shared: Shared,
+    thread: JoinHandle<()>,
 }
 
 impl Engine {
@@ -184,11 +198,17 @@ impl Engine {
     pub fn start(dll: PathBuf, on_event: impl Fn(EngineEvent) + Send + 'static) -> Self {
         let shared = Shared::default();
         let queue = shared.clone();
-        thread::Builder::new()
+        let thread = thread::Builder::new()
             .name("pdf-engine".into())
             .spawn(move || run(&dll, &queue, on_event))
             .expect("не вдалося створити потік рушія PDF");
-        Self { shared }
+        Self { shared, thread }
+    }
+
+    /// Закриває всі документи й вивантажує PDFium. Без цього другий рушій у процесі запускати не можна.
+    pub fn stop(self) {
+        self.push(Command::Stop);
+        let _ = self.thread.join();
     }
 
     fn push(&self, command: Command) {
@@ -225,6 +245,18 @@ impl Engine {
         self.push(Command::Extract(Job { doc, pages, source, out }));
     }
 
+    /// Стискає сторінки в новий файл; хід - `EngineEvent::Shrinking`, кінець - `EngineEvent::Shrunk`.
+    pub fn shrink(&self, id: DocId, token: u64, request: shrink::Request) {
+        self.push(Command::Shrink { id, token, request });
+    }
+
+    /// Малює сторінку на принтері й чекає, доки це буде зроблено.
+    pub fn draw(&self, drawing: Drawing) -> bool {
+        let (reply, done) = channel();
+        self.push(Command::Draw { drawing, reply });
+        done.recv().unwrap_or(false)
+    }
+
     /// Замінює чергу рендеру; перший елемент має найвищий пріоритет.
     pub fn set_wanted(&self, wanted: Vec<RenderRequest>) {
         let mut queue = self.shared.0.lock().unwrap();
@@ -239,6 +271,7 @@ enum Task {
     Command(Command),
     Render(RenderRequest),
     Extract(Job),
+    Shrink(Box<Shrink>),
 }
 
 fn run(dll: &Path, shared: &Shared, on_event: impl Fn(EngineEvent)) {
@@ -247,6 +280,8 @@ fn run(dll: &Path, shared: &Shared, on_event: impl Fn(EngineEvent)) {
     // Нове копіювання замінює незакінчене старе.
     let mut job: Option<Job> = None;
     let mut job_turn = true;
+    let mut shrinks: VecDeque<Box<Shrink>> = VecDeque::new();
+    let mut shrink_turn = true;
 
     loop {
         let task = {
@@ -262,6 +297,13 @@ fn run(dll: &Path, shared: &Shared, on_event: impl Fn(EngineEvent)) {
                     break Task::Extract(j);
                 }
                 job_turn = true;
+                if (shrink_turn || queue.wanted.is_empty())
+                    && let Some(s) = shrinks.pop_front()
+                {
+                    shrink_turn = false;
+                    break Task::Shrink(s);
+                }
+                shrink_turn = true;
                 if let Some(r) = queue.wanted.pop_front() {
                     queue.rendering = Some(r.clone());
                     break Task::Render(r);
@@ -310,6 +352,38 @@ fn run(dll: &Path, shared: &Shared, on_event: impl Fn(EngineEvent)) {
                     let text = Arc::new(doc.text(api, page));
                     on_event(EngineEvent::Text { id, page, text });
                 }
+            }
+            Task::Command(Command::Draw { drawing, reply }) => {
+                let done = match (docs.get_mut(&drawing.doc).and_then(|d| d.source(drawing.page)), &pdfium) {
+                    (Some(doc), Ok(api)) => doc.draw(api, &drawing),
+                    _ => false,
+                };
+                let _ = reply.send(done);
+            }
+            Task::Command(Command::Stop) => {
+                if let Ok(api) = &pdfium {
+                    docs.into_values().for_each(|d| d.close(api));
+                    // SAFETY: усі документи закрито, інших викликів уже не буде.
+                    unsafe { (api.FPDF_DestroyLibrary)() };
+                }
+                return;
+            }
+            Task::Command(Command::Shrink { id, token, request }) => {
+                shrinks.push_back(Box::new(Shrink::new(id, token, request)));
+            }
+            Task::Shrink(mut current) => {
+                let step = match (docs.get_mut(&current.doc), &pdfium) {
+                    (Some(doc), Ok(api)) => current.step(api, doc),
+                    _ => Step::Finished(shrink::Outcome::Cancelled),
+                };
+                let token = current.token;
+                on_event(match step {
+                    Step::Continue { done, total } => {
+                        shrinks.push_front(current);
+                        EngineEvent::Shrinking { token, done, total }
+                    }
+                    Step::Finished(outcome) => EngineEvent::Shrunk { token, outcome },
+                });
             }
             Task::Command(Command::Extract(new)) => {
                 job = Some(new);

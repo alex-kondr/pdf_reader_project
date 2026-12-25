@@ -121,7 +121,7 @@ mod tests {
             String::from_utf8(request).unwrap()
         });
         let gemini = Gemini { key: "secret".into(), model: "gemini-flash-latest".into() };
-        let image = Snapshot { size: [16, 8], rgba: vec![200; 16 * 8 * 4], dpi: 300 };
+        let image = Snapshot { size: [16, 8], rgba: vec![200; 16 * 8 * 4], dpi: 300, chars: Vec::new() };
         let result = gemini.request(&host, &image);
         (result, server.join().unwrap())
     }
@@ -138,6 +138,6 @@ mod tests {
         assert!(result.unwrap_err().contains("API key not valid"));
         assert!(parse(200, r#"{"candidates":[{"finishReason":"SAFETY"}]}"#).unwrap_err().contains("SAFETY"));
         let bad = Gemini { key: String::new(), model: "../x".into() };
-        assert!(bad.request("http://127.0.0.1:1", &Snapshot { size: [1, 1], rgba: vec![0; 4], dpi: 300 }).is_err());
+        assert!(bad.request("http://127.0.0.1:1", &Snapshot { size: [1, 1], rgba: vec![0; 4], dpi: 300, chars: Vec::new() }).is_err());
     }
 }

@@ -6,6 +6,7 @@ mod config;
 mod documents;
 mod ipc_server;
 mod ocr_lasso;
+mod page_editor;
 mod pdf_engine;
 mod selection;
 mod text_clean;

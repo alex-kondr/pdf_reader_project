@@ -8,6 +8,8 @@ pub type PtRect = [f32; 4];
 pub struct RawChar {
     pub unicode: u32,
     pub map_error: bool,
+    /// Невидимий шар поверх скану.
+    pub hidden: bool,
     pub rect: PtRect,
 }
 
@@ -16,6 +18,7 @@ pub struct PageText {
     chars: Vec<char>,
     rects: Vec<PtRect>,
     broken: Vec<bool>,
+    hidden: Vec<bool>,
 }
 
 impl PageText {
@@ -32,6 +35,7 @@ impl PageText {
             text.broken.push(char == '\u{fffd}' || control || private || c.map_error);
             text.chars.push(char);
             text.rects.push(c.rect);
+            text.hidden.push(c.hidden);
         }
         text
     }
@@ -106,6 +110,27 @@ impl PageText {
         out
     }
 
+    /// Видимі символи з центром у прямокутнику. Пробіл між ними означає пробіл або інше місце сторінки.
+    /// Порожньо, якщо шар пошкоджений.
+    pub fn inside(&self, rect: PtRect) -> Vec<(char, PtRect)> {
+        let (mut out, mut gap, mut broken) = (Vec::new(), false, 0);
+        for i in 0..self.chars.len() {
+            let r = self.rects[i];
+            let center = [(r[0] + r[2]) / 2.0, (r[1] + r[3]) / 2.0];
+            let within = (rect[0]..rect[2]).contains(&center[0]) && (rect[1]..rect[3]).contains(&center[1]);
+            if self.chars[i].is_whitespace() || self.hidden[i] || !within {
+                gap = true;
+                continue;
+            }
+            broken += usize::from(self.broken[i]);
+            if std::mem::take(&mut gap) && !out.is_empty() {
+                out.push((' ', r));
+            }
+            out.push((self.chars[i], r));
+        }
+        if broken > 0 { Vec::new() } else { out }
+    }
+
     pub fn text(&self, range: Range<usize>) -> String {
         self.clamp(range).filter(|i| !self.broken[*i]).map(|i| self.chars[i]).collect()
     }
@@ -165,7 +190,7 @@ mod tests {
                     if c == '\n' {
                         (x, y) = (0.0, y + 30.0);
                     }
-                    RawChar { unicode: c.into(), map_error: false, rect }
+                    RawChar { unicode: c.into(), map_error: false, hidden: false, rect }
                 })
                 .collect(),
         )

@@ -1563,7 +1563,9 @@ dependencies = [
 name = "pdf_workstation"
 version = "0.1.0"
 dependencies = [
+ "arboard",
  "eframe",
+ "flate2",
  "jpeg-encoder",
  "libloading",
  "raw-window-handle",

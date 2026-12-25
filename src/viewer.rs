@@ -1,7 +1,11 @@
 //! Область перегляду: безперервна стрічка сторінок, зум, прокручування, кеш текстур.
 
 use crate::{
-    pdf_engine::{DocId, PageSize, RenderRequest, RenderedImage, text_layer::PtRect},
+    pdf_engine::{
+        DocId, PageSize, RenderRequest, RenderedImage,
+        page_model::{Page, PageModel, Pages},
+        text_layer::PtRect,
+    },
     selection::{Lasso, Place, Selection, Unit},
 };
 use eframe::egui::{
@@ -100,6 +104,9 @@ enum Drag {
 }
 
 pub struct View {
+    model: PageModel,
+    /// Сторінки, для яких побудовано `layout`.
+    shown: Pages,
     layout: Layout,
     pub zoom: Zoom,
     /// Точок інтерфейсу на пункт PDF; 0 до першого показу.
@@ -113,7 +120,10 @@ pub struct View {
 
 impl View {
     pub fn new(sizes: Arc<[PageSize]>) -> Self {
+        let model = PageModel::new(sizes.clone());
         Self {
+            shown: model.pages().clone(),
+            model,
             layout: Layout::new(sizes),
             zoom: Zoom::Auto,
             scale: 0.0,
@@ -123,6 +133,46 @@ impl View {
             drag: None,
             actions: Vec::new(),
         }
+    }
+
+    pub fn model(&self) -> &PageModel {
+        &self.model
+    }
+
+    /// Змінює сторінки; те, що користувач читає, лишається на місці.
+    pub fn edit<R>(&mut self, change: impl FnOnce(&mut PageModel) -> R) -> R {
+        let result = change(&mut self.model);
+        self.relayout();
+        result
+    }
+
+    /// Документ тепер живе у щойно збереженому файлі з тими самими сторінками.
+    pub fn saved(&mut self, sizes: Arc<[PageSize]>) {
+        self.model = PageModel::new(sizes);
+        if self.model.pages().len() == self.shown.len() {
+            // Порядок той самий, змінилися лише джерела.
+            self.shown = self.model.pages().clone();
+        }
+        self.relayout();
+    }
+
+    fn relayout(&mut self) {
+        let old = std::mem::replace(&mut self.shown, self.model.pages().clone());
+        if old == self.shown {
+            return;
+        }
+        let page = self.current_page();
+        let inside = self.scroll.y - self.layout.top(page, self.scale);
+        // Якщо поточну сторінку видалено, лишаємося біля найближчої попередньої.
+        let place = |p: &Page| self.shown.iter().position(|s| s.is_same_sheet(p));
+        let kept = old[..=page].iter().rev().find_map(place).unwrap_or(0);
+        self.layout = Layout::new(self.model.sizes());
+        self.scroll.y = self.layout.top(kept, self.scale) + inside;
+        (self.selection, self.drag) = (Selection::default(), None);
+    }
+
+    pub fn page(&self, index: usize) -> Page {
+        self.shown[index]
     }
 
     pub fn page_count(&self) -> usize {
@@ -376,8 +426,8 @@ impl View {
             let rect = Rect::from_min_size(min, vec2((full[0] / ppp) as f32, (full[1] / ppp) as f32));
 
             painter.rect_filled(rect, 0.0, Color32::WHITE);
-            let whole = whole_page_request(doc, page, full);
-            let textures = cache.touch(doc, page);
+            let whole = whole_page_request(doc, self.shown[page], full);
+            let textures = cache.touch(doc, self.shown[page]);
             if let Some(t) = &textures.whole {
                 painter.image(t.handle.id(), rect, UNIT_UV, Color32::WHITE);
                 painted_first |= page == 0;
@@ -404,7 +454,7 @@ impl View {
                     c[0] <= a[0] + 0.5 && c[1] <= a[1] + 0.5 && c[0] + c[2] >= b[0] - 0.5 && c[1] + c[3] >= b[1] - 0.5
                 });
                 if !covered && visible.is_positive() {
-                    details.push(detail_request(doc, page, full_px, a, b));
+                    details.push(detail_request(doc, self.shown[page], full_px, a, b));
                 }
             }
             if !sharp {
@@ -435,8 +485,8 @@ impl View {
             for page in [last.checked_add(distance), first.checked_sub(distance)].into_iter().flatten() {
                 if page < self.page_count() {
                     let [w, h] = self.layout.sizes[page].map(|v| (f64::from(v) * self.scale * ppp).round().max(1.0));
-                    let request = whole_page_request(doc, page, [w, h]);
-                    if cache.touch(doc, page).whole.as_ref().is_none_or(|t| t.request != request) {
+                    let request = whole_page_request(doc, self.shown[page], [w, h]);
+                    if cache.touch(doc, self.shown[page]).whole.as_ref().is_none_or(|t| t.request != request) {
                         wanted.push(request);
                     }
                 }
@@ -454,23 +504,23 @@ impl View {
     }
 }
 
-const UNIT_UV: Rect = Rect { min: Pos2::ZERO, max: pos2(1.0, 1.0) };
+pub const UNIT_UV: Rect = Rect { min: Pos2::ZERO, max: pos2(1.0, 1.0) };
 
-fn whole_page_request(doc: &DocId, page: usize, full: [f64; 2]) -> RenderRequest {
+fn whole_page_request(doc: &DocId, page: Page, full: [f64; 2]) -> RenderRequest {
     let shrink = (MAX_WHOLE_PAGE / full[0].max(full[1])).min(1.0);
     let size = full.map(|v| (v * shrink).round().max(1.0) as u32);
-    RenderRequest { doc: doc.clone(), page, full: size, crop: [0, 0, size[0], size[1]] }
+    RenderRequest { doc: doc.clone(), page, full: size, crop: [0, 0, size[0], size[1]], thumb: false }
 }
 
 /// Видима ділянка `a..b` із запасом, вирівняна по сітці, щоб не рендерити на кожен піксель прокручування.
-fn detail_request(doc: &DocId, page: usize, full: [u32; 2], a: [f64; 2], b: [f64; 2]) -> RenderRequest {
+fn detail_request(doc: &DocId, page: Page, full: [u32; 2], a: [f64; 2], b: [f64; 2]) -> RenderRequest {
     let axis = |i: usize| {
         let lo = (((a[i] - DETAIL_GRID / 2.0) / DETAIL_GRID).floor() * DETAIL_GRID).max(0.0) as u32;
         let hi = (((b[i] + DETAIL_GRID / 2.0) / DETAIL_GRID).ceil() * DETAIL_GRID) as u32;
         (lo, hi.min(full[i]).max(lo + 1) - lo)
     };
     let ((x, w), (y, h)) = (axis(0), axis(1));
-    RenderRequest { doc: doc.clone(), page, full, crop: [x, y, w, h] }
+    RenderRequest { doc: doc.clone(), page, full, crop: [x, y, w, h], thumb: false }
 }
 
 fn scrollbar(ui: &mut Ui, track: Rect, vertical: bool, scroll: &mut f64, total: f64, view: f64) {
@@ -525,7 +575,7 @@ impl PageTextures {
 
 /// LRU-кеш текстур із лімітом пам'яті. Сторінки, потрібні в поточному кадрі, не витісняються.
 pub struct TextureCache {
-    pages: HashMap<(DocId, usize), PageTextures>,
+    pages: HashMap<(DocId, Page), PageTextures>,
     frame: u64,
     limit: usize,
 }
@@ -539,7 +589,7 @@ impl TextureCache {
         self.frame += 1;
     }
 
-    fn touch(&mut self, doc: &DocId, page: usize) -> &PageTextures {
+    fn touch(&mut self, doc: &DocId, page: Page) -> &PageTextures {
         let entry = self.pages.entry((doc.clone(), page)).or_default();
         entry.last_used = self.frame;
         entry
@@ -560,6 +610,23 @@ impl TextureCache {
         let entry = self.pages.entry((request.doc.clone(), request.page)).or_default();
         let slot = if whole { &mut entry.whole } else { &mut entry.detail };
         *slot = Some(Texture { handle, request, bytes });
+    }
+
+    /// Текстура цілої сторінки та її розмір у пікселях.
+    pub fn whole(&mut self, doc: &DocId, page: Page) -> Option<(egui::TextureId, [u32; 2])> {
+        self.touch(doc, page).whole.as_ref().map(|t| (t.handle.id(), t.request.full))
+    }
+
+    /// Після збереження ті самі сторінки мають нові джерела: картинки лишаються, щоб екран не блимав.
+    pub fn renumber(&mut self, doc: &DocId, old: &[Page]) {
+        let mut found: Vec<(usize, PageTextures)> =
+            old.iter().enumerate().filter_map(|(i, p)| Some((i, self.pages.remove(&(doc.clone(), *p))?))).collect();
+        self.forget(doc);
+        for (i, mut textures) in found.drain(..) {
+            let page = Page::main(i);
+            [&mut textures.whole, &mut textures.detail].into_iter().flatten().for_each(|t| t.request.page = page);
+            self.pages.insert((doc.clone(), page), textures);
+        }
     }
 
     pub fn forget(&mut self, doc: &DocId) {
@@ -589,12 +656,12 @@ pub fn first_request(doc: &DocId, sizes: Arc<[PageSize]>, outer: [f32; 2], ppp: 
     let [x, y] = outer.map(|v| f64::from(v - BAR));
     view.viewport = Vec2F64 { x, y };
     let scale = view.target_scale() * f64::from(ppp);
-    whole_page_request(doc, 0, view.page_size(0).map(|v| (f64::from(v) * scale).round().max(1.0)))
+    whole_page_request(doc, view.page(0), view.page_size(0).map(|v| (f64::from(v) * scale).round().max(1.0)))
 }
 
 /// Невеликий рендер першої сторінки для вкладки, яку ще не показували.
-pub fn background_request(doc: &DocId, size: PageSize) -> RenderRequest {
-    whole_page_request(doc, 0, size.map(|v| (f64::from(v) * POINTS_PER_PT).round().max(1.0)))
+pub fn background_request(doc: &DocId, view: &View) -> RenderRequest {
+    whole_page_request(doc, view.page(0), view.page_size(0).map(|v| (f64::from(v) * POINTS_PER_PT).round().max(1.0)))
 }
 
 #[cfg(test)]
@@ -644,10 +711,10 @@ mod tests {
     #[test]
     fn detail_covers_visible_part_and_stays_inside_page() {
         let doc: DocId = "d".into();
-        let r = detail_request(&doc, 0, [5000, 7000], [4000.0, 100.0], [5000.0, 900.0]);
+        let r = detail_request(&doc, Page::main(0), [5000, 7000], [4000.0, 100.0], [5000.0, 900.0]);
         let [x, y, w, h] = r.crop;
         assert!(x <= 4000 && y <= 100 && x + w == 5000 && y + h >= 900 && y + h <= 7000);
-        assert!(whole_page_request(&doc, 0, [5000.0, 7000.0]).full[1] == 3000);
+        assert!(whole_page_request(&doc, Page::main(0), [5000.0, 7000.0]).full[1] == 3000);
     }
 
     /// Кадр справжнього egui без вікна: миша над документом + події.
@@ -681,7 +748,7 @@ mod tests {
         };
         frame(&ctx, &mut v, &mut cache, vec![]);
         let first = frame(&ctx, &mut v, &mut cache, vec![]);
-        assert!(first[0].page == 0 && first[0].is_whole_page());
+        assert!(first[0].page == Page::main(0) && first[0].is_whole_page());
 
         for _ in 0..40 {
             frame(&ctx, &mut v, &mut cache, vec![wheel(-3.0, egui::Modifiers::NONE)]);
@@ -710,6 +777,7 @@ mod tests {
         let chars = (0..10).map(|i| RawChar {
             unicode: 'а' as u32 + i,
             map_error: false,
+            hidden: false,
             rect: [100.0 + i as f32 * 20.0, 100.0, 120.0 + i as f32 * 20.0, 120.0],
         });
         v.selection.set_text(0, std::sync::Arc::new(PageText::new(chars.collect())));
@@ -765,12 +833,30 @@ mod tests {
         let doc: DocId = "d".into();
         for page in 0..12 {
             cache.begin_frame();
-            cache.touch(&doc, page);
-            let request = whole_page_request(&doc, page, [1000.0, 1500.0]);
+            cache.touch(&doc, Page::main(page));
+            let request = whole_page_request(&doc, Page::main(page), [1000.0, 1500.0]);
             cache.insert(&ctx, RenderedImage { request, rgba: vec![255; 1000 * 1500 * 4] });
             cache.end_frame();
         }
         let used: usize = cache.pages.values().map(PageTextures::bytes).sum();
-        assert!(used <= 32 * 1024 * 1024 && cache.pages.contains_key(&(doc, 11)));
+        assert!(used <= 32 * 1024 * 1024 && cache.pages.contains_key(&(doc, Page::main(11))));
+    }
+
+    #[test]
+    fn editing_keeps_reading_position() {
+        let mut v = view(10);
+        v.go_to(5);
+        v.scroll.y += 100.0;
+        let offset = |v: &View| v.scroll.y - v.layout.top(v.current_page(), v.scale);
+        let before = offset(&v);
+        v.edit(|m| m.delete(&[0, 1].into()));
+        assert_eq!((v.current_page(), v.page(3)), (3, Page::main(5)));
+        assert!((offset(&v) - before).abs() < 1e-6);
+        // Видалено саму поточну сторінку: лишаємося біля попередньої.
+        v.edit(|m| m.delete(&[3].into()));
+        assert_eq!(v.page(v.current_page()), Page::main(4));
+        let sizes = v.model().sizes();
+        v.saved(sizes);
+        assert!(v.page(2) == Page::main(2) && !v.model().is_dirty());
     }
 }

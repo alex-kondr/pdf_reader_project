@@ -15,6 +15,16 @@ pub enum WindowMode {
     SeparateWindows,
 }
 
+/// Що робити з файлами, кинутими на відкритий документ.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DropMode {
+    Ask,
+    /// Додати в кінець поточного PDF.
+    Append,
+    /// Відкрити як новий документ.
+    Open,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WindowGeometry {
     pub width: f32,
@@ -31,6 +41,9 @@ pub struct Settings {
     /// Модель для ШІ-OCR. Псевдонім `latest` переживає вимкнення старих версій.
     pub gemini_model: String,
     pub window: WindowGeometry,
+    pub drop_mode: DropMode,
+    /// Чи показувати панель мініатюр.
+    pub thumbnails: bool,
 }
 
 impl Default for Settings {
@@ -41,6 +54,8 @@ impl Default for Settings {
             texture_cache_mb: 256,
             gemini_model: "gemini-flash-latest".into(),
             window: WindowGeometry { width: 1200.0, height: 860.0, maximized: false },
+            drop_mode: DropMode::Ask,
+            thumbnails: true,
         }
     }
 }

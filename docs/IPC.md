@@ -20,6 +20,8 @@
 - `visible: false` у `DOCUMENT_READY`: документ готовий, але відкритий у фоновій вкладці або згорнутому вікні.
 - Після `DOCUMENT_OPENING` завжди буде `READY` або `OPEN_FAILED`. Якщо документ захищено паролем, подія прийде, коли користувач введе пароль або скасує відкриття. Якщо документ закрили до показу першої сторінки, замість `READY` прийде одразу `CLOSED`.
 - `reason: "process_exited"` у `DOCUMENT_CLOSED`: вікно завершилося аварійно, подію надіслав інший екземпляр.
+- `final_path` у `DOCUMENT_CLOSED`: де документ лежить насправді; після «Зберегти як...» відрізняється від `path` у `DOCUMENT_OPENING`.
+- Файли Word і зображення теж відкриваються: `DOCUMENT_READY` приходить після перетворення на PDF (Word - кілька секунд). `unsupported_type` лишається для інших типів.
 - `kep_verified` і `has_report_page` поки завжди `false` (етап 6).
 
 ## Команди
@@ -29,9 +31,9 @@
 | Команда | Відповідь |
 |---|---|
 | `{"cmd":"PING"}` | `app`, `version`, `documents` (список `doc_id`) |
-| `{"cmd":"GET_OPEN_DOCUMENTS"}` | `documents`: `doc_id`, `path`, `pages`, `is_dirty`, `pid` |
+| `{"cmd":"GET_OPEN_DOCUMENTS"}` | `documents`: `doc_id`, `path` (поточний, з урахуванням «Зберегти як...»), `pages` (з урахуванням правок), `is_dirty`, `pid` |
 | `{"cmd":"OPEN_FILE","path":"C:\\..."}` | `doc_id`, `pid`; у режимі окремих вікон лише `pid` нового процесу |
-| `{"cmd":"CLOSE_DOCUMENT","doc_id":"..."}` | підтвердження запиту; факт закриття - подія `DOCUMENT_CLOSED` |
+| `{"cmd":"CLOSE_DOCUMENT","doc_id":"..."}` | підтвердження запиту; факт закриття - подія `DOCUMENT_CLOSED`. Якщо є незбережені зміни (`is_dirty`), програма питає користувача, і той може відмовитися |
 | `{"cmd":"ACTIVATE"}` | виводить вікно на передній план |
 
 Помилка: `{"reply":"...","ok":false,"error":"..."}`. Коди: `invalid_json`, `unknown_cmd`, `missing_path`, `missing_doc_id`,

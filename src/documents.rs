@@ -7,9 +7,14 @@
 use crate::{
     config::{self, Settings, WindowMode},
     ipc_server::{DocInfo, Handler, Node, now_ms},
-    ocr_lasso::{self, Gemini},
+    ocr_lasso::{self, Gemini, Outcome},
+    page_editor::converters,
     pdf_engine::{
-        DocId, Engine, EngineEvent, Extracted, OpenError, PageSize, Part, RenderRequest, RenderedImage, Source,
+        self, DocId, Engine, EngineEvent, Extracted, Input, Mode, OpenError, PageSize, Part, RenderRequest,
+        RenderedImage, Source,
+        page_model::{Page, Pages},
+        same_path,
+        sniffer::FileKind,
         text_layer::PageText,
     },
     viewer,
@@ -29,9 +34,10 @@ use std::{
     time::Duration,
 };
 use windows::Win32::{
-    Foundation::{HWND, LPARAM, WPARAM},
+    Foundation::{HWND, LPARAM, POINT, WPARAM},
+    Graphics::Gdi::ScreenToClient,
     UI::WindowsAndMessaging::{
-        IsIconic, PostMessageW, SW_HIDE, SW_RESTORE, SetForegroundWindow, ShowWindow, ShowWindowAsync, WM_CLOSE,
+        GetCursorPos, IsIconic, PostMessageW, SW_HIDE, SW_RESTORE, SetForegroundWindow, ShowWindow, ShowWindowAsync, WM_CLOSE,
     },
 };
 
@@ -40,20 +46,36 @@ pub enum UiMessage {
     Opening { id: DocId, path: PathBuf },
     /// Документ уже відкрито: лише показати його.
     Activate(DocId),
-    Opened { id: DocId, pages: Arc<[PageSize]>, file_size: u64 },
+    /// Word або зображення перетворюється на PDF, це може тривати кілька секунд.
+    Converting(DocId),
+    /// `converted` - у документа ще немає власного PDF-файлу.
+    Opened { id: DocId, info: pdf_engine::DocInfo, converted: bool },
     OpenFailed { id: DocId, error: OpenError },
     Closed(DocId),
     Rendered(RenderedImage),
-    Text { id: DocId, page: usize, text: Arc<PageText> },
-    /// Текст для буфера обміну; `token` - з `Documents::extract`.
-    Copied { token: u64, result: Result<String, String> },
+    Text { id: DocId, page: Page, text: Arc<PageText> },
+    /// Текст або таблиця для буфера обміну; `token` - з `Documents::extract`.
+    Copied { token: u64, result: Outcome },
+    /// Файли готові до вставлення; `token` - з `Documents::attach`.
+    Attached { id: DocId, token: u64, sources: Vec<(u32, Arc<[PageSize]>)>, errors: Vec<String> },
+    /// `info` немає, якщо збережено лише окрему копію сторінок.
+    Saved { id: DocId, path: PathBuf, info: Option<pdf_engine::DocInfo> },
+    SaveFailed { id: DocId, error: String },
+    /// Зовнішня програма просить закрити документ із незбереженими змінами.
+    CloseRequested(DocId),
     /// Стільки сторінок із битим шрифтом лишилися нерозпізнаними.
     Skipped { token: u64, pages: usize },
 }
 
 struct Entry {
     id: DocId,
+    /// Шлях, з яким документ відкрили: за ним його знає зовнішня програма.
     path: PathBuf,
+    /// Де документ живе зараз; інший після «Зберегти як».
+    current: PathBuf,
+    /// Відкрито тимчасовий PDF, отриманий з Word або зображення.
+    converted: bool,
+    dirty: bool,
     /// Порожньо, доки документ не відкрито.
     pages: Arc<[PageSize]>,
     ready: bool,
@@ -63,6 +85,7 @@ struct Entry {
 pub struct Documents {
     engine: OnceLock<Engine>,
     ocr: OnceLock<ocr_lasso::Service>,
+    converter: converters::Service,
     node: OnceLock<Arc<Node>>,
     entries: Mutex<Vec<Entry>>,
     entries_changed: Condvar,
@@ -80,10 +103,6 @@ pub fn is_a6([w, h]: PageSize) -> bool {
     (97.0..=115.0).contains(&mm(w.min(h))) && (140.0..=165.0).contains(&mm(w.max(h)))
 }
 
-fn same_path(a: &Path, b: &Path) -> bool {
-    a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
-}
-
 /// Документ у власному вікні (режим `SeparateWindows`).
 pub fn spawn_window(path: &Path) -> std::io::Result<Child> {
     Command::new(std::env::current_exe()?).arg(path).spawn()
@@ -95,6 +114,7 @@ impl Documents {
         let docs = Arc::new(Self {
             engine: OnceLock::new(),
             ocr: OnceLock::new(),
+            converter: converters::Service::start(),
             node: OnceLock::new(),
             entries: Mutex::default(),
             entries_changed: Condvar::new(),
@@ -158,6 +178,14 @@ impl Documents {
         self.window().is_some_and(|h| unsafe { IsIconic(h) }.as_bool())
     }
 
+    /// Курсор миші в пікселях області вікна.
+    pub fn cursor_position(&self) -> Option<[f32; 2]> {
+        let mut p = POINT::default();
+        // SAFETY: звичайні виклики з локальною змінною.
+        let ok = unsafe { GetCursorPos(&mut p).is_ok() && ScreenToClient(self.window()?, &mut p).as_bool() };
+        ok.then_some([p.x as f32, p.y as f32])
+    }
+
     pub fn has_documents(&self) -> bool {
         !self.entries.lock().unwrap().is_empty()
     }
@@ -167,14 +195,23 @@ impl Documents {
         let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
         let id: DocId = {
             let mut entries = self.entries.lock().unwrap();
-            if let Some(e) = entries.iter().find(|e| !e.closing && same_path(&e.path, &path)) {
+            if let Some(e) = entries.iter().find(|e| !e.closing && same_path(&e.current, &path)) {
                 let id = e.id.clone();
                 drop(entries);
                 self.notify(UiMessage::Activate(id.clone()));
                 return id;
             }
             let id: DocId = format!("{:08x}", RandomState::new().hash_one((now_ms(), std::process::id())) as u32).into();
-            entries.push(Entry { id: id.clone(), path: path.clone(), pages: Arc::new([]), ready: false, closing: false });
+            entries.push(Entry {
+                id: id.clone(),
+                path: path.clone(),
+                current: path.clone(),
+                converted: false,
+                dirty: false,
+                pages: Arc::new([]),
+                ready: false,
+                closing: false,
+            });
             id
         };
         self.emit(json!({
@@ -182,14 +219,14 @@ impl Documents {
             "doc_id": &*id, "path": path.to_string_lossy(),
         }));
         self.notify(UiMessage::Opening { id: id.clone(), path: path.clone() });
-        self.engine().open(id.clone(), path, None);
+        self.engine().open(id.clone(), Input { path, temporary: false }, None);
         id
     }
 
     pub fn retry_with_password(&self, id: &DocId, password: String) {
         let path = self.entries.lock().unwrap().iter().find(|e| e.id == *id).map(|e| e.path.clone());
         if let Some(path) = path {
-            self.engine().open(id.clone(), path, Some(password));
+            self.engine().open(id.clone(), Input { path, temporary: false }, Some(password));
         }
     }
 
@@ -207,6 +244,54 @@ impl Documents {
         true
     }
 
+    /// Word або зображення, відкриті як документ: перетворюємо й відкриваємо результат.
+    fn convert(self: &Arc<Self>, id: DocId) {
+        let path = {
+            let mut entries = self.entries.lock().unwrap();
+            let Some(e) = entries.iter_mut().find(|e| e.id == id && !e.closing) else { return };
+            e.converted = true;
+            e.path.clone()
+        };
+        self.notify(UiMessage::Converting(id.clone()));
+        let docs = self.clone();
+        self.converter.convert(vec![path], move |mut results| match results.pop() {
+            Some(Ok(input)) => {
+                // Під замком: закриття або вже позначене, або стане в чергу після відкриття.
+                let entries = docs.entries.lock().unwrap();
+                if entries.iter().any(|e| e.id == id && !e.closing) {
+                    docs.engine().open(id, input, None);
+                } else {
+                    let _ = std::fs::remove_file(input.path);
+                }
+            }
+            Some(Err(e)) => docs.on_engine_event(EngineEvent::OpenFailed { id, error: OpenError::Failed(e) }),
+            None => {}
+        });
+    }
+
+    /// Готує файли до вставлення в документ; результат - `UiMessage::Attached`.
+    pub fn attach(self: &Arc<Self>, id: &DocId, files: Vec<PathBuf>, token: u64) {
+        let (docs, id) = (self.clone(), id.clone());
+        self.converter.convert(files, move |inputs| docs.engine().attach(id, token, inputs));
+    }
+
+    /// Результат - `UiMessage::Saved` або `UiMessage::SaveFailed`.
+    pub fn save(&self, id: &DocId, pages: Pages, target: PathBuf, copy: bool) {
+        let busy = self.entries.lock().unwrap().iter().any(|e| e.id != *id && same_path(&e.current, &target));
+        if busy {
+            let error = "Цей файл відкрито в іншій вкладці. Оберіть іншу назву.".into();
+            return self.notify(UiMessage::SaveFailed { id: id.clone(), error });
+        }
+        self.engine().save(id.clone(), pages, target, copy);
+    }
+
+    /// Користувач змінив сторінки: зовнішня програма має бачити поточний стан.
+    pub fn set_pages(&self, id: &DocId, pages: Arc<[PageSize]>, dirty: bool) {
+        if let Some(e) = self.entries.lock().unwrap().iter_mut().find(|e| e.id == *id) {
+            (e.pages, e.dirty) = (pages, dirty);
+        }
+    }
+
     pub fn set_viewport(&self, size: [f32; 2], pixels_per_point: f32) {
         *self.viewport.lock().unwrap() = Some((size, pixels_per_point));
     }
@@ -215,7 +300,7 @@ impl Documents {
         self.engine().set_wanted(wanted);
     }
 
-    pub fn load_text(&self, id: &DocId, page: usize) {
+    pub fn load_text(&self, id: &DocId, page: Page) {
         self.engine().load_text(id.clone(), page);
     }
 
@@ -227,11 +312,11 @@ impl Documents {
     }
 
     /// Дістає текст; результат - `UiMessage::Copied` із тим самим `token`.
-    pub fn extract(&self, id: &DocId, source: Source, token: u64, ai: bool) {
-        self.engine().extract(id.clone(), source, token, ai);
+    pub fn extract(&self, id: &DocId, pages: Pages, source: Source, token: u64, mode: Mode) {
+        self.engine().extract(id.clone(), pages, source, token, mode);
     }
 
-    fn on_extracted(&self, Extracted { token, ai, parts, skipped }: Extracted) {
+    fn on_extracted(&self, Extracted { token, mode, parts, skipped }: Extracted) {
         if skipped > 0 {
             self.notify(UiMessage::Skipped { token, pages: skipped });
         }
@@ -241,14 +326,14 @@ impl Documents {
                 let result = ocr_lasso::join(parts, |_| Err("OCR недоступний.".into()));
                 self.notify(UiMessage::Copied { token, result });
             }
-            Some(ocr) if ai => match config::gemini_key() {
+            Some(ocr) if mode == Mode::Ai => match config::gemini_key() {
                 Some(key) => ocr.recognize_with_ai(token, parts, Gemini { key, model: Settings::load().gemini_model }),
                 None => {
                     let text = "Для ШІ-OCR додайте ключ Gemini в «Налаштування».".to_owned();
                     self.notify(UiMessage::Copied { token, result: Err(text) });
                 }
             },
-            Some(ocr) => ocr.recognize(token, parts),
+            Some(ocr) => ocr.recognize(token, parts, mode),
         }
     }
 
@@ -266,19 +351,25 @@ impl Documents {
         }));
     }
 
-    fn on_engine_event(&self, event: EngineEvent) {
+    fn on_engine_event(self: &Arc<Self>, event: EngineEvent) {
         match event {
-            EngineEvent::Opened { id, pages, file_size } => {
+            EngineEvent::Opened { id, info } => {
+                let (pages, mut converted) = (info.sizes.clone(), false);
                 if let Some(e) = self.entries.lock().unwrap().iter_mut().find(|e| e.id == id) {
                     e.pages = pages.clone();
+                    converted = e.converted;
                 }
-                self.notify(UiMessage::Opened { id: id.clone(), pages: pages.clone(), file_size });
+                self.notify(UiMessage::Opened { id: id.clone(), info, converted });
                 // Починаємо першу сторінку одразу, не чекаючи наступного кадру UI.
                 let viewport = *self.viewport.lock().unwrap();
                 if let Some((size, ppp)) = viewport {
                     self.set_wanted(vec![viewer::first_request(&id, pages, size, ppp)]);
                 }
             }
+            EngineEvent::OpenFailed {
+                id,
+                error: OpenError::Unsupported(FileKind::Image | FileKind::Docx | FileKind::LegacyWord),
+            } => self.convert(id),
             EngineEvent::OpenFailed { id, error } => {
                 // Запит пароля - ще не помилка: користувач може його ввести.
                 let reason = match &error {
@@ -302,10 +393,10 @@ impl Documents {
                     if entry.pages.is_empty() {
                         self.emit_failed(&entry, "cancelled");
                     } else {
-                        let path = entry.path.to_string_lossy();
                         self.emit(json!({
                             "event": "DOCUMENT_CLOSED", "ts": now_ms(), "pid": std::process::id(),
-                            "doc_id": &*id, "path": path, "final_path": path, "file_unlocked": true,
+                            "doc_id": &*id, "path": entry.path.to_string_lossy(),
+                            "final_path": entry.current.to_string_lossy(), "file_unlocked": true,
                         }));
                     }
                 }
@@ -316,6 +407,19 @@ impl Documents {
             EngineEvent::Rendered(image) => self.notify(UiMessage::Rendered(image)),
             EngineEvent::Text { id, page, text } => self.notify(UiMessage::Text { id, page, text }),
             EngineEvent::Extracted(extracted) => self.on_extracted(extracted),
+            EngineEvent::Attached { id, token, sources, errors } => {
+                self.notify(UiMessage::Attached { id, token, sources, errors });
+            }
+            EngineEvent::Saved { id, path, info } => {
+                if let (Some(info), Some(e)) =
+                    (&info, self.entries.lock().unwrap().iter_mut().find(|e| e.id == id))
+                {
+                    (e.pages, e.dirty, e.converted) = (info.sizes.clone(), false, false);
+                    e.current = path.clone();
+                }
+                self.notify(UiMessage::Saved { id, path, info });
+            }
+            EngineEvent::SaveFailed { id, error } => self.notify(UiMessage::SaveFailed { id, error }),
         }
     }
 
@@ -361,9 +465,9 @@ impl Handler for Documents {
             .filter(|e| !e.pages.is_empty())
             .map(|e| DocInfo {
                 doc_id: e.id.to_string(),
-                path: e.path.to_string_lossy().into_owned(),
+                path: e.current.to_string_lossy().into_owned(),
                 pages: e.pages.len(),
-                is_dirty: false,
+                is_dirty: e.dirty,
                 pid: std::process::id(),
             })
             .collect()
@@ -391,6 +495,13 @@ impl Handler for Documents {
     }
 
     fn close_document(&self, doc_id: &str) -> bool {
+        let dirty = self.entries.lock().unwrap().iter().find(|e| &*e.id == doc_id && e.dirty).map(|e| e.id.clone());
+        if let Some(id) = dirty {
+            // Чужа команда не має знищити правки: вирішує користувач.
+            self.notify(UiMessage::CloseRequested(id));
+            self.activate();
+            return true;
+        }
         self.close(doc_id)
     }
 

@@ -1,4 +1,4 @@
-//! Мінімальні FFI-біндинги до pdfium.dll (збірка chromium/8179, заголовок fpdfview.h).
+//! Мінімальні FFI-біндинги до pdfium.dll (збірка chromium/8179, заголовки fpdfview.h, fpdf_text.h, fpdf_edit.h, fpdf_ppo.h, fpdf_save.h).
 //!
 //! PDFium не є потокобезпечним: усі виклики робить лише потік рушія (`super::Engine`).
 
@@ -16,6 +16,7 @@ pub type Page = *mut c_void;
 pub type Bitmap = *mut c_void;
 pub type TextPage = *mut c_void;
 pub type Form = *mut c_void;
+pub type PageObject = *mut c_void;
 
 pub const ERR_PASSWORD: c_ulong = 4;
 pub const ERR_SECURITY: c_ulong = 5;
@@ -24,6 +25,11 @@ pub const BITMAP_BGRX: c_int = 3;
 pub const FLAG_ANNOT: c_int = 0x01;
 /// Вихід у порядку RGBx замість BGRx.
 pub const FLAG_REVERSE_BYTE_ORDER: c_int = 0x10;
+
+/// Невидимий текст: так сканери зберігають результат власного OCR поверх зображення.
+pub const TEXT_INVISIBLE: c_int = 3;
+/// Записати файл повністю, без старих версій об'єктів.
+pub const SAVE_NO_INCREMENTAL: c_ulong = 2;
 
 #[repr(C)]
 #[derive(Default)]
@@ -47,6 +53,15 @@ pub struct FileAccess {
     pub len: c_ulong,
     pub get_block: unsafe extern "C" fn(*mut c_void, c_ulong, *mut u8, c_ulong) -> c_int,
     pub param: *mut c_void,
+}
+
+#[repr(C)]
+pub struct FileWrite {
+    pub version: c_int,
+    pub write_block: unsafe extern "C" fn(*mut FileWrite, *const c_void, c_ulong) -> c_int,
+    /// Далі - наші дані; PDFium їх не торкається.
+    pub out: std::io::BufWriter<std::fs::File>,
+    pub error: Option<std::io::Error>,
 }
 
 #[repr(C)]
@@ -134,7 +149,7 @@ macro_rules! pdfium_api {
 
         impl Pdfium {
             fn bind(lib: Library) -> Result<Self, libloading::Error> {
-                // SAFETY: сигнатури відповідають fpdfview.h.
+                // SAFETY: сигнатури відповідають заголовкам PDFium.
                 unsafe {
                     $(let $name = *lib.get::<unsafe extern "C" fn($($arg),*) $(-> $ret)?>(
                         concat!(stringify!($name), "\0").as_bytes(),
@@ -172,6 +187,16 @@ pdfium_api! {
     fn FPDFText_GetUnicode(TextPage, c_int) -> c_uint;
     fn FPDFText_HasUnicodeMapError(TextPage, c_int) -> c_int;
     fn FPDFText_GetLooseCharBox(TextPage, c_int, *mut RectF) -> c_int;
+    fn FPDFText_GetTextObject(TextPage, c_int) -> PageObject;
+    fn FPDFTextObj_GetTextRenderMode(PageObject) -> c_int;
+    fn FPDF_CreateNewDocument() -> Document;
+    fn FPDF_ImportPagesByIndex(Document, Document, *const c_int, c_ulong, c_int) -> c_int;
+    fn FPDF_MovePages(Document, *const c_int, c_ulong, c_int) -> c_int;
+    fn FPDFPage_Delete(Document, c_int);
+    fn FPDFPage_GetRotation(Page) -> c_int;
+    fn FPDFPage_SetRotation(Page, c_int);
+    fn FPDF_SaveAsCopy(Document, *mut FileWrite, c_ulong) -> c_int;
+    fn FPDF_GetSignatureCount(Document) -> c_int;
 }
 
 impl Pdfium {

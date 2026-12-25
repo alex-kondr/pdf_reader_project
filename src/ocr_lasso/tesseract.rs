@@ -9,6 +9,7 @@ use libloading::Library;
 use std::{
     ffi::{CStr, c_char, c_int, c_void},
     path::Path,
+    sync::atomic::{AtomicUsize, Ordering},
     thread,
 };
 
@@ -85,38 +86,81 @@ impl Tesseract {
     }
 
     pub fn recognize(&mut self, image: &Gray) -> Result<String, String> {
-        let parts = split_rows(image, self.workers.len());
+        let w = image.width;
+        let parts: Vec<Region> = split_rows(image, self.workers.len())
+            .into_iter()
+            .map(|rows| Region {
+                width: w,
+                height: rows.len(),
+                dpi: image.dpi,
+                pixels: &image.pixels[rows.start * w..rows.end * w],
+            })
+            .collect();
+        self.run(&parts).map(|t| t.concat())
+    }
+
+    /// Окремі зображення (комірки таблиці), результати в тому самому порядку.
+    pub fn recognize_all(&mut self, images: &[Gray]) -> Result<Vec<String>, String> {
+        let regions: Vec<Region> = images
+            .iter()
+            .map(|i| Region { width: i.width, height: i.height, dpi: i.dpi, pixels: &i.pixels })
+            .collect();
+        self.run(&regions)
+    }
+
+    fn run(&mut self, regions: &[Region]) -> Result<Vec<String>, String> {
         let (set_image, set_dpi, get_text, free_text) = (self.set_image, self.set_dpi, self.get_text, self.free_text);
-        let texts: Vec<Option<String>> = thread::scope(|scope| {
+        let next = AtomicUsize::new(0);
+        let read = |worker: &mut Worker, r: &Region| {
+            // SAFETY: розміри відповідають буферу; Tesseract копіює його в SetImage.
+            unsafe {
+                set_image(worker.0, r.pixels.as_ptr(), r.width as c_int, r.height as c_int, 1, r.width as c_int);
+                set_dpi(worker.0, r.dpi as c_int);
+                let raw = get_text(worker.0);
+                if raw.is_null() {
+                    return None;
+                }
+                let text = CStr::from_ptr(raw).to_string_lossy().into_owned();
+                free_text(raw);
+                Some(text)
+            }
+        };
+        let mut texts: Vec<Option<String>> = vec![None; regions.len()];
+        let done: Vec<(usize, Option<String>)> = thread::scope(|scope| {
             let running: Vec<_> = self
                 .workers
                 .iter_mut()
-                .zip(parts)
-                .map(|(worker, rows)| {
+                .take(regions.len())
+                .map(|worker| {
+                    let (next, read) = (&next, &read);
                     scope.spawn(move || {
-                        let worker = worker;
-                        let (w, h) = (image.width, rows.len());
-                        let pixels = &image.pixels[rows.start * w..rows.end * w];
-                        // SAFETY: розміри відповідають буферу; Tesseract копіює його в SetImage.
-                        unsafe {
-                            set_image(worker.0, pixels.as_ptr(), w as c_int, h as c_int, 1, w as c_int);
-                            set_dpi(worker.0, image.dpi as c_int);
-                            let raw = get_text(worker.0);
-                            if raw.is_null() {
-                                return None;
-                            }
-                            let text = CStr::from_ptr(raw).to_string_lossy().into_owned();
-                            free_text(raw);
-                            Some(text)
+                        let mut out = Vec::new();
+                        while let Some(region) = {
+                            let i = next.fetch_add(1, Ordering::Relaxed);
+                            regions.get(i).map(|r| (i, r))
+                        } {
+                            out.push((region.0, read(worker, region.1)));
                         }
+                        out
                     })
                 })
                 .collect();
-            running.into_iter().map(|t| t.join().ok().flatten()).collect()
+            running.into_iter().filter_map(|t| t.join().ok()).flatten().collect()
         });
+        for (i, text) in done {
+            texts[i] = text;
+        }
         let texts: Option<Vec<String>> = texts.into_iter().collect();
-        texts.map(|t| t.concat()).ok_or_else(|| "Рушій OCR не зміг обробити фрагмент.".into())
+        texts.ok_or_else(|| "Рушій OCR не зміг обробити фрагмент.".into())
     }
+}
+
+/// Прямокутник сірих пікселів без копіювання.
+struct Region<'a> {
+    width: usize,
+    height: usize,
+    dpi: u32,
+    pixels: &'a [u8],
 }
 
 impl Drop for Tesseract {

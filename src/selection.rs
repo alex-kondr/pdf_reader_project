@@ -136,6 +136,7 @@ mod tests {
         let chars = s.chars().enumerate().map(|(i, c)| RawChar {
             unicode: c.into(),
             map_error: false,
+            hidden: false,
             rect: [i as f32 * 10.0, 0.0, i as f32 * 10.0 + 10.0, 20.0],
         });
         Arc::new(PageText::new(chars.collect()))

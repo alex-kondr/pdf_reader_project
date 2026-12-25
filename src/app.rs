@@ -2,19 +2,26 @@
 
 use crate::{
     branding,
-    config::{self, Settings, WindowGeometry, WindowMode},
+    config::{self, DropMode, Settings, WindowGeometry, WindowMode},
     documents::{Documents, UiMessage, is_a6, spawn_window},
-    pdf_engine::{DocId, OpenError, RenderRequest, Source, sniffer::FileKind},
+    ocr_lasso::{Copied, Outcome},
+    page_editor::{PageAction, Thumbs, ask},
+    pdf_engine::{
+        DocId, DocInfo, Mode, OpenError, RenderRequest, Source,
+        page_model::{Page, PageModel, Pages},
+        sniffer::FileKind,
+    },
     viewer::{self, Action, TextureCache, View, Zoom},
 };
 use eframe::egui::{self, Align, Color32, Key, KeyboardShortcut, Layout, Modifiers, RichText, Ui, ViewportCommand};
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::{Arc, mpsc::Receiver},
 };
 
 enum TabState {
-    Loading,
+    Loading { converting: bool },
     Password { input: String, wrong: bool, focus: bool },
     Failed(String),
     Open(Box<View>),
@@ -28,30 +35,61 @@ struct Tab {
     /// Перша сторінка намальована в попередньому кадрі, тобто вже на екрані.
     painted: bool,
     ready_sent: bool,
+    thumbs: Thumbs,
+    /// Відкрито Word або зображення: власного PDF-файлу ще немає.
+    converted: bool,
+    /// Файл має вбудований цифровий підпис.
+    signed: bool,
+    saving: bool,
+    close_after_save: bool,
+    /// Користувач відмовився зберігати зміни.
+    discard: bool,
 }
 
 impl Tab {
     fn title(&self) -> String {
         self.path.file_name().unwrap_or(self.path.as_os_str()).to_string_lossy().into_owned()
     }
+
+    fn view(&self) -> Option<&View> {
+        match &self.state {
+            TabState::Open(view) => Some(view),
+            _ => None,
+        }
+    }
+
+    fn is_dirty(&self) -> bool {
+        !self.discard && self.view().is_some_and(|v| v.model().is_dirty())
+    }
+}
+
+/// Питання, на яке користувач має відповісти.
+enum Prompt {
+    /// Закрити документ із незбереженими змінами.
+    Unsaved(DocId),
+    /// Що робити з файлами, кинутими на документ.
+    Drop(Vec<PathBuf>),
+    /// Збереження зламає вбудований цифровий підпис.
+    Signed(DocId, PathBuf),
 }
 
 enum ToastState {
-    /// Копіювання або розпізнавання ще триває.
-    Working { ai: bool },
-    Copied { text: String },
+    /// Дія ще триває.
+    Working(&'static str),
+    /// `table` - рядки й колонки, якщо скопійовано таблицю.
+    Copied { text: String, table: Option<(usize, usize)> },
     Message(String),
 }
 
-/// Плашка біля курсора про результат копіювання.
+/// Плашка біля курсора про результат дії.
 struct Toast {
     token: u64,
     position: egui::Pos2,
     state: ToastState,
     /// Момент, після якого плашка зникає; `Working` чекає на результат.
     until: f64,
-    /// Джерело, яке можна перерозпізнати через ШІ.
-    retry: Option<(DocId, Source)>,
+    /// Обведений фрагмент, який можна розпізнати інакше.
+    retry: Option<(DocId, Pages, Source)>,
     skipped: usize,
 }
 
@@ -60,11 +98,19 @@ pub struct App {
     messages: Receiver<UiMessage>,
     settings: Settings,
     cache: TextureCache,
+    thumb_cache: TextureCache,
     tabs: Vec<Tab>,
     active: usize,
     window_title: String,
     page_input: Option<String>,
     show_settings: bool,
+    settings_button: egui::Rect,
+    thumbs_area: egui::Rect,
+    prompt: Option<Prompt>,
+    /// Вікно закриється, щойно вирішиться доля незбережених змін.
+    closing_window: bool,
+    /// Файли, що готуються до вставлення: документ і аркуш, після якого вони стануть.
+    adding: HashMap<u64, (DocId, Option<Page>)>,
     notice: Option<String>,
     geometry: WindowGeometry,
     lasso_tool: bool,
@@ -74,6 +120,8 @@ pub struct App {
     gemini_input: String,
     has_gemini_key: bool,
 }
+
+const THUMB_CACHE_MB: usize = 48;
 
 const fn ctrl(key: Key) -> KeyboardShortcut {
     KeyboardShortcut::new(Modifiers::CTRL, key)
@@ -86,6 +134,7 @@ impl App {
             docs,
             messages,
             cache: TextureCache::new(settings.texture_cache_mb),
+            thumb_cache: TextureCache::new(THUMB_CACHE_MB),
             geometry: settings.window,
             settings,
             tabs: Vec::new(),
@@ -93,6 +142,11 @@ impl App {
             window_title: String::new(),
             page_input: None,
             show_settings: false,
+            settings_button: egui::Rect::NOTHING,
+            thumbs_area: egui::Rect::NOTHING,
+            prompt: None,
+            closing_window: false,
+            adding: HashMap::new(),
             notice: None,
             lasso_tool: false,
             toast: None,
@@ -120,10 +174,29 @@ impl App {
                         self.select(i);
                     }
                 }
-                UiMessage::Opened { id, pages, file_size } => {
+                UiMessage::Converting(id) => {
                     if let Some(tab) = self.tab_mut(&id) {
-                        tab.file_size = file_size;
-                        tab.state = TabState::Open(Box::new(View::new(pages)));
+                        tab.state = TabState::Loading { converting: true };
+                    }
+                }
+                UiMessage::Opened { id, info, converted } => {
+                    if let Some(tab) = self.tab_mut(&id) {
+                        (tab.file_size, tab.signed, tab.converted) = (info.file_size, info.signed, converted);
+                        tab.state = TabState::Open(Box::new(View::new(info.sizes)));
+                    }
+                }
+                UiMessage::Attached { id, token, sources, errors } => self.finish_adding(ctx, &id, token, sources, errors),
+                UiMessage::Saved { id, path, info } => self.finish_save(ctx, &id, path, info),
+                UiMessage::SaveFailed { id, error } => {
+                    if let Some(tab) = self.tab_mut(&id) {
+                        (tab.saving, tab.close_after_save) = (false, false);
+                    }
+                    self.closing_window = false;
+                    self.show_message(ctx, &error, 12.0);
+                }
+                UiMessage::CloseRequested(id) => {
+                    if let Some(i) = self.tabs.iter().position(|t| t.id == id) {
+                        self.request_close(i);
                     }
                 }
                 UiMessage::OpenFailed { id, error } => {
@@ -139,8 +212,11 @@ impl App {
                 }
                 UiMessage::Closed(id) => self.remove_tab(&id),
                 UiMessage::Text { id, page, text } => {
-                    if let Some(Tab { state: TabState::Open(view), .. }) = self.tab_mut(&id) {
-                        view.selection.set_text(page, text);
+                    if let Some(Tab { state: TabState::Open(view), .. }) = self.tab_mut(&id)
+                        // Сторінку могли встигнути переставити або повернути.
+                        && let Some(at) = view.model().pages().iter().position(|p| *p == page)
+                    {
+                        view.selection.set_text(at, text);
                     }
                 }
                 UiMessage::Skipped { token, pages } => {
@@ -151,10 +227,10 @@ impl App {
                 UiMessage::Copied { token, result } => self.finish_copy(ctx, token, result),
                 UiMessage::Rendered(image) => {
                     let id = image.request.doc.clone();
-                    let first = image.request.page == 0;
-                    if self.tabs.iter().any(|t| t.id == id) {
-                        self.cache.insert(ctx, image);
-                    }
+                    let Some(tab) = self.tabs.iter().find(|t| t.id == id) else { continue };
+                    let first = !image.request.thumb && tab.view().is_some_and(|v| v.page(0) == image.request.page);
+                    let cache = if image.request.thumb { &mut self.thumb_cache } else { &mut self.cache };
+                    cache.insert(ctx, image);
                     let hidden = self.docs.is_minimized() || self.tabs.get(self.active).is_none_or(|t| t.id != id);
                     if first && hidden {
                         self.mark_ready(&id, false);
@@ -165,42 +241,56 @@ impl App {
     }
 
     /// Запускає отримання тексту й показує плашку. Попереднє копіювання скасовується.
-    fn start_copy(&mut self, ctx: &egui::Context, id: DocId, source: Source, ai: bool, position: Option<egui::Pos2>) {
+    fn start_copy(&mut self, ctx: &egui::Context, id: DocId, source: Source, mode: Mode, position: Option<egui::Pos2>) {
+        let Some(view) = self.tab_mut(&id).and_then(|t| t.view()) else { return };
+        let pages = view.model().pages().clone();
         self.last_token += 1;
         let position = position.or_else(|| ctx.pointer_latest_pos()).unwrap_or(ctx.content_rect().center());
-        let retry = matches!(source, Source::Area { .. }).then(|| (id.clone(), source.clone()));
-        let state = ToastState::Working { ai };
+        let retry = matches!(source, Source::Area { .. }).then(|| (id.clone(), pages.clone(), source.clone()));
+        let state = ToastState::Working(match mode {
+            Mode::Ai => "Розпізнавання через Gemini...",
+            Mode::Table => "Розпізнавання таблиці...",
+            _ => "Отримання тексту...",
+        });
         self.toast = Some(Toast { token: self.last_token, position, state, until: f64::MAX, retry, skipped: 0 });
-        self.docs.extract(&id, source, self.last_token, ai);
+        self.docs.extract(&id, pages, source, self.last_token, mode);
     }
 
-    fn finish_copy(&mut self, ctx: &egui::Context, token: u64, result: Result<String, String>) {
+    fn finish_copy(&mut self, ctx: &egui::Context, token: u64, result: Outcome) {
         let Some(toast) = self.toast.as_mut().filter(|t| t.token == token) else { return };
         let now = ctx.input(|i| i.time);
         (toast.state, toast.until) = match result {
-            Ok(text) if text.is_empty() => {
+            Ok(Copied { text, .. }) if text.is_empty() => {
                 (ToastState::Message("Тексту не знайдено. Буфер обміну не змінено.".into()), now + 4.0)
             }
-            Ok(text) => {
+            Ok(Copied { text, table: Some(table) }) => {
+                // Word бере HTML, а «Блокнот» - текст із табуляціями.
+                match arboard::Clipboard::new().and_then(|mut c| c.set_html(table.html, Some(text.clone()))) {
+                    Ok(()) => (ToastState::Copied { text, table: Some((table.rows, table.cols)) }, now + 4.0),
+                    Err(e) => (ToastState::Message(format!("Не вдалося скопіювати таблицю: {e}")), now + 6.0),
+                }
+            }
+            Ok(Copied { text, table: None }) => {
                 ctx.copy_text(text.clone());
-                (ToastState::Copied { text }, now + if toast.skipped > 0 { 6.0 } else { 2.0 })
+                let time = if toast.skipped > 0 { 6.0 } else { 2.5 };
+                (ToastState::Copied { text, table: None }, now + time)
             }
             Err(e) => (ToastState::Message(e), now + 6.0),
         };
     }
 
-    fn show_message(&mut self, ctx: &egui::Context, text: &str) {
+    fn show_message(&mut self, ctx: &egui::Context, text: &str, seconds: f64) {
         self.last_token += 1;
         let (position, now) = (ctx.pointer_latest_pos().unwrap_or(ctx.content_rect().center()), ctx.input(|i| i.time));
         let state = ToastState::Message(text.into());
-        self.toast = Some(Toast { token: self.last_token, position, state, until: now + 4.0, retry: None, skipped: 0 });
+        self.toast = Some(Toast { token: self.last_token, position, state, until: now + seconds, retry: None, skipped: 0 });
     }
 
     fn copy_selection(&mut self, ctx: &egui::Context) {
         let Some(tab) = self.tabs.get(self.active) else { return };
         let TabState::Open(view) = &tab.state else { return };
         if let Some((from, to)) = view.selection.range() {
-            self.start_copy(ctx, tab.id.clone(), Source::Range { from, to }, false, None);
+            self.start_copy(ctx, tab.id.clone(), Source::Range { from, to }, Mode::Text, None);
         }
     }
 
@@ -210,14 +300,20 @@ impl App {
         let (id, actions) = (tab.id.clone(), std::mem::take(&mut view.actions));
         for action in actions {
             match action {
-                Action::LoadText(page) => self.docs.load_text(&id, page),
+                Action::LoadText(page) => {
+                    if let Some(page) = self.view_mut().map(|v| v.page(page)) {
+                        self.docs.load_text(&id, page);
+                    }
+                }
                 Action::LassoStarted => self.docs.warm_ocr(),
                 Action::Lasso { page, rect, ai } => {
-                    self.start_copy(ctx, id.clone(), Source::Area { page, rect }, ai, None);
+                    let mode = if ai { Mode::Ai } else { Mode::Auto };
+                    self.start_copy(ctx, id.clone(), Source::Area { page, rect }, mode, None);
                 }
                 Action::NoText => self.show_message(
                     ctx,
                     "На цій сторінці немає тексту для виділення.\nОбведіть фрагмент правою кнопкою миші.",
+                    4.0,
                 ),
             }
         }
@@ -230,7 +326,7 @@ impl App {
             self.toast = None;
             return;
         }
-        let mut with_ai = false;
+        let mut again = None;
         let area = egui::Area::new(egui::Id::unique("copy-toast"))
             .order(egui::Order::Tooltip)
             .fixed_pos(toast.position + egui::vec2(12.0, 16.0))
@@ -239,19 +335,33 @@ impl App {
             egui::Frame::popup(ui.style()).show(ui, |ui| {
                 ui.set_max_width(320.0);
                 match &toast.state {
-                    ToastState::Working { ai } => {
+                    ToastState::Working(text) => {
                         ui.horizontal(|ui| {
                             ui.spinner();
-                            ui.label(if *ai { "Розпізнавання через Gemini..." } else { "Отримання тексту..." });
+                            ui.label(*text);
                         });
                     }
-                    ToastState::Copied { text } => {
-                        ui.label(format!("Скопійовано: «{}»", preview(text)));
+                    ToastState::Copied { text, table } => {
+                        match table {
+                            Some((rows, cols)) => {
+                                ui.label(format!("Скопійовано таблицю {rows} × {cols}. Вставте її у Word: Ctrl+V."))
+                            }
+                            None => ui.label(format!("Скопійовано: «{}»", preview(text))),
+                        };
                         if toast.retry.is_some() {
-                            with_ai = ui
-                                .small_button("ШІ")
-                                .on_hover_text("Розпізнати цей фрагмент через Gemini (буде надіслано в Google)")
-                                .clicked();
+                            ui.horizontal(|ui| {
+                                let other = if table.is_some() {
+                                    ("Текст", "Скопіювати цей фрагмент звичайним текстом", Mode::Text)
+                                } else {
+                                    ("Таблиця", "Скопіювати цей фрагмент таблицею для Word", Mode::Table)
+                                };
+                                let ai = ("ШІ", "Розпізнати цей фрагмент через Gemini (буде надіслано в Google)", Mode::Ai);
+                                for (name, hint, mode) in [other, ai] {
+                                    if ui.small_button(name).on_hover_text(hint).clicked() {
+                                        again = Some(mode);
+                                    }
+                                }
+                            });
                         }
                         if toast.skipped > 0 {
                             let text = format!("Не розпізнано сторінок із пошкодженим шрифтом: {}", toast.skipped);
@@ -271,9 +381,14 @@ impl App {
             }
             ctx.request_repaint_after(std::time::Duration::from_secs_f64((toast.until - now).max(0.02)));
         }
-        if with_ai && let Some((id, source)) = toast.retry.take() {
+        if let Some(mode) = again
+            && let Some((id, _, source)) = toast.retry.take_if(|(id, pages, _)| {
+                // Після перестановки сторінок місце фрагмента вже інше.
+                self.tabs.iter().any(|t| t.id == *id && t.view().is_some_and(|v| v.model().pages() == pages))
+            })
+        {
             let position = toast.position;
-            self.start_copy(ctx, id, source, true, Some(position));
+            self.start_copy(ctx, id, source, mode, Some(position));
         }
     }
 
@@ -289,12 +404,27 @@ impl App {
         let Some(i) = self.tabs.iter().position(|t| t.id == *id) else { return };
         self.tabs.remove(i);
         self.cache.forget(id);
+        self.thumb_cache.forget(id);
+        self.prompt.take_if(|p| matches!(p, Prompt::Unsaved(i) | Prompt::Signed(i, _) if i == id));
         if i < self.active || self.active >= self.tabs.len() {
             self.select(self.active.saturating_sub(1));
         }
         self.page_input = None;
         if self.tabs.is_empty() && self.settings.window_mode == WindowMode::SeparateWindows {
             self.docs.request_window_close();
+        }
+    }
+
+    /// Закриває вкладку, спершу спитавши про незбережені зміни.
+    fn request_close(&mut self, index: usize) {
+        let Some(tab) = self.tabs.get_mut(index) else { return };
+        if tab.saving {
+            tab.close_after_save = true;
+        } else if tab.is_dirty() {
+            self.prompt = Some(Prompt::Unsaved(tab.id.clone()));
+            self.select(index);
+        } else {
+            self.close_tab(index);
         }
     }
 
@@ -323,18 +453,311 @@ impl App {
     }
 
     fn push_loading(&mut self, id: DocId, path: PathBuf) {
-        self.tabs.push(Tab { id, path, file_size: 0, state: TabState::Loading, painted: false, ready_sent: false });
+        self.tabs.push(Tab {
+            id,
+            path,
+            file_size: 0,
+            state: TabState::Loading { converting: false },
+            painted: false,
+            ready_sent: false,
+            thumbs: Thumbs::default(),
+            converted: false,
+            signed: false,
+            saving: false,
+            close_after_save: false,
+            discard: false,
+        });
         self.select(self.tabs.len() - 1);
     }
 
     fn open_dialog(&mut self, frame: &eframe::Frame) {
-        let picked = rfd::FileDialog::new()
-            .set_parent(frame)
-            .set_title("Відкрити документ")
-            .add_filter("Документи PDF", &["pdf"])
-            .add_filter("Усі файли", &["*"])
-            .pick_files();
-        self.open_paths(picked.unwrap_or_default());
+        let picked = pick_files(frame, "Відкрити документ");
+        self.open_paths(picked);
+    }
+
+    /// Змінює сторінки активного документа. `None` - зараз не можна.
+    fn edit<R>(&mut self, change: impl FnOnce(&mut PageModel, &mut Thumbs) -> R) -> Option<R> {
+        let tab = self.tabs.get_mut(self.active).filter(|t| !t.saving)?;
+        let TabState::Open(view) = &mut tab.state else { return None };
+        let result = view.edit(|model| change(model, &mut tab.thumbs));
+        self.docs.set_pages(&tab.id, view.model().sizes(), view.model().is_dirty());
+        self.page_input = None;
+        Some(result)
+    }
+
+    fn page_action(&mut self, ctx: &egui::Context, frame: &eframe::Frame, action: PageAction) {
+        let Some(tab) = self.tabs.get(self.active) else { return };
+        let Some(view) = tab.view() else { return };
+        let targets = tab.thumbs.targets(view.current_page());
+        match action {
+            PageAction::GoTo(page) => {
+                if let Some(view) = self.view_mut() {
+                    view.go_to(page);
+                }
+            }
+            PageAction::Rotate(turns) => {
+                self.edit(|m, _| m.rotate(&targets, turns));
+            }
+            PageAction::Delete => {
+                let deleted = self.edit(|m, thumbs| {
+                    let done = m.delete(&targets);
+                    if done {
+                        thumbs.clear();
+                    }
+                    done
+                });
+                if deleted == Some(false) {
+                    self.show_message(ctx, "У документі має лишитися хоча б одна сторінка.", 4.0);
+                }
+            }
+            PageAction::MoveTo(gap) => {
+                self.edit(|m, thumbs| {
+                    let moved = m.move_to(&targets, gap);
+                    thumbs.select(moved);
+                });
+            }
+            PageAction::Undo | PageAction::Redo => {
+                self.edit(|m, thumbs| {
+                    if if action == PageAction::Undo { m.undo() } else { m.redo() } {
+                        thumbs.clear();
+                    }
+                });
+            }
+            PageAction::AddFiles => {
+                let gap = targets.last().map_or(0, |p| p + 1);
+                let files = pick_files(frame, "Додати файли");
+                self.add_files(ctx, gap, files);
+            }
+            PageAction::Extract => {
+                let pages: Pages = targets.iter().map(|i| view.page(*i)).collect();
+                let numbers = match (targets.first(), targets.last()) {
+                    (Some(a), Some(b)) if a < b => format!("{}-{}", a + 1, b + 1),
+                    (Some(a), _) => (a + 1).to_string(),
+                    _ => return,
+                };
+                let name = format!("{} (стор. {numbers}).pdf", stem(&tab.path));
+                let id = tab.id.clone();
+                if let Some(target) = pick_target(frame, "Зберегти вибрані сторінки", &tab.path, &name) {
+                    self.start_working(ctx, "Збереження сторінок...");
+                    self.docs.save(&id, pages, target, true);
+                }
+            }
+        }
+    }
+
+    fn start_working(&mut self, ctx: &egui::Context, text: &'static str) {
+        self.show_message(ctx, "", f64::MAX);
+        if let Some(toast) = &mut self.toast {
+            toast.state = ToastState::Working(text);
+        }
+    }
+
+    /// Вставляє файли в проміжок перед сторінкою `gap`.
+    fn add_files(&mut self, ctx: &egui::Context, gap: usize, files: Vec<PathBuf>) {
+        let Some(tab) = self.tabs.get(self.active).filter(|_| !files.is_empty()) else { return };
+        let Some(view) = tab.view() else { return };
+        // Поки файли перетворюються, сторінки можуть переставити, тому запам'ятовуємо аркуш, а не номер.
+        let after = gap.checked_sub(1).map(|i| view.page(i.min(view.page_count() - 1)));
+        let id = tab.id.clone();
+        self.start_working(ctx, "Додавання файлів...");
+        self.adding.insert(self.last_token, (id.clone(), after));
+        self.docs.attach(&id, files, self.last_token);
+    }
+
+    fn finish_adding(
+        &mut self,
+        ctx: &egui::Context,
+        id: &DocId,
+        token: u64,
+        sources: Vec<(u32, Arc<[[f32; 2]]>)>,
+        errors: Vec<String>,
+    ) {
+        self.toast.take_if(|t| t.token == token);
+        let Some((_, after)) = self.adding.remove(&token) else { return };
+        if !errors.is_empty() {
+            self.show_message(ctx, &format!("Не вдалося додати:\n{}", errors.join("\n")), 12.0);
+        }
+        let Some(tab) = self.tab_mut(id).filter(|_| !sources.is_empty()) else { return };
+        let TabState::Open(view) = &mut tab.state else { return };
+        let new = view.edit(|m| {
+            let at = after.map_or(0, |a| m.pages().iter().position(|p| p.is_same_sheet(&a)).map_or(m.pages().len(), |i| i + 1));
+            m.insert(at, sources)
+        });
+        view.go_to(new.start);
+        let sizes = view.model().sizes();
+        tab.thumbs.select(new);
+        self.docs.set_pages(id, sizes, true);
+    }
+
+    /// `Ctrl+S`: у власний файл, а для Word і зображень - у новий PDF.
+    fn save(&mut self, ctx: &egui::Context, frame: &eframe::Frame, index: usize, choose: bool) -> bool {
+        let Some(tab) = self.tabs.get(index).filter(|t| !t.saving && t.view().is_some()) else { return false };
+        let target = if choose || tab.converted {
+            let name = format!("{}.pdf", stem(&tab.path));
+            pick_target(frame, "Зберегти як", &tab.path, &name)
+        } else if tab.is_dirty() {
+            Some(tab.path.clone())
+        } else {
+            return false;
+        };
+        let (id, breaks_signature) = (tab.id.clone(), tab.signed && tab.is_dirty());
+        match target {
+            Some(target) if breaks_signature => self.prompt = Some(Prompt::Signed(id, target)),
+            Some(target) => self.start_save(ctx, &id, target),
+            None => return false,
+        }
+        true
+    }
+
+    fn start_save(&mut self, ctx: &egui::Context, id: &DocId, target: PathBuf) {
+        let Some(tab) = self.tab_mut(id) else { return };
+        let Some(pages) = tab.view().map(|v| v.model().pages().clone()) else { return };
+        tab.saving = true;
+        // Файли, які ще готуються, вже не потраплять у цей документ під старими номерами.
+        self.start_working(ctx, "Збереження...");
+        self.docs.save(id, pages, target, false);
+    }
+
+    fn finish_save(&mut self, ctx: &egui::Context, id: &DocId, path: PathBuf, info: Option<DocInfo>) {
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        self.show_message(ctx, &format!("Збережено: {name}"), 3.0);
+        let (Some(info), Some(i)) = (info, self.tabs.iter().position(|t| t.id == *id)) else { return };
+        let tab = &mut self.tabs[i];
+        if let TabState::Open(view) = &mut tab.state {
+            let old = view.model().pages().clone();
+            self.cache.renumber(id, &old);
+            self.thumb_cache.renumber(id, &old);
+            view.saved(info.sizes);
+        }
+        (tab.path, tab.file_size, tab.signed) = (path, info.file_size, info.signed);
+        (tab.saving, tab.converted) = (false, false);
+        if std::mem::take(&mut tab.close_after_save) {
+            self.close_tab(i);
+        }
+    }
+
+    /// Показує поточне питання й виконує відповідь.
+    fn show_prompt(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        let Some(prompt) = self.prompt.take() else { return };
+        match prompt {
+            Prompt::Unsaved(id) => {
+                let Some(i) = self.tabs.iter().position(|t| t.id == id) else { return };
+                let text = format!("Зберегти зміни у «{}»?", self.tabs[i].title());
+                match ask(ctx, "Документ змінено", &text, &["Зберегти", "Не зберігати", "Скасувати"]) {
+                    Some(0) => {
+                        self.tabs[i].close_after_save = !self.closing_window;
+                        if !self.save(ctx, frame, i, false) {
+                            self.tabs[i].close_after_save = false;
+                            self.closing_window = false;
+                        }
+                    }
+                    Some(1) => {
+                        self.tabs[i].discard = true;
+                        if !self.closing_window {
+                            self.close_tab(i);
+                        }
+                    }
+                    Some(_) => self.closing_window = false,
+                    None => self.prompt = Some(Prompt::Unsaved(id)),
+                }
+            }
+            Prompt::Drop(files) => {
+                let names: Vec<_> =
+                    files.iter().take(5).map(|f| f.file_name().unwrap_or_default().to_string_lossy()).collect();
+                let more = if files.len() > 5 { format!("\n... і ще {}", files.len() - 5) } else { String::new() };
+                let text = names.join("\n") + &more;
+                let buttons = ["Додати в кінець поточного PDF", "Відкрити як новий документ", "Скасувати"];
+                match ask(ctx, "Що зробити з файлами?", &text, &buttons) {
+                    Some(0) => self.add_files(ctx, usize::MAX, files),
+                    Some(1) => self.open_paths(files),
+                    Some(_) => {}
+                    None => self.prompt = Some(Prompt::Drop(files)),
+                }
+            }
+            Prompt::Signed(id, target) => {
+                let text = "У файлі є цифровий підпис. Після збереження змін він стане недійсним.";
+                match ask(ctx, "Підпис буде втрачено", text, &["Усе одно зберегти", "Скасувати"]) {
+                    Some(0) => self.start_save(ctx, &id, target),
+                    Some(_) => {
+                        self.closing_window = false;
+                        if let Some(tab) = self.tab_mut(&id) {
+                            tab.close_after_save = false;
+                        }
+                    }
+                    None => self.prompt = Some(Prompt::Signed(id, target)),
+                }
+            }
+        }
+    }
+
+    /// Не дає вікну закритися, поки є незбережені зміни.
+    fn guard_window(&mut self, ctx: &egui::Context) {
+        let unsettled = self.tabs.iter().any(|t| t.saving || t.is_dirty());
+        if unsettled && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.closing_window = true;
+            if self.docs.is_minimized() {
+                ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(ViewportCommand::Focus);
+            }
+        }
+        if self.closing_window && self.prompt.is_none() && !self.tabs.iter().any(|t| t.saving) {
+            match self.tabs.iter().position(Tab::is_dirty) {
+                Some(i) => {
+                    self.select(i);
+                    self.prompt = Some(Prompt::Unsaved(self.tabs[i].id.clone()));
+                }
+                None => {
+                    self.closing_window = false;
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
+            }
+        }
+    }
+
+    /// Файли з Провідника: на панелі мініатюр вони стають у вказаний проміжок.
+    fn drop_files(&mut self, ctx: &egui::Context, files: Vec<PathBuf>) {
+        if files.is_empty() || self.prompt.is_some() {
+            return;
+        }
+        let Some(tab) = self.tabs.get_mut(self.active).filter(|t| !t.saving && t.view().is_some()) else {
+            return self.open_paths(files);
+        };
+        match (tab.thumbs.gap.take(), self.settings.drop_mode) {
+            (Some(gap), _) => self.add_files(ctx, gap, files),
+            (None, DropMode::Ask) => self.prompt = Some(Prompt::Drop(files)),
+            (None, DropMode::Append) => self.add_files(ctx, usize::MAX, files),
+            (None, DropMode::Open) => self.open_paths(files),
+        }
+    }
+
+    fn toggle_thumbnails(&mut self) {
+        self.settings.thumbnails = !self.settings.thumbnails;
+        let shown = self.settings.thumbnails;
+        let _ = Settings::update(|s| s.thumbnails = shown);
+    }
+
+    fn thumbnails(
+        &mut self,
+        ui: &mut Ui,
+        files_at: Option<egui::Pos2>,
+        wanted: &mut Vec<RenderRequest>,
+    ) -> Vec<PageAction> {
+        let editable = self.prompt.is_none();
+        let Some(tab) = self.tabs.get_mut(self.active) else { return Vec::new() };
+        let TabState::Open(view) = &tab.state else { return Vec::new() };
+        let (thumbs, id, cache) = (&mut tab.thumbs, &tab.id, &mut self.thumb_cache);
+        let editable = editable && !tab.saving;
+        thumbs.gap = None;
+        if !self.settings.thumbnails {
+            return Vec::new();
+        }
+        egui::Panel::left("thumbnails")
+            .resizable(true)
+            .default_size(232.0)
+            .size_range(130.0..=420.0)
+            .show(ui, |ui| thumbs.show(ui, id, view.model(), view.current_page(), editable, files_at, cache, wanted))
+            .inner
     }
 
     fn view_mut(&mut self) -> Option<&mut View> {
@@ -346,6 +769,15 @@ impl App {
 
     fn shortcuts(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         let pressed = |s: KeyboardShortcut| ctx.input_mut(|i| i.consume_shortcut(&s));
+        // Перевіряємо раніше за Ctrl+S і Ctrl+Z: зайвий Shift збігу не заважає.
+        if pressed(KeyboardShortcut::new(Modifiers::CTRL | Modifiers::SHIFT, Key::S)) {
+            self.save(ctx, frame, self.active, true);
+        } else if pressed(ctrl(Key::S)) {
+            self.save(ctx, frame, self.active, false);
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F4)) {
+            self.toggle_thumbnails();
+        }
         if pressed(ctrl(Key::O)) {
             self.open_dialog(frame);
         }
@@ -353,7 +785,7 @@ impl App {
             if self.tabs.is_empty() || self.settings.window_mode == WindowMode::SeparateWindows {
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             } else {
-                self.close_tab(self.active);
+                self.request_close(self.active);
             }
         }
         if !self.tabs.is_empty() {
@@ -367,11 +799,21 @@ impl App {
 
         let typing = ctx.egui_wants_keyboard_input();
         if !typing {
-            if pressed(ctrl(Key::A))
-                && let Some(view) = self.view_mut()
-            {
-                let pages = view.page_count();
-                view.selection.select_all(pages);
+            if pressed(KeyboardShortcut::new(Modifiers::CTRL | Modifiers::SHIFT, Key::Z)) || pressed(ctrl(Key::Y)) {
+                self.page_action(ctx, frame, PageAction::Redo);
+            } else if pressed(ctrl(Key::Z)) {
+                self.page_action(ctx, frame, PageAction::Undo);
+            }
+            let chosen = self.tabs.get(self.active).is_some_and(|t| !t.thumbs.selected.is_empty());
+            if chosen && self.settings.thumbnails && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Delete)) {
+                self.page_action(ctx, frame, PageAction::Delete);
+            }
+            if pressed(ctrl(Key::A)) {
+                let over_thumbs = ctx.pointer_latest_pos().is_some_and(|p| self.thumbs_area.contains(p));
+                if let Some(Tab { state: TabState::Open(view), thumbs, .. }) = self.tabs.get_mut(self.active) {
+                    let pages = view.page_count();
+                    if over_thumbs { thumbs.select_all(pages) } else { view.selection.select_all(pages) }
+                }
             }
             if ctx.input(|i| i.events.contains(&egui::Event::Copy)) {
                 self.copy_selection(ctx);
@@ -379,9 +821,10 @@ impl App {
             if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
                 let drawing = self.view_mut().is_some_and(View::cancel_lasso);
                 if !drawing && !std::mem::take(&mut self.lasso_tool) {
-                    self.toast = None;
-                    if let Some(view) = self.view_mut() {
+                    self.toast.take_if(|t| t.until < f64::MAX);
+                    if let Some(Tab { state: TabState::Open(view), thumbs, .. }) = self.tabs.get_mut(self.active) {
                         view.selection.clear();
+                        thumbs.clear();
                     }
                 }
             }
@@ -428,6 +871,21 @@ impl App {
         ui.horizontal(|ui| {
             if ui.button("Відкрити").on_hover_text("Ctrl+O").clicked() {
                 self.open_dialog(frame);
+            }
+            if let Some(tab) = self.tabs.get(self.active).filter(|t| t.view().is_some()) {
+                let (saving, changed) = (tab.saving, tab.is_dirty() || tab.converted);
+                let save = ui.add_enabled(changed && !saving, egui::Button::new("Зберегти")).on_hover_text("Ctrl+S");
+                let save_as = ui
+                    .add_enabled(!saving, egui::Button::new("Зберегти як..."))
+                    .on_hover_text("Ctrl+Shift+S");
+                if save.clicked() || save_as.clicked() {
+                    self.save(ui.ctx(), frame, self.active, save_as.clicked());
+                }
+                ui.separator();
+                let hint = "Панель мініатюр (F4)";
+                if ui.selectable_label(self.settings.thumbnails, "Сторінки").on_hover_text(hint).clicked() {
+                    self.toggle_thumbnails();
+                }
             }
             ui.separator();
             let mut page_input = self.page_input.take();
@@ -477,7 +935,9 @@ impl App {
                 );
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("Налаштування").clicked() {
+                let button = ui.button("Налаштування");
+                self.settings_button = button.rect;
+                if button.clicked() {
                     self.show_settings = !self.show_settings;
                 }
             });
@@ -492,6 +952,9 @@ impl App {
                     let mut title = tab.title();
                     if title.chars().count() > 32 {
                         title = title.chars().take(30).chain("...".chars()).collect();
+                    }
+                    if tab.is_dirty() {
+                        title.insert_str(0, "* ");
                     }
                     let label = ui
                         .selectable_label(i == self.active, title)
@@ -510,7 +973,7 @@ impl App {
             self.select(i);
         }
         if let Some(i) = close {
-            self.close_tab(i);
+            self.request_close(i);
         }
     }
 
@@ -525,6 +988,10 @@ impl App {
                 ui.label(format!("Формат: {}", format_name(view.page_size(page))));
                 ui.separator();
                 ui.label(format!("Розмір: {}", size_text(tab.file_size)));
+                if tab.is_dirty() {
+                    ui.separator();
+                    ui.label("Змінено, не збережено");
+                }
                 ui.separator();
             }
             ui.label(format!("IPC: {}", self.docs.ipc_status()));
@@ -538,12 +1005,18 @@ impl App {
     fn settings_window(&mut self, ctx: &egui::Context) {
         let mut open = self.show_settings;
         let mut mode = self.settings.window_mode;
+        let mut drop_mode = self.settings.drop_mode;
         let (mut save_key, mut delete_key) = (false, false);
-        egui::Window::new("Налаштування").open(&mut open).collapsible(false).resizable(false).anchor(egui::Align2::RIGHT_TOP, [-16.0, 60.0]).show(ctx, |ui| {
+        let window = egui::Window::new("Налаштування").open(&mut open).collapsible(false).resizable(false).anchor(egui::Align2::RIGHT_TOP, [-16.0, 60.0]).show(ctx, |ui| {
             ui.label(RichText::new("Як відкривати документи").strong());
             ui.radio_value(&mut mode, WindowMode::Tabs, "Вкладки в одному вікні");
             ui.radio_value(&mut mode, WindowMode::SeparateWindows, "Окреме вікно для кожного документа");
             ui.label(RichText::new("Діє для документів, відкритих після зміни.").weak());
+            ui.separator();
+            ui.label(RichText::new("Файли, перетягнуті на відкритий документ").strong());
+            ui.radio_value(&mut drop_mode, DropMode::Ask, "Питати щоразу");
+            ui.radio_value(&mut drop_mode, DropMode::Append, "Додавати в кінець документа");
+            ui.radio_value(&mut drop_mode, DropMode::Open, "Відкривати як нові документи");
             ui.separator();
             ui.label(RichText::new("ШІ-OCR рукописного тексту (Gemini)").strong());
             ui.label(if self.has_gemini_key { "Ключ API збережено." } else { "Ключ API не додано." });
@@ -559,7 +1032,19 @@ impl App {
             ui.label(format!("Канал IPC: \\\\.\\pipe\\{}", self.settings.pipe_name));
             ui.label(RichText::new(format!("{} {}", branding::APP_NAME, branding::VERSION)).weak());
         });
-        self.show_settings = open;
+        // Клацання повз вікно закриває його. Кнопка «Налаштування» сама перемикає стан.
+        let pressed = ctx.input(|i| i.pointer.any_pressed().then(|| i.pointer.interact_pos()).flatten());
+        let outside = window.zip(pressed).is_some_and(|(w, p)| {
+            !w.response.rect.contains(p) && !self.settings_button.contains(p)
+        });
+        let escape = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+        self.show_settings = open && !outside && !escape;
+        if drop_mode != self.settings.drop_mode {
+            self.settings.drop_mode = drop_mode;
+            if let Err(e) = Settings::update(|s| s.drop_mode = drop_mode) {
+                self.notice = Some(format!("Не вдалося зберегти налаштування: {e}"));
+            }
+        }
         if save_key || delete_key {
             let key = if save_key { std::mem::take(&mut self.gemini_input) } else { String::new() };
             if let Err(e) = config::save_gemini_key(&key) {
@@ -577,13 +1062,14 @@ impl App {
 
     fn content(&mut self, ui: &mut Ui, wanted: &mut Vec<RenderRequest>) {
         let Some(tab) = self.tabs.get_mut(self.active) else {
-            ui.centered_and_justified(|ui| ui.label("Перетягніть сюди PDF або натисніть Ctrl+O"));
+            ui.centered_and_justified(|ui| ui.label("Перетягніть сюди PDF, Word чи зображення або натисніть Ctrl+O"));
             return;
         };
         let mut close = false;
         match &mut tab.state {
-            TabState::Loading => {
-                ui.centered_and_justified(|ui| ui.label("Відкриття..."));
+            TabState::Loading { converting } => {
+                let text = if *converting { "Перетворення на PDF..." } else { "Відкриття..." };
+                ui.centered_and_justified(|ui| ui.label(text));
             }
             TabState::Failed(text) => {
                 ui.vertical_centered(|ui| {
@@ -613,7 +1099,7 @@ impl App {
                 });
                 if submit {
                     self.docs.retry_with_password(&tab.id, std::mem::take(input));
-                    tab.state = TabState::Loading;
+                    tab.state = TabState::Loading { converting: false };
                 }
             }
             TabState::Open(view) => {
@@ -621,7 +1107,7 @@ impl App {
             }
         }
         if close {
-            self.close_tab(self.active);
+            self.request_close(self.active);
         }
     }
 
@@ -632,7 +1118,7 @@ impl App {
             .enumerate()
             .filter(|(i, t)| !t.ready_sent && (include_active || *i != self.active))
             .filter_map(|(_, t)| match &t.state {
-                TabState::Open(view) => Some(viewer::background_request(&t.id, view.page_size(0))),
+                TabState::Open(view) => Some(viewer::background_request(&t.id, view)),
                 _ => None,
             })
             .collect()
@@ -642,7 +1128,10 @@ impl App {
         let title = self
             .tabs
             .get(self.active)
-            .map_or_else(|| branding::APP_NAME.into(), |t| format!("{} - {}", t.title(), branding::APP_NAME));
+            .map_or_else(|| branding::APP_NAME.into(), |t| {
+                let mark = if t.is_dirty() { "* " } else { "" };
+                format!("{mark}{} - {}", t.title(), branding::APP_NAME)
+            });
         if title != self.window_title {
             ctx.send_viewport_cmd(ViewportCommand::Title(title.clone()));
             self.window_title = title;
@@ -659,6 +1148,7 @@ impl eframe::App for App {
             self.mark_ready(&id, true);
         }
         self.process_messages(ctx);
+        self.guard_window(ctx);
         // Для згорнутого вікна ui() не викликається.
         if self.docs.is_minimized() {
             let wanted = self.background_requests(true);
@@ -671,10 +1161,22 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.cache.begin_frame();
-        self.shortcuts(&ctx, frame);
+        self.thumb_cache.begin_frame();
+        // Поки на екрані питання чи налаштування, клавіші належать їм.
+        if self.prompt.is_none() && !self.show_settings {
+            self.shortcuts(&ctx, frame);
+        }
         let dropped: Vec<PathBuf> =
             ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_owned()).collect());
-        self.open_paths(dropped);
+        // Під час перетягування з Провідника Windows не надсилає рухів миші, тож питаємо самі.
+        let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        let files_at = (hovering || !dropped.is_empty())
+            .then(|| self.docs.cursor_position())
+            .flatten()
+            .map(|[x, y]| egui::pos2(x, y) / ctx.pixels_per_point());
+        if hovering {
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        }
         ctx.input(|i| {
             let v = i.viewport();
             self.geometry.maximized = v.maximized.unwrap_or(false);
@@ -689,16 +1191,27 @@ impl eframe::App for App {
         }
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
         let background = if ui.visuals().dark_mode { Color32::from_gray(38) } else { Color32::from_gray(200) };
-        let mut wanted = Vec::new();
+        let (mut wanted, mut thumbs) = (Vec::new(), Vec::new());
+        let before = ui.available_rect_before_wrap();
+        let actions = self.thumbnails(ui, files_at, &mut thumbs);
+        let after = ui.available_rect_before_wrap();
+        self.thumbs_area = egui::Rect::from_min_max(before.min, egui::pos2(after.min.x, before.max.y));
         egui::CentralPanel::no_frame()
             .frame(egui::Frame::new().fill(background))
             .show(ui, |ui| {
                 self.docs.set_viewport(ui.available_size().into(), ctx.pixels_per_point());
                 self.content(ui, &mut wanted);
             });
+        // Спершу сторінка, яку читають, потім мініатюри.
+        wanted.append(&mut thumbs);
+        for action in actions {
+            self.page_action(&ctx, frame, action);
+        }
+        self.drop_files(&ctx, dropped);
         if self.show_settings {
             self.settings_window(&ctx);
         }
+        self.show_prompt(&ctx, frame);
 
         self.view_actions(&ctx);
         self.show_toast(&ctx);
@@ -706,6 +1219,7 @@ impl eframe::App for App {
         wanted.extend(self.background_requests(false));
         self.docs.set_wanted(wanted);
         self.cache.end_frame();
+        self.thumb_cache.end_frame();
         self.update_title(&ctx);
         if self.tabs.iter().any(|t| t.painted && !t.ready_sent) {
             ctx.request_repaint();
@@ -722,10 +1236,30 @@ impl eframe::App for App {
 fn unsupported_text(kind: FileKind) -> &'static str {
     match kind {
         FileKind::Cms | FileKind::Asic => "Це файл з електронним підписом (КЕП). Перевірка КЕП ще не реалізована.",
-        FileKind::Docx | FileKind::LegacyWord => "Це документ Microsoft Word. Його конвертація ще не реалізована.",
-        FileKind::Image => "Це зображення. Його конвертація в PDF ще не реалізована.",
-        FileKind::Pdf | FileKind::Unknown => "Файл не схожий на PDF.",
+        _ => "Непідтримуваний тип файлу.",
     }
+}
+
+fn stem(path: &Path) -> String {
+    path.file_stem().unwrap_or_default().to_string_lossy().into_owned()
+}
+
+fn pick_files(frame: &eframe::Frame, title: &str) -> Vec<PathBuf> {
+    rfd::FileDialog::new()
+        .set_parent(frame)
+        .set_title(title)
+        .add_filter(
+            "Документи",
+            &["pdf", "docx", "doc", "rtf", "jpg", "jpeg", "png", "bmp", "webp", "tif", "tiff"],
+        )
+        .add_filter("Усі файли", &["*"])
+        .pick_files()
+        .unwrap_or_default()
+}
+
+fn pick_target(frame: &eframe::Frame, title: &str, near: &Path, name: &str) -> Option<PathBuf> {
+    let dialog = rfd::FileDialog::new().set_parent(frame).set_title(title).add_filter("PDF", &["pdf"]).set_file_name(name);
+    near.parent().map_or(dialog.clone(), |dir| dialog.set_directory(dir)).save_file()
 }
 
 fn format_name(size: [f32; 2]) -> String {
@@ -755,12 +1289,16 @@ fn size_text(bytes: u64) -> String {
 /// Системний шрифт Windows: звичний вигляд і повна кирилиця.
 fn setup_style(ctx: &egui::Context) {
     let fonts_dir = std::env::var_os("WINDIR").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from).join("Fonts");
-    if let Ok(bytes) = std::fs::read(Path::new(&fonts_dir).join("segoeui.ttf")) {
-        let mut fonts = egui::FontDefinitions::default();
-        fonts.font_data.insert("segoe".into(), Arc::new(egui::FontData::from_owned(bytes)));
-        fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0, "segoe".into());
-        ctx.set_fonts(fonts);
+    let mut fonts = egui::FontDefinitions::default();
+    // Другий шрифт потрібен лише для значків на кнопках.
+    for (place, name, file) in [(0, "segoe", "segoeui.ttf"), (1, "symbols", "seguisym.ttf")] {
+        if let Ok(bytes) = std::fs::read(fonts_dir.join(file)) {
+            fonts.font_data.insert(name.into(), Arc::new(egui::FontData::from_owned(bytes)));
+            let family = fonts.families.entry(egui::FontFamily::Proportional).or_default();
+            family.insert(place.min(family.len()), name.into());
+        }
     }
+    ctx.set_fonts(fonts);
     // Ctrl+C належить виділенню в документі, а не написам інтерфейсу.
     ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
     // Ctrl+/- змінює масштаб документа, а не інтерфейсу.

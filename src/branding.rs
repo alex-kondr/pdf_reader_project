@@ -1,8 +1,14 @@
 //! Єдине місце для назви, версії та всіх ідентифікаторів застосунку.
 
 pub const APP_NAME: &str = "PDF Workstation";
+/// Підпис під назвою.
+pub const TAGLINE: &str = "Робоче місце для документів: перегляд, сканування, штампи, КЕП, друк";
 pub const APP_DATA_DIR: &str = "PdfWorkstation";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Іконка вікна; значок самого файлу - `assets/icon.ico` у `build.rs`.
+pub const ICON: &[u8] = include_bytes!("../assets/icon.png");
+/// Публічний репозиторій із релізами: звідси береться оновлення.
+pub const REPO: &str = "alex-kondr/pdf_reader_project";
 /// Ім'я каналу без префікса `\\.\pipe\`. Можна змінити в settings.json.
 pub const DEFAULT_PIPE_NAME: &str = "PdfWorkstationIPC";
 /// Змінна середовища, що перевизначає директорію даних (для тестів).

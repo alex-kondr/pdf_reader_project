@@ -48,10 +48,15 @@ impl Env {
     }
 
     fn launch(&mut self, args: &[&Path]) -> u32 {
-        let child = Command::new(env!("CARGO_BIN_EXE_pdf_workstation"))
-            .args(args)
+        self.launch_with(Command::new(env!("CARGO_BIN_EXE_pdf_workstation")).args(args))
+    }
+
+    fn launch_with(&mut self, command: &mut Command) -> u32 {
+        let child = command
             .env("PDF_WORKSTATION_USER_DIR", &self.dir)
             .env("PDF_WORKSTATION_PRINT_FILE", self.dir.join("print.pdf"))
+            // Справжнього модуля сканування тести не чіпають.
+            .env("PDF_WORKSTATION_NAPS2", self.dir.join("module.cmd"))
             .spawn()
             .unwrap();
         self.children.push(child);
@@ -488,6 +493,84 @@ impl Env {
     }
 }
 
+const F9: u16 = 0x78;
+
+/// Замінник модуля сканування: три аркуші, середній порожній.
+fn prepare_scanner(env: &Env, place: &str) {
+    for (i, text) in [true, false, true].into_iter().enumerate() {
+        let (w, h) = (413usize, 585usize);
+        let mut pixels = vec![240; w * h];
+        for row in (60..if text { 400 } else { 0 }).step_by(20) {
+            for x in (60..350).step_by(6) {
+                (row..row + 8).for_each(|y| pixels[y * w + x..][..2].fill(20));
+            }
+        }
+        let file = fs::File::create(env.dir.join(format!("0000{}.jpg", i + 1))).unwrap();
+        let mut encoder = jpeg_encoder::Encoder::new(file, 90);
+        encoder.set_density(jpeg_encoder::Density::Inch { x: 50, y: 50 });
+        encoder.encode(&pixels, w as u16, h as u16, jpeg_encoder::ColorType::Luma).unwrap();
+    }
+    let script = "@echo off\r\nset \"me=%~dp0\"\r\n:next\r\nif \"%~1\"==\"--output\" goto go\r\nshift\r\ngoto next\r\n:go\r\n\
+        echo Starting scan 1 of 1...\r\ncopy \"%me%0000*.jpg\" \"%~dp2\" >nul\r\necho Scanned page 3.\r\n";
+    fs::write(env.dir.join("module.cmd"), script).unwrap();
+    let settings = env.dir.join("settings.json");
+    let mut all: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+    all["scan"] = json!({"profiles": [{"name": "Тест", "device": "Сканер", "skip_blank": true, "place": place}]});
+    fs::write(&settings, all.to_string()).unwrap();
+}
+
+#[test]
+fn scanned_pages_are_added_to_the_document() {
+    let mut env = Env::new("scan", "Tabs");
+    prepare_scanner(&env, "End");
+    let letter = env.pdf("Лист.pdf", 2, [595, 842]);
+    let before = fs::read(&letter).unwrap();
+    env.launch(&[&letter]);
+    let mut client = env.client();
+    let ready = client.event("DOCUMENT_READY", &letter);
+    press(ready["hwnd"].as_i64().unwrap() as isize, F9);
+    let start = Instant::now();
+    loop {
+        let list = client.send(json!({"cmd": "GET_OPEN_DOCUMENTS"}));
+        let document = &list["documents"][0];
+        if document["is_dirty"] == true {
+            // Порожній аркуш пропущено.
+            assert_eq!(document["pages"], 4);
+            break;
+        }
+        assert!(start.elapsed() < TIMEOUT, "{list}");
+        thread::sleep(Duration::from_millis(30));
+    }
+    // До збереження файл не змінюється.
+    assert_eq!(fs::read(&letter).unwrap(), before);
+}
+
+#[test]
+fn scan_can_become_a_new_document() {
+    let mut env = Env::new("scan-new", "Tabs");
+    prepare_scanner(&env, "NewDocument");
+    let letter = env.pdf("Лист.pdf", 2, [595, 842]);
+    env.launch(&[&letter]);
+    let mut client = env.client();
+    let ready = client.event("DOCUMENT_READY", &letter);
+    press(ready["hwnd"].as_i64().unwrap() as isize, F9);
+    let start = Instant::now();
+    let list = loop {
+        let list = client.send(json!({"cmd": "GET_OPEN_DOCUMENTS"}));
+        if list["documents"].as_array().unwrap().len() == 2 && list["documents"][1]["pages"] == 2 {
+            break list;
+        }
+        assert!(start.elapsed() < TIMEOUT, "{list}");
+        thread::sleep(Duration::from_millis(30));
+    };
+    let (old, new) = (&list["documents"][0], &list["documents"][1]);
+    assert_eq!((&old["pages"], &old["is_dirty"], &new["is_dirty"]), (&json!(2), &json!(false), &json!(true)));
+    // Файлу ще немає: де його створити, вирішить користувач.
+    let path = PathBuf::from(new["path"].as_str().unwrap());
+    assert!(path.file_name().unwrap().to_string_lossy().starts_with("Скан ") && !path.exists());
+    assert_eq!(client.event("DOCUMENT_READY", &path)["pages"], 2);
+}
+
 #[test]
 fn signed_files_open_with_a_report_page() {
     if !has_kep_library() {
@@ -563,6 +646,119 @@ fn signed_file_is_saved_alongside_if_asked() {
     close_window(&ready["hwnd"]);
     assert_eq!(client.event("DOCUMENT_CLOSED", &letter)["final_path"], json!(letter));
     assert_eq!(fs::read(&saved).unwrap(), text);
+}
+
+/// Реліз на локальному сервері замість GitHub. Повертає адресу.
+fn serve_release(version: &str, archive: Vec<u8>, sum: &str) -> String {
+    use std::io::{Read, Write};
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", server.local_addr().unwrap());
+    let name = format!("pdf_workstation-v{version}-windows-x64.zip");
+    let asset = |name: &str| json!({"name": name, "browser_download_url": format!("{base}/{name}")});
+    let release = json!({"tag_name": format!("v{version}"), "body": "Нове", "assets": [asset(&name), asset("SHA256SUMS.txt")]});
+    let sums = format!("{sum}  {name}\n");
+    thread::spawn(move || {
+        for stream in server.incoming() {
+            let mut stream = stream.unwrap();
+            let mut request = [0; 4096];
+            let n = stream.read(&mut request).unwrap_or(0);
+            let path = String::from_utf8_lossy(&request[..n]).split(' ').nth(1).unwrap_or_default().to_owned();
+            let body = match path.as_str() {
+                "/latest" => release.to_string().into_bytes(),
+                "/SHA256SUMS.txt" => sums.clone().into_bytes(),
+                _ => archive.clone(),
+            };
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            let _ = stream.write_all(&body);
+        }
+    });
+    base
+}
+
+/// Копія програми, яку можна оновлювати, і архів «нової версії» з контрольною сумою.
+fn prepare_update(env: &Env) -> (PathBuf, Vec<u8>, String) {
+    use sha2::{Digest, Sha256};
+    use std::io::{Cursor, Write};
+    let built = Path::new(env!("CARGO_BIN_EXE_pdf_workstation"));
+    let program = env.dir.join("program");
+    fs::create_dir(&program).unwrap();
+    for name in ["pdf_workstation.exe", "pdfium.dll"] {
+        fs::copy(built.with_file_name(name), program.join(name)).unwrap();
+    }
+    fs::write(program.join("notes.txt"), "old").unwrap();
+    let mut exe = fs::read(built).unwrap();
+    exe.extend(b"new version");
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    for (name, bytes) in [("pdf_workstation.exe", &exe[..]), ("notes.txt", b"new"), ("licenses/a.txt", b"text")] {
+        zip.start_file(name, options).unwrap();
+        zip.write_all(bytes).unwrap();
+    }
+    let archive = zip.finish().unwrap().into_inner();
+    let sum = Sha256::digest(&archive).iter().map(|b| format!("{b:02x}")).collect();
+    (program, archive, sum)
+}
+
+fn wait_until(what: &str, done: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !done() {
+        assert!(start.elapsed() < TIMEOUT, "не дочекалися: {what}");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn update_is_installed_when_the_window_closes() {
+    let mut env = Env::new("update", "Tabs");
+    let files = [env.pdf("перший.pdf", 3, [595, 842]), env.pdf("другий.pdf", 3, [595, 842])];
+    let (program, archive, sum) = prepare_update(&env);
+    let url = serve_release("99.0.0", archive, &sum);
+    let exe = program.join("pdf_workstation.exe");
+    let old = fs::metadata(&exe).unwrap().len();
+
+    let pid = env.launch_with(Command::new(&exe).arg(&files[0]).env("PDF_WORKSTATION_UPDATE_URL", url));
+    let mut client = env.client();
+    let ready = client.event("DOCUMENT_READY", &files[0]);
+    let staged = env.dir.join("updates/ready/ready.json");
+    wait_until("завантаження", || staged.exists());
+    // До закриття вікна програму не чіпаємо.
+    assert_eq!(fs::metadata(&exe).unwrap().len(), old);
+    close_window(&ready["hwnd"]);
+    client.event("DOCUMENT_CLOSED", &files[0]);
+    env.wait_exit(pid);
+    assert_eq!(fs::metadata(&exe).unwrap().len(), old + 11);
+    assert_eq!(fs::read_to_string(program.join("notes.txt")).unwrap(), "new");
+    assert_eq!(fs::read_to_string(program.join("licenses/a.txt")).unwrap(), "text");
+    assert!(!staged.exists());
+
+    // Нова версія повертає документи, пропускає ті, яких немає, і прибирає старі файли.
+    let gone = env.dir.join("незбережений скан.pdf");
+    let session = json!({"documents": [[files[0], 2], [gone, 0], [files[1], 1]], "active": 0});
+    fs::write(env.dir.join("restore_session.json"), session.to_string()).unwrap();
+    let pid = env.launch_with(Command::new(&exe).arg("--restored-after-update"));
+    let mut client = env.client();
+    assert_eq!(client.event("DOCUMENT_READY", &files[0])["pid"], pid);
+    let docs = client.send(json!({"cmd": "GET_OPEN_DOCUMENTS"}));
+    assert_eq!(docs["documents"].as_array().unwrap().len(), 2);
+    wait_until("прибирання", || !program.join("pdf_workstation.exe.update-old").exists() && !env.dir.join("updates/applied").exists());
+    assert!(!program.join("notes.txt.update-old").exists() && !env.dir.join("restore_session.json").exists());
+}
+
+#[test]
+fn damaged_update_is_ignored() {
+    let mut env = Env::new("badupdate", "Tabs");
+    let (program, archive, _) = prepare_update(&env);
+    let url = serve_release("99.0.0", archive, &"0".repeat(64));
+    let exe = program.join("pdf_workstation.exe");
+    let old = fs::metadata(&exe).unwrap().len();
+    let pid = env.launch_with(Command::new(&exe).env("PDF_WORKSTATION_UPDATE_URL", url));
+    let updates = env.dir.join("updates");
+    wait_until("завантаження", || updates.join("staging").exists());
+    wait_until("відмови", || !updates.join("staging").exists());
+    assert!(!updates.join("ready").exists());
+    close_window(&json!(window_of(pid).unwrap()));
+    env.wait_exit(pid);
+    assert_eq!(fs::metadata(&exe).unwrap().len(), old);
 }
 
 fn close_window(hwnd: &Value) {

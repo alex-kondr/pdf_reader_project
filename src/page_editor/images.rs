@@ -4,7 +4,7 @@ use flate2::{Compression, write::ZlibEncoder};
 use std::{
     fs::File,
     io::{self, BufWriter, Write},
-    path::Path,
+    path::{Path, PathBuf},
 };
 use windows::{
     Win32::{
@@ -50,19 +50,67 @@ pub fn to_pdf(source: &Path, output: &Path) -> Result<(), String> {
         for i in 0..count {
             let frame = decoder.GetFrame(i).map_err(decode)?;
             let original = if jpeg { std::fs::read(source).ok() } else { None };
-            let embedded = original.and_then(|data| {
-                let (width, height, color_space) = jpeg_info(&data)?;
-                Some(Picture { width, height, orientation: 1, color_space, bits: 8, filter: "DCTDecode", data })
-            });
-            let mut picture = match embedded {
+            let mut picture = match original.and_then(embedded) {
                 Some(p) => p,
                 None => pixels(&frame).map_err(decode)?,
             };
             picture.orientation = orientation(&frame, jpeg);
-            pdf.page(&picture).map_err(|e| e.to_string())?;
+            pdf.page(&picture, place(picture.width, picture.height, picture.orientation)).map_err(|e| e.to_string())?;
         }
         pdf.finish().map_err(|e| e.to_string())
     }
+}
+
+/// JPEG, який можна вкласти без перекодування.
+fn embedded(data: Vec<u8>) -> Option<Picture> {
+    let (width, height, color_space) = jpeg_info(&data)?;
+    Some(Picture { width, height, orientation: 1, color_space, bits: 8, filter: "DCTDecode", data })
+}
+
+/// Складає скани в один PDF. Розмір аркуша - справжній, за роздільністю скану.
+/// `look` отримує номер сторінки, її сірі точки, ширину рядка й роздільність.
+pub fn scans_to_pdf(
+    files: &[PathBuf],
+    output: &Path,
+    dpi: f32,
+    mut look: impl FnMut(usize, &[u8], usize, f32),
+) -> Result<(), String> {
+    let decode = |e: windows::core::Error| e.message().trim().to_owned();
+    let mut pdf = File::create_new(output).and_then(Writer::new).map_err(|e| e.to_string())?;
+    // SAFETY: COM потоку ініціалізовано, усі об'єкти живуть у межах функції.
+    unsafe {
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).map_err(decode)?;
+        for (i, file) in files.iter().enumerate() {
+            let name = HSTRING::from(file.as_os_str());
+            let decoder = factory
+                .CreateDecoderFromFilename(&name, None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)
+                .map_err(decode)?;
+            let frame = decoder.GetFrame(0).map_err(decode)?;
+            let jpeg = decoder.GetContainerFormat().map_err(decode)? == GUID_ContainerFormatJpeg;
+            let picture = match if jpeg { std::fs::read(file).ok() } else { None }.and_then(embedded) {
+                Some(p) => p,
+                None => pixels(&frame).map_err(decode)?,
+            };
+            let (mut dx, mut dy) = (0.0, 0.0);
+            let _ = frame.GetResolution(&mut dx, &mut dy);
+            let real = scan_dpi(picture.width, dx as f32, dpi);
+            let mut gray = vec![0; picture.width as usize * picture.height as usize];
+            WICConvertBitmapSource(&GUID_WICPixelFormat8bppGray, &frame)
+                .and_then(|g| g.CopyPixels(std::ptr::null(), picture.width, &mut gray))
+                .map_err(decode)?;
+            look(i, &gray, picture.width as usize, real);
+            let page = [picture.width, picture.height].map(|v| v as f32 * 72.0 / real);
+            pdf.page(&picture, (page, [page[0], 0.0, 0.0, page[1], 0.0, 0.0])).map_err(|e| e.to_string())?;
+        }
+    }
+    pdf.finish().map_err(|e| e.to_string())
+}
+
+/// Роздільність із файлу, якщо з нею аркуш має правдоподібну ширину; інакше та, яку замовляли.
+fn scan_dpi(width: u32, stated: f32, asked: f32) -> f32 {
+    let inches = width as f32 / stated;
+    if (1.0..13.0).contains(&inches) { stated } else { asked }
 }
 
 /// SAFETY: `frame` має бути дійсним об'єктом WIC.
@@ -207,9 +255,8 @@ impl Writer {
         self.write(b"endobj\n")
     }
 
-    fn page(&mut self, p: &Picture) -> io::Result<()> {
+    fn page(&mut self, p: &Picture, ([w, h], matrix): ([f32; 2], [f32; 6])) -> io::Result<()> {
         let page = self.offsets.len();
-        let ([w, h], matrix) = place(p.width, p.height, p.orientation);
         self.object(
             page,
             &format!(

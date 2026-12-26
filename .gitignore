@@ -30,3 +30,6 @@ logs/
 Thumbs.db
 Desktop.ini
 .DS_Store
+
+# Packaged releases (scripts/package.ps1)
+/dist/

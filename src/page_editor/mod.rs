@@ -1,7 +1,7 @@
 //! Бічна панель мініатюр: вибір, перетягування, поворот і видалення сторінок.
 
 pub mod converters;
-mod images;
+pub mod images;
 mod word;
 
 use crate::{

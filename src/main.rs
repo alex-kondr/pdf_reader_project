@@ -3,9 +3,12 @@
 mod a6_interceptor;
 mod app;
 mod branding;
+mod com;
 mod compressor;
 mod config;
 mod documents;
+mod download;
+mod file_types;
 mod ipc_server;
 mod kep_crypto;
 mod ocr_lasso;
@@ -13,9 +16,11 @@ mod page_editor;
 mod pdf_engine;
 mod pdf_writer;
 mod printing;
+mod scanner;
 mod selection;
 mod stamps;
 mod text_clean;
+mod updater;
 mod viewer;
 mod win_pipe;
 
@@ -117,8 +122,14 @@ fn install_panic_log() {
 
 fn main() {
     install_panic_log();
+    let own: Vec<_> = std::env::args_os().skip(1).collect();
+    if own.first().is_some_and(|a| a == scanner::wia::FLAG) {
+        return scanner::wia::work(&own[1..]);
+    }
+    let presence = updater::Presence::announce();
     let settings = Settings::load();
-    let mut args: Vec<_> = std::env::args_os().skip(1).collect();
+    let mut args = own;
+    let restored = args.extract_if(.., |a| a == updater::RESTORED_FLAG).count() > 0;
     let internal = args.extract_if(.., |a| a == documents::OPEN_FLAG).count() > 0;
     let mut paths: Vec<PathBuf> =
         args.into_iter().map(|p| std::path::absolute(&p).unwrap_or_else(|_| p.into())).collect();
@@ -130,8 +141,10 @@ fn main() {
         return;
     }
 
+    let session = if restored { updater::Session::take() } else { Default::default() };
     let lock = match settings.window_mode {
-        WindowMode::Tabs => match single_instance(&settings.pipe_name, &paths) {
+        // Якщо інший екземпляр устиг запуститися раніше, документи сеансу відкриє він.
+        WindowMode::Tabs => match single_instance(&settings.pipe_name, &[&paths[..], &session.paths()].concat()) {
             Startup::Forwarded => return,
             Startup::Run(lock) => lock,
         },
@@ -148,11 +161,15 @@ fn main() {
     for path in &paths {
         docs.open(path);
     }
+    let restored = app::Restored::open(&docs, session);
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(branding::APP_NAME)
         .with_min_inner_size([480.0, 320.0])
         .with_maximized(settings.window.maximized);
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(branding::ICON) {
+        viewport = viewport.with_icon(icon);
+    }
     let mut size = [settings.window.width, settings.window.height];
     if let Some(area) = work_area() {
         // Окремі вікна не мають точно перекривати одне одного.
@@ -174,7 +191,7 @@ fn main() {
             {
                 docs.attach_window(cc.egui_ctx.clone(), h.hwnd.get());
             }
-            Ok(Box::new(app::App::new(&cc.egui_ctx, docs, messages, settings)))
+            Ok(Box::new(app::App::new(&cc.egui_ctx, docs, messages, settings, presence, restored)))
         }),
     );
     if let Err(e) = result {

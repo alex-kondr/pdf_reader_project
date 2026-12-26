@@ -138,6 +138,45 @@ impl PageModel {
         }
     }
 
+    /// Документ, якого ще немає на диску: закрити його без запитання не можна.
+    pub fn mark_unsaved(&mut self) {
+        self.saved = Arc::new([]);
+    }
+
+    /// Вставляє скан без порожніх сторінок. Пропущені лишаються в джерелі: їх поверне `restore`.
+    pub fn insert_scan(&mut self, at: usize, source: u32, sizes: Arc<[PageSize]>, blank: &BTreeSet<usize>) -> Range<usize> {
+        let at = at.min(self.pages.len());
+        let new: Vec<Page> = (0..sizes.len())
+            .filter(|i| !blank.contains(i))
+            .map(|i| Page { source, index: i as u32, turn: 0 })
+            .collect();
+        self.sizes.insert(source, sizes);
+        let range = at..at + new.len();
+        self.commit([&self.pages[..at], &new, &self.pages[at..]].concat());
+        range
+    }
+
+    /// Повертає пропущені сторінки скану на їхні місця: за попереднім аркушем того самого джерела.
+    /// Якщо жодного з них немає, сторінки стають перед `fallback`.
+    pub fn restore(&mut self, source: u32, blank: &BTreeSet<usize>, fallback: usize) -> bool {
+        let Some(count) = self.sizes.get(&source).map(|s| s.len()) else { return false };
+        let mut pages = self.pages.to_vec();
+        for i in blank.iter().copied().filter(|i| *i < count) {
+            let page = Page { source, index: i as u32, turn: 0 };
+            if pages.iter().any(|p| p.is_same_sheet(&page)) {
+                continue;
+            }
+            let own = |p: &Page, wanted: &dyn Fn(u32) -> bool| p.source == source && wanted(p.index);
+            let before = (0..i as u32).rev().find_map(|n| pages.iter().position(|p| own(p, &|v| v == n)));
+            let after = || (i as u32 + 1..count as u32).find_map(|n| pages.iter().position(|p| own(p, &|v| v == n)));
+            let at = before.map(|b| b + 1).or_else(after).unwrap_or(fallback.min(pages.len()));
+            pages.insert(at, page);
+        }
+        let changed = pages[..] != self.pages[..];
+        self.commit(pages);
+        changed
+    }
+
     /// Вставляє всі сторінки файлів однією операцією. Повертає їхні місця.
     pub fn insert(&mut self, at: usize, sources: Vec<(u32, Arc<[PageSize]>)>) -> Range<usize> {
         let at = at.min(self.pages.len());
@@ -160,6 +199,28 @@ mod tests {
 
     fn order(m: &PageModel) -> Vec<(u32, u32, u8)> {
         m.pages().iter().map(|p| (p.source, p.index, p.turn)).collect()
+    }
+
+    #[test]
+    fn skipped_scan_pages_return_to_their_places() {
+        let mut m = PageModel::new(Arc::new([A4; 2]));
+        let blank = BTreeSet::from([0, 3, 5]);
+        assert_eq!(m.insert_scan(9, 4, Arc::new([A4; 6]), &blank), 2..5);
+        let indexes = |m: &PageModel| m.pages().iter().filter(|p| p.source == 4).map(|p| p.index).collect::<Vec<_>>();
+        assert_eq!(indexes(&m), [1, 2, 4]);
+        assert!(m.restore(4, &blank, 0));
+        assert_eq!(indexes(&m), [0, 1, 2, 3, 4, 5]);
+        assert_eq!(m.pages()[0], Page::main(0));
+        assert!(!m.restore(4, &blank, 0) && !m.restore(9, &blank, 0));
+        assert!(m.undo() && indexes(&m) == [1, 2, 4] && m.undo() && m.pages().len() == 2);
+        // Усі сторінки порожні.
+        let all = (0..2).collect();
+        assert_eq!(m.insert_scan(1, 5, Arc::new([A4; 2]), &all), 1..1);
+        assert!(!m.is_dirty() && m.restore(5, &all, 1));
+        assert_eq!(order(&m), [(0, 0, 0), (5, 0, 0), (5, 1, 0), (0, 1, 0)]);
+        let mut fresh = PageModel::new(Arc::new([A4]));
+        fresh.mark_unsaved();
+        assert!(fresh.is_dirty());
     }
 
     #[test]

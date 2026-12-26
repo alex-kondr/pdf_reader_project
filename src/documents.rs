@@ -20,6 +20,7 @@ use crate::{
         text_layer::PageText,
     },
     printing::{self, Failure, Options, Paper, Sheet},
+    scanner::{self, Device, Driver, Profile, Scan, naps2},
     stamps::Stamping,
     viewer,
     win_pipe::BrokerLock,
@@ -94,6 +95,14 @@ pub enum UiMessage {
     /// Хід друку; `token` - з `Documents::print`.
     Printing { token: u64, done: usize, total: usize },
     Printed { token: u64, result: Result<(), Failure> },
+    /// Відповідь драйвера сканерів.
+    Scanners { driver: Driver, result: Result<Vec<Device>, String> },
+    /// Хід сканування; `token` - з `Documents::scan`.
+    Scanning { token: u64, pages: usize },
+    /// `None` - скасовано.
+    Scanned { token: u64, result: Result<Option<Scan>, String> },
+    ModuleProgress { done: u64, total: u64 },
+    ModuleInstalled(Result<(), String>),
     /// Стільки сторінок із битим шрифтом лишилися нерозпізнаними.
     Skipped { token: u64, pages: usize },
 }
@@ -147,6 +156,26 @@ struct Entry {
     kep: Option<Summary>,
     /// Завдань друку, які ще малюють сторінки: до їх кінця файл не закривається.
     printing: usize,
+}
+
+impl Entry {
+    fn new(path: &Path) -> Self {
+        Self {
+            id: format!("{:08x}", RandomState::new().hash_one((now_ms(), std::process::id())) as u32).into(),
+            path: path.into(),
+            current: path.into(),
+            converted: false,
+            dirty: false,
+            pages: Arc::new([]),
+            ready: false,
+            closing: false,
+            checking: false,
+            painted: None,
+            pending: None,
+            kep: None,
+            printing: 0,
+        }
+    }
 }
 
 pub struct Documents {
@@ -289,29 +318,12 @@ impl Documents {
                 self.notify(UiMessage::Activate(id.clone()));
                 return id;
             }
-            let id: DocId = format!("{:08x}", RandomState::new().hash_one((now_ms(), std::process::id())) as u32).into();
-            entries.push(Entry {
-                id: id.clone(),
-                path: path.clone(),
-                current: path.clone(),
-                converted: false,
-                dirty: false,
-                pages: Arc::new([]),
-                ready: false,
-                closing: false,
-                checking: beside.is_some(),
-                painted: None,
-                pending: None,
-                kep: None,
-                printing: 0,
-            });
+            let entry = Entry { checking: beside.is_some(), ..Entry::new(&path) };
+            let id = entry.id.clone();
+            entries.push(entry);
             id
         };
-        self.emit(json!({
-            "event": "DOCUMENT_OPENING", "ts": now_ms(), "pid": std::process::id(),
-            "doc_id": &*id, "path": path.to_string_lossy(),
-        }));
-        self.notify(UiMessage::Opening { id: id.clone(), path: path.clone() });
+        self.announce(&id, &path);
         if auto_pair::without_signature(&path) != path {
             self.kep.run(client::Client::warm);
         }
@@ -319,6 +331,66 @@ impl Documents {
         if let (Some(sign), Some(docs)) = (beside, self.me.get().and_then(Weak::upgrade)) {
             docs.check_beside(id.clone(), path, sign);
         }
+        id
+    }
+
+    fn announce(&self, id: &DocId, path: &Path) {
+        self.emit(json!({
+            "event": "DOCUMENT_OPENING", "ts": now_ms(), "pid": std::process::id(),
+            "doc_id": &**id, "path": path.to_string_lossy(),
+        }));
+        self.notify(UiMessage::Opening { id: id.clone(), path: path.into() });
+    }
+
+    /// Опитує драйвери сканерів, кожен окремо; результати - `UiMessage::Scanners`.
+    pub fn find_scanners(self: &Arc<Self>, drivers: Vec<Driver>) {
+        for driver in drivers {
+            let docs = self.clone();
+            std::thread::spawn(move || {
+                let result = scanner::devices(driver, &docs.shutting_down);
+                docs.notify(UiMessage::Scanners { driver, result });
+            });
+        }
+    }
+
+    /// Результат - `UiMessage::Scanned` із тим самим `token`.
+    pub fn scan(self: &Arc<Self>, profile: Profile, blank_limit: f32, token: u64, cancel: Arc<AtomicBool>) {
+        let docs = self.clone();
+        std::thread::spawn(move || {
+            let progress = |pages| docs.notify(UiMessage::Scanning { token, pages });
+            let result = scanner::scan(&profile, blank_limit, &cancel, progress);
+            docs.notify(UiMessage::Scanned { token, result });
+        });
+    }
+
+    /// Результат - `UiMessage::ModuleInstalled`.
+    pub fn install_scan_module(self: &Arc<Self>, cancel: Arc<AtomicBool>) {
+        let docs = self.clone();
+        std::thread::spawn(move || {
+            let mut shown = 0;
+            let result = naps2::install(&cancel, |done, total| {
+                // Повідомлення щомегабайта, а не на кожен пакет.
+                if done >> 20 != shown {
+                    shown = done >> 20;
+                    docs.notify(UiMessage::ModuleProgress { done, total });
+                }
+            });
+            docs.notify(UiMessage::ModuleInstalled(result));
+        });
+    }
+
+    /// Додає скан до документа; результат - `UiMessage::Attached`.
+    pub fn attach_scan(&self, id: &DocId, pdf: PathBuf, token: u64) {
+        self.engine().attach(id.clone(), token, vec![Ok(Input { path: pdf, temporary: true })]);
+    }
+
+    /// Відкриває скан як новий документ. `path` - де його запропонують зберегти: файлу там ще немає.
+    pub fn open_scan(&self, pdf: PathBuf, path: &Path) -> DocId {
+        let entry = Entry { converted: true, dirty: true, ..Entry::new(path) };
+        let id = entry.id.clone();
+        self.entries.lock().unwrap().push(entry);
+        self.announce(&id, path);
+        self.engine().open(id.clone(), Input { path: pdf, temporary: true }, None);
         id
     }
 

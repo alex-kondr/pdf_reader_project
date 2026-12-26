@@ -5,8 +5,9 @@ use crate::{
     compressor::dialog_ui::{self as shrink_ui, Dialog as ShrinkDialog},
     config::{self, DropMode, KepAutoSave, KepSettings, StampSettings, Settings, WindowGeometry, WindowMode},
     documents::{Documents, SignJob, UiMessage, is_a6, spawn_window},
+    file_types,
     kep_crypto::{
-        Summary, auto_pair, client,
+        Summary, auto_pair, client, now,
         panel::{self as sign_ui, Panel as SignPanel},
     },
     ocr_lasso::{Copied, Outcome},
@@ -22,16 +23,21 @@ use crate::{
         Catalog, Failure,
         dialog_ui::{self as print_ui, Dialog as PrintDialog},
     },
+    scanner::{
+        Place, Profile, Scan, ScanSettings,
+        panel::{self as scan_ui, Panel as ScanPanel},
+    },
     stamps::{
         Slot, Stamping,
         panel::{self as stamp_ui, Draft as StampDraft, Panel as StampPanel, Subject},
     },
+    updater::{Presence, Session, State as UpdateState, Updater},
     viewer::{self, Action, TextureCache, View, Zoom},
 };
 use kep_helper::{Failure as KepFailure, Status};
 use eframe::egui::{self, Align, Color32, Key, KeyboardShortcut, Layout, Modifiers, RichText, Ui, ViewportCommand};
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -147,6 +153,63 @@ struct Toast {
     skipped: usize,
 }
 
+/// Сканування, яке зараз триває.
+struct Scanning {
+    token: u64,
+    cancel: Arc<AtomicBool>,
+    name: String,
+    pages: usize,
+    /// Документ і аркуш, після якого стануть сторінки; без аркуша - в кінець.
+    target: Option<(DocId, Option<Page>)>,
+}
+
+/// Скан, який рушій зараз під'єднує до документа.
+struct NewScan {
+    /// 0 - скан відкривається як новий документ.
+    token: u64,
+    id: DocId,
+    after: Option<Page>,
+    blank: BTreeSet<usize>,
+    error: Option<String>,
+}
+
+/// Підсумок сканування над документом.
+struct ScanNote {
+    id: DocId,
+    source: u32,
+    added: usize,
+    /// Пропущені порожні сторінки, які ще можна повернути.
+    blank: BTreeSet<usize>,
+    /// Місце для них, якщо інших сторінок скану немає.
+    at: usize,
+    error: Option<String>,
+}
+
+/// Документи, які повертаються після оновлення.
+#[derive(Default)]
+pub struct Restored {
+    /// Документ і сторінка, на якій його лишили.
+    pages: HashMap<DocId, usize>,
+    active: Option<DocId>,
+    error: Option<String>,
+}
+
+impl Restored {
+    pub fn open(docs: &Documents, session: Session) -> Self {
+        let mut restored = Self { error: session.error, ..Self::default() };
+        for (i, (path, page)) in session.documents.into_iter().enumerate() {
+            // Незбережений скан чи перенесений файл уже не відкрити.
+            if path.is_file() {
+                let id = docs.open(&path);
+                restored.active.take_if(|_| i == session.active);
+                restored.active.get_or_insert(id.clone());
+                restored.pages.insert(id, page);
+            }
+        }
+        restored
+    }
+}
+
 pub struct App {
     docs: Arc<Documents>,
     messages: Receiver<UiMessage>,
@@ -179,6 +242,16 @@ pub struct App {
     stamps: StampPanel,
     signer: SignPanel,
     updating_authorities: bool,
+    scanners: ScanPanel,
+    scanning: Option<Scanning>,
+    new_scan: Option<NewScan>,
+    scan_note: Option<ScanNote>,
+    updater: Updater,
+    restored: Restored,
+    /// Після закриття вікна запустити нову версію.
+    restart: bool,
+    /// Програма є в списку «Відкрити за допомогою».
+    registered: bool,
 }
 
 const THUMB_CACHE_MB: usize = 48;
@@ -188,8 +261,16 @@ const fn ctrl(key: Key) -> KeyboardShortcut {
 }
 
 impl App {
-    pub fn new(ctx: &egui::Context, docs: Arc<Documents>, messages: Receiver<UiMessage>, settings: Settings) -> Self {
+    pub fn new(
+        ctx: &egui::Context,
+        docs: Arc<Documents>,
+        messages: Receiver<UiMessage>,
+        settings: Settings,
+        presence: Presence,
+        mut restored: Restored,
+    ) -> Self {
         setup_style(ctx);
+        let repaint = ctx.clone();
         Self {
             docs,
             messages,
@@ -199,6 +280,15 @@ impl App {
             stamps: StampPanel::new(&settings.stamps),
             signer: SignPanel::new(),
             updating_authorities: false,
+            scanners: ScanPanel::default(),
+            scanning: None,
+            new_scan: None,
+            scan_note: None,
+            updater: Updater::start(presence, move || repaint.request_repaint()),
+            notice: restored.error.take().map(|e| format!("Оновлення не встановлено: {e}.")),
+            restored,
+            restart: false,
+            registered: false,
             settings,
             tabs: Vec::new(),
             active: 0,
@@ -213,7 +303,6 @@ impl App {
             printers: Catalog::default(),
             closing_window: false,
             adding: HashMap::new(),
-            notice: None,
             lasso_tool: false,
             toast: None,
             last_token: 0,
@@ -250,9 +339,17 @@ impl App {
                     }
                 }
                 UiMessage::Opened { id, info, converted } => {
+                    let page = self.restored.pages.remove(&id);
                     if let Some(tab) = self.tab_mut(&id) {
                         (tab.file_size, tab.signed, tab.converted) = (info.file_size, info.signed, converted);
-                        tab.state = TabState::Open(Box::new(View::new(info.sizes)));
+                        let mut view = View::new(info.sizes);
+                        if let Some(page) = page {
+                            view.go_to(page.min(view.page_count() - 1));
+                        }
+                        tab.state = TabState::Open(Box::new(view));
+                    }
+                    if let Some(scan) = self.new_scan.take_if(|s| s.token == 0 && s.id == id) {
+                        self.scan_opened(ctx, scan);
                     }
                 }
                 UiMessage::Checking(id) => {
@@ -279,6 +376,23 @@ impl App {
                     self.updating_authorities = false;
                     let text = result.err().unwrap_or_else(|| "Сертифікати надавачів оновлено.".into());
                     self.show_message(ctx, &text, 5.0);
+                }
+                UiMessage::Scanners { driver, result } => self.scanners.found(driver, result),
+                UiMessage::Scanning { token, pages } => {
+                    if let Some(scanning) = self.scanning.as_mut().filter(|s| s.token == token) {
+                        scanning.pages = pages;
+                    }
+                }
+                UiMessage::Scanned { token, result } => self.finish_scan(ctx, token, result),
+                UiMessage::ModuleProgress { done, total } => self.scanners.progress(done, total),
+                UiMessage::ModuleInstalled(result) => {
+                    let answers = self.scanners.installed(result);
+                    self.scan_answers(ctx, answers);
+                }
+                UiMessage::Attached { id, token, sources, errors } if self.new_scan.as_ref().is_some_and(|s| s.token == token) => {
+                    if let Some(scan) = self.new_scan.take() {
+                        self.scan_attached(ctx, &id, scan, sources, errors);
+                    }
                 }
                 UiMessage::Attached { id, token, sources, errors } => self.finish_adding(ctx, &id, token, sources, errors),
                 UiMessage::Saved { id, path, info, stamped } => self.finish_save(ctx, &id, path, info, stamped),
@@ -355,6 +469,43 @@ impl App {
                 }
             }
         }
+        if let Some(i) = self.restored.active.as_ref().and_then(|id| self.tabs.iter().position(|t| t.id == *id)) {
+            self.restored.active = None;
+            self.select(i);
+        }
+    }
+
+    /// Закриває вікно, щоб відкрити його вже в новій версії. Про незбережені зміни спитає `guard_window`.
+    fn restart_updated(&mut self) {
+        if self.scanning.is_some() || self.new_scan.is_some() {
+            self.notice = Some("Дочекайтеся кінця сканування або скасуйте його.".into());
+        } else if self.updater.is_only_window() {
+            (self.restart, self.closing_window) = (true, true);
+        } else {
+            self.notice = Some("Закрийте інші вікна програми. Оновлення встановиться, коли закриється останнє.".into());
+        }
+    }
+
+    fn session(&self) -> Session {
+        // Файл, який не відкрився, після оновлення знову просити не треба.
+        let open = || self.tabs.iter().enumerate().filter_map(|(i, t)| Some((i, t, t.view()?)));
+        Session {
+            documents: open().map(|(_, t, v)| (t.path.clone(), v.current_page())).collect(),
+            active: open().position(|(i, ..)| i == self.active).unwrap_or(0),
+            error: None,
+        }
+    }
+
+    fn update_button(&mut self, ui: &mut Ui) {
+        let UpdateState::Ready(ready) = self.updater.state() else { return };
+        toolbar_group(ui, "update", |ui| {
+            let text = format!("🔄 Оновлення v{} готове — Перезапустити", ready.version);
+            let button = egui::Button::new(RichText::new(text).color(Color32::WHITE)).fill(Color32::from_rgb(22, 122, 62));
+            let hint = if ready.notes.is_empty() { "Документи відкриються на тих самих сторінках." } else { &ready.notes };
+            if ui.add(button).on_hover_text(hint).clicked() {
+                self.restart_updated();
+            }
+        });
     }
 
     /// Запускає отримання тексту й показує плашку. Попереднє копіювання скасовується.
@@ -542,6 +693,7 @@ impl App {
 
     fn remove_tab(&mut self, id: &DocId) {
         let Some(i) = self.tabs.iter().position(|t| t.id == *id) else { return };
+        self.scan_note.take_if(|n| n.id == *id);
         self.tabs.remove(i);
         self.cache.forget(id);
         self.thumb_cache.forget(id);
@@ -736,6 +888,220 @@ impl App {
         let sizes = view.model().sizes();
         tab.thumbs.select(new);
         self.docs.set_pages(id, sizes, true);
+    }
+
+    /// Запускає сканування за профілем; сторінки підуть у відкритий документ або в новий.
+    fn start_scan(&mut self, ctx: &egui::Context, profile: &Profile, place: Place) {
+        if self.scanning.is_some() {
+            return self.show_message(ctx, "Сканування вже триває.", 3.0);
+        }
+        let target = self.tabs.get(self.active).filter(|t| place != Place::NewDocument && !t.saving).and_then(|t| {
+            let view = t.view()?;
+            Some((t.id.clone(), (place == Place::AfterCurrent).then(|| view.page(view.current_page()))))
+        });
+        self.last_token += 1;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.docs.scan(profile.clone(), self.settings.scan.blank_limit, self.last_token, cancel.clone());
+        let name = scan_ui::title(profile).to_owned();
+        self.scanning = Some(Scanning { token: self.last_token, cancel, name, pages: 0, target });
+        self.scan_note = None;
+    }
+
+    /// Сканує кнопкою з номером `index`; якщо сканера ще не вибрано - пропонує вибрати.
+    fn scan_with(&mut self, ctx: &egui::Context, index: usize) {
+        match self.settings.scan.profiles.get(index).filter(|p| !p.device.is_empty()).cloned() {
+            Some(profile) => self.start_scan(ctx, &profile, profile.place),
+            None => self.open_scanners(ctx, index),
+        }
+    }
+
+    fn open_scanners(&mut self, ctx: &egui::Context, index: usize) {
+        // Профілі могли змінити в іншому вікні.
+        self.settings.scan = Settings::load().scan;
+        let answers = self.scanners.show_up(index);
+        self.scan_answers(ctx, answers);
+    }
+
+    fn scan_answers(&mut self, ctx: &egui::Context, answers: Vec<scan_ui::Answer>) {
+        for answer in answers {
+            match answer {
+                scan_ui::Answer::Search(drivers) => self.docs.find_scanners(drivers),
+                scan_ui::Answer::Install(cancel) => self.docs.install_scan_module(cancel),
+                scan_ui::Answer::Scan(profile) => self.start_scan(ctx, &profile, profile.place),
+                scan_ui::Answer::Settings(new) => self.change_scan_settings(new),
+            }
+        }
+    }
+
+    fn change_scan_settings(&mut self, new: ScanSettings) {
+        self.settings.scan = new.clone();
+        if let Err(e) = Settings::update(|s| s.scan = new) {
+            self.notice = Some(format!("Не вдалося зберегти налаштування: {e}"));
+        }
+    }
+
+    fn finish_scan(&mut self, ctx: &egui::Context, token: u64, result: Result<Option<Scan>, String>) {
+        let Some(scanning) = self.scanning.take_if(|s| s.token == token) else { return };
+        let scan = match result {
+            Ok(Some(scan)) => scan,
+            Ok(None) => return self.show_message(ctx, "Сканування скасовано.", 3.0),
+            Err(e) => return self.show_message(ctx, &e, 15.0),
+        };
+        // Документ могли закрити або саме зберігають: тоді скан стає новим документом, але не губиться.
+        let target = scanning.target.filter(|(id, _)| self.tabs.iter().any(|t| t.id == *id && !t.saving && t.view().is_some()));
+        let new = |token, id, after| NewScan { token, id, after, blank: scan.blank, error: scan.error };
+        self.new_scan = Some(match target {
+            Some((id, after)) => {
+                self.docs.attach_scan(&id, scan.pdf, token);
+                new(token, id, after)
+            }
+            None => new(0, self.docs.open_scan(scan.pdf, &scan_path()), None),
+        });
+    }
+
+    fn scan_attached(
+        &mut self,
+        ctx: &egui::Context,
+        id: &DocId,
+        scan: NewScan,
+        sources: Vec<(u32, Arc<[[f32; 2]]>)>,
+        errors: Vec<String>,
+    ) {
+        let Some((source, sizes)) = sources.into_iter().next() else {
+            return self.show_message(ctx, &format!("Не вдалося додати скан:\n{}", errors.join("\n")), 15.0);
+        };
+        let Some(tab) = self.tab_mut(id) else { return };
+        let TabState::Open(view) = &mut tab.state else { return };
+        let (new, at) = view.edit(|m| {
+            let end = m.pages().len();
+            let at = scan.after.and_then(|a| m.pages().iter().position(|p| p.is_same_sheet(&a))).map_or(end, |i| i + 1);
+            (m.insert_scan(at, source, sizes, &scan.blank), at)
+        });
+        let added = new.len();
+        if added > 0 {
+            view.go_to(new.start);
+            tab.thumbs.select(new);
+        }
+        let (sizes, dirty) = (view.model().sizes(), view.model().is_dirty());
+        self.docs.set_pages(id, sizes, dirty);
+        self.report_scan(ctx, ScanNote { id: id.clone(), source, added, blank: scan.blank, at, error: scan.error });
+    }
+
+    /// Скан відкрито як новий документ: файлу на диску ще немає, тому він одразу «змінений».
+    fn scan_opened(&mut self, ctx: &egui::Context, scan: NewScan) {
+        let Some(tab) = self.tab_mut(&scan.id) else { return };
+        let TabState::Open(view) = &mut tab.state else { return };
+        let count = view.page_count();
+        // Документ без жодної сторінки неможливий: повністю порожній скан лишається як є.
+        let blank = if scan.blank.len() < count { scan.blank } else { BTreeSet::new() };
+        view.edit(|m| {
+            m.mark_unsaved();
+            m.delete(&blank)
+        });
+        let (added, sizes) = (view.page_count(), view.model().sizes());
+        self.docs.set_pages(&scan.id, sizes, true);
+        self.report_scan(ctx, ScanNote { id: scan.id, source: 0, added, blank, at: 0, error: scan.error });
+    }
+
+    fn report_scan(&mut self, ctx: &egui::Context, note: ScanNote) {
+        if note.blank.is_empty() && note.error.is_none() {
+            return self.show_message(ctx, &format!("Відскановано сторінок: {}", note.added), 3.0);
+        }
+        self.scan_note = Some(note);
+    }
+
+    /// Хід сканування і його підсумок.
+    fn scan_banner(&mut self, ui: &mut Ui) {
+        let show = |ui: &mut Ui, name: &str, color: Color32, text: String, buttons: &[&str]| {
+            let mut clicked = None;
+            egui::Panel::top(name.to_owned()).frame(egui::Frame::new().fill(color).inner_margin(egui::Margin::symmetric(8, 4))).show(ui, |ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    for (i, button) in buttons.iter().enumerate() {
+                        if ui.button(*button).clicked() {
+                            clicked = Some(i);
+                        }
+                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(egui::Label::new(RichText::new(text).color(Color32::WHITE).strong()).truncate());
+                    });
+                });
+            });
+            clicked
+        };
+        const BUSY: Color32 = Color32::from_rgb(0, 90, 140);
+        if let Some(scanning) = &self.scanning {
+            let stopping = scanning.cancel.load(Ordering::Relaxed);
+            let text = match scanning.pages {
+                _ if stopping => "Сканування зупиняється...".into(),
+                0 => format!("{}: сканування...", scanning.name),
+                n => format!("{}: відскановано сторінок: {n}", scanning.name),
+            };
+            if show(ui, "scanning", BUSY, text, if stopping { &[] } else { &["Скасувати"] }).is_some() {
+                scanning.cancel.store(true, Ordering::Relaxed);
+            }
+        }
+        let active = self.tabs.get(self.active).map(|t| &t.id);
+        let Some(note) = self.scan_note.as_ref().filter(|n| Some(&n.id) == active) else { return };
+        let mut text = format!("Відскановано сторінок: {}.", note.added);
+        if !note.blank.is_empty() {
+            text += &format!(" Пропущено порожніх: {}.", note.blank.len());
+        }
+        let mut color = BUSY;
+        if let Some(e) = &note.error {
+            text = format!("⚠ {e} {text}");
+            color = Color32::from_rgb(170, 95, 0);
+        }
+        let buttons: &[&str] = if note.blank.is_empty() { &["×"] } else { &["×", "Повернути пропущені"] };
+        let clicked = show(ui, "scan-note", color, text, buttons);
+        if clicked == Some(1)
+            && let Some(note) = self.scan_note.take()
+        {
+            self.edit(|m, thumbs| {
+                thumbs.clear();
+                m.restore(note.source, &note.blank, note.at)
+            });
+        } else if clicked.is_some() {
+            self.scan_note = None;
+        }
+    }
+
+    /// Кнопки швидкого сканування.
+    fn scan_buttons(&mut self, ui: &mut Ui) {
+        let profiles = self.settings.scan.profiles.clone();
+        let free = self.scanning.is_none();
+        for (i, profile) in profiles.iter().enumerate() {
+            let ready = !profile.device.is_empty();
+            let key = if i == 0 { " (F9)" } else { "" };
+            let hint = if ready {
+                format!("Сканувати{key}: {}, {}", profile.device, profile.driver.label())
+            } else {
+                "Вибрати сканер для цієї кнопки".into()
+            };
+            if ui.add_enabled(free, egui::Button::new(scan_ui::title(profile))).on_hover_text(hint).clicked() {
+                self.scan_with(ui.ctx(), i);
+            }
+            ui.menu_button("▾", |ui| {
+                let places = [
+                    (Place::End, "Додати в кінець документа"),
+                    (Place::AfterCurrent, "Вставити після поточної сторінки"),
+                    (Place::NewDocument, "Сканувати в новий документ"),
+                ];
+                for (place, text) in places {
+                    if ui.add_enabled(free && ready, egui::Button::new(text)).clicked() {
+                        self.start_scan(ui.ctx(), profile, place);
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                if ui.button("Налаштувати...").clicked() {
+                    self.open_scanners(ui.ctx(), i);
+                    ui.close();
+                }
+            });
+        }
+        if profiles.is_empty() && ui.button("Сканувати...").clicked() {
+            self.open_scanners(ui.ctx(), 0);
+        }
     }
 
     /// `Ctrl+S`: у власний файл, а для Word і зображень - у новий PDF.
@@ -1137,6 +1503,7 @@ impl App {
             kep.report = Page::main(at);
         }
         // Сторінки мають нові джерела, а на першій могли з'явитися штампи.
+        self.scan_note.take_if(|n| n.id == *id);
         tab.stamps.file_changed(stamped);
         (tab.path, tab.file_size, tab.signed) = (path, info.file_size, info.signed);
         (tab.saving, tab.converted) = (false, false);
@@ -1147,7 +1514,7 @@ impl App {
 
     /// Чи закриває документ вікно, якому належать клавіші.
     fn has_dialog(&self) -> bool {
-        self.prompt.is_some() || self.shrink.is_some() || self.print.is_some() || self.stamps.manager
+        self.prompt.is_some() || self.shrink.is_some() || self.print.is_some() || self.stamps.manager || self.scanners.open
     }
 
     fn open_shrink(&mut self) {
@@ -1320,6 +1687,8 @@ impl App {
                 ctx.send_viewport_cmd(ViewportCommand::Focus);
             }
         }
+        // Користувач передумав закривати вікно.
+        self.restart &= self.closing_window;
         if self.closing_window && self.prompt.is_none() && !self.tabs.iter().any(|t| t.saving) {
             match self.tabs.iter().position(Tab::is_dirty) {
                 Some(i) => {
@@ -1327,7 +1696,8 @@ impl App {
                     self.prompt = Some(Prompt::Unsaved(self.tabs[i].id.clone()));
                 }
                 None => {
-                    self.closing_window = false;
+                    // Намір перезапуститися має дожити до on_exit.
+                    self.closing_window = self.restart;
                     ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
             }
@@ -1408,6 +1778,9 @@ impl App {
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F4)) {
             self.toggle_thumbnails();
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F9)) {
+            self.scan_with(ctx, 0);
         }
         if pressed(ctrl(Key::O)) {
             self.open_dialog(frame);
@@ -1513,6 +1886,7 @@ impl App {
         if button.clicked() {
             self.show_settings = !self.show_settings;
             if self.show_settings {
+                self.registered = file_types::is_registered();
                 let ctx = ui.ctx().clone();
                 self.printers.refresh(move || ctx.request_repaint());
                 let saved = Settings::load();
@@ -1522,6 +1896,7 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             ui.set_max_width(area.width() - button.rect.width() - 2.0 * ui.spacing().item_spacing.x);
             toolbar_group(ui, "file", |ui| self.file_buttons(ui, frame));
+            toolbar_group(ui, "scan", |ui| self.scan_buttons(ui));
             if self.view_mut().is_some() {
                 toolbar_group(ui, "page", |ui| self.page_buttons(ui));
                 toolbar_group(ui, "zoom", |ui| self.zoom_buttons(ui));
@@ -1533,6 +1908,7 @@ impl App {
                     );
                 });
             }
+            self.update_button(ui);
         });
     }
 
@@ -1676,10 +2052,14 @@ impl App {
         let (mut save_key, mut delete_key) = (false, false);
         let (mut intercept, mut a6_printer) = (self.settings.auto_intercept_a6, self.settings.a6_printer.clone());
         let (mut auto_save, mut update) = (self.settings.kep.auto_save_mode, false);
+        let (mut auto_update, mut check, mut restart) = (self.settings.auto_update, false, false);
+        let (mut register, mut unregister, mut defaults) = (false, false, false);
+        let release = self.updater.state();
+        let height = ctx.content_rect().height() - 130.0;
         let library = client::is_available();
         // Список принтерів відкривається поза вікном: клацання в ньому не закриває налаштування.
         let popup = egui::Popup::is_any_open(ctx);
-        let window = egui::Window::new("Налаштування").open(&mut open).collapsible(false).resizable(false).anchor(egui::Align2::RIGHT_TOP, [-16.0, 60.0]).show(ctx, |ui| {
+        let window = egui::Window::new("Налаштування").open(&mut open).collapsible(false).resizable(false).anchor(egui::Align2::RIGHT_TOP, [-16.0, 60.0]).show(ctx, |ui| egui::ScrollArea::vertical().max_height(height).min_scrolled_height(height).show(ui, |ui| {
             ui.label(RichText::new("Як відкривати документи").strong());
             ui.radio_value(&mut mode, WindowMode::Tabs, "Вкладки в одному вікні");
             ui.radio_value(&mut mode, WindowMode::SeparateWindows, "Окреме вікно для кожного документа");
@@ -1724,9 +2104,43 @@ impl App {
             });
             ui.label(RichText::new("У Google надсилаються лише фрагменти, які ви розпізнаєте через ШІ.").weak());
             ui.separator();
-            ui.label(format!("Канал IPC: \\\\.\\pipe\\{}", self.settings.pipe_name));
-            ui.label(RichText::new(format!("{} {}", branding::APP_NAME, branding::VERSION)).weak());
-        });
+            ui.label(RichText::new("Файли .pdf, .p7s і .asice у Windows").strong());
+            if self.registered {
+                ui.label("Програма є у списку «Відкрити за допомогою».");
+                ui.horizontal(|ui| {
+                    let hint = "Відкрити параметри Windows, де програму можна вибрати типовою";
+                    defaults = ui.button("Зробити типовою...").on_hover_text(hint).clicked();
+                    unregister = ui.button("Прибрати зі списку").clicked();
+                });
+            } else {
+                register = ui.button("Додати до «Відкрити за допомогою»").clicked();
+            }
+            ui.separator();
+            ui.label(RichText::new("Оновлення програми").strong());
+            ui.label(format!("{} {}", branding::APP_NAME, branding::VERSION)).on_hover_text(branding::TAGLINE);
+            ui.checkbox(&mut auto_update, "Завантажувати нові версії у фоні й встановлювати під час закриття");
+            ui.horizontal(|ui| {
+                let busy = matches!(release, UpdateState::Checking | UpdateState::Downloading { .. });
+                if let UpdateState::Ready(ready) = &release {
+                    restart = ui.button(format!("Перезапустити з версією {}", ready.version)).clicked();
+                } else {
+                    check = ui.add_enabled(!busy, egui::Button::new("Перевірити зараз")).clicked();
+                }
+                match &release {
+                    UpdateState::Checking => drop(ui.spinner()),
+                    UpdateState::Downloading { version, percent } => {
+                        ui.label(format!("Завантаження версії {version}: {percent}%"));
+                    }
+                    UpdateState::Latest => drop(ui.label("Новіших версій немає.")),
+                    UpdateState::Idle | UpdateState::Ready(_) | UpdateState::Failed(_) => {}
+                }
+            });
+            if let UpdateState::Failed(e) = &release {
+                ui.colored_label(ui.visuals().warn_fg_color, format!("⚠ Не вдалося: {e}."));
+            }
+            ui.separator();
+            ui.label(RichText::new(format!("Канал IPC: \\\\.\\pipe\\{}", self.settings.pipe_name)).weak());
+        }));
         // Клацання повз вікно закриває його. Кнопка «Налаштування» сама перемикає стан.
         let pressed = ctx.input(|i| i.pointer.any_pressed().then(|| i.pointer.interact_pos()).flatten());
         let outside = window.zip(pressed).is_some_and(|(w, p)| {
@@ -1749,6 +2163,29 @@ impl App {
         }
         if auto_save != self.settings.kep.auto_save_mode {
             self.change_kep_settings(|s| s.auto_save_mode = auto_save);
+        }
+        if auto_update != self.settings.auto_update {
+            self.settings.auto_update = auto_update;
+            if let Err(e) = Settings::update(|s| s.auto_update = auto_update) {
+                self.notice = Some(format!("Не вдалося зберегти налаштування: {e}"));
+            }
+        }
+        if register || unregister {
+            let result = if register { file_types::register() } else { file_types::unregister() };
+            if let Err(e) = result {
+                self.notice = Some(format!("Не вдалося змінити реєстр Windows: {e}"));
+            }
+            self.registered = file_types::is_registered();
+        }
+        if defaults {
+            file_types::open_windows_settings();
+        }
+        if check {
+            self.updater.check_now();
+        }
+        if restart {
+            self.show_settings = false;
+            self.restart_updated();
         }
         if update {
             self.updating_authorities = true;
@@ -1779,7 +2216,13 @@ impl App {
     fn content(&mut self, ui: &mut Ui, wanted: &mut Vec<RenderRequest>) -> Option<(DocId, PathBuf)> {
         let mut pick_original = None;
         let Some(tab) = self.tabs.get_mut(self.active) else {
-            ui.centered_and_justified(|ui| ui.label("Перетягніть сюди PDF, Word, зображення чи файл із КЕП або натисніть Ctrl+O"));
+            ui.vertical_centered(|ui| {
+                ui.add_space(ui.available_height() * 0.35);
+                ui.label(RichText::new(branding::APP_NAME).size(30.0).strong());
+                ui.label(branding::TAGLINE);
+                ui.add_space(24.0);
+                ui.label(RichText::new("Перетягніть сюди PDF, Word, зображення чи файл із КЕП або натисніть Ctrl+O").weak());
+            });
             return None;
         };
         let (mut close, mut pick) = (false, false);
@@ -1925,6 +2368,7 @@ impl eframe::App for App {
         if self.settings.window_mode == WindowMode::Tabs || self.tabs.len() > 1 {
             egui::Panel::top("tabs").show(ui, |ui| self.tab_bar(ui));
         }
+        self.scan_banner(ui);
         self.kep_banner(ui);
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
         let background = if ui.visuals().dark_mode { Color32::from_gray(38) } else { Color32::from_gray(200) };
@@ -1956,6 +2400,8 @@ impl eframe::App for App {
         }
         self.show_shrink(&ctx, frame);
         self.show_print(&ctx);
+        let answers = self.scanners.show(&ctx, &self.settings.scan, self.scanning.is_some());
+        self.scan_answers(&ctx, answers);
         if let Some(answer) = self.stamps.show_manager(&ctx, &self.settings.stamps) {
             self.stamp_answer(&ctx, frame, answer);
         }
@@ -1977,7 +2423,11 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.docs.shutdown();
         let geometry = self.geometry;
-        let _ = Settings::update(|s| s.window = geometry);
+        let settings = Settings::update(|s| s.window = geometry);
+        let session = self.restart.then(|| self.session());
+        if session.is_some() || settings.is_ok_and(|s| s.auto_update) {
+            self.updater.finish(session);
+        }
     }
 }
 
@@ -1990,6 +2440,13 @@ fn unsupported_text(kind: FileKind) -> &'static str {
 
 fn stem(path: &Path) -> String {
     path.file_stem().unwrap_or_default().to_string_lossy().into_owned()
+}
+
+/// Де запропонувати зберегти новий скан.
+fn scan_path() -> PathBuf {
+    let [year, month, day, hour, minute, second] = now();
+    let name = format!("Скан {year}-{month:02}-{day:02} {hour:02}-{minute:02}-{second:02}.pdf");
+    config::documents_dir().join(name)
 }
 
 fn pick_files(frame: &eframe::Frame, title: &str) -> Vec<PathBuf> {

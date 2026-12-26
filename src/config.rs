@@ -1,12 +1,16 @@
 //! settings.json та розташування користувацьких даних.
 
-use crate::{branding, stamps::Slot};
+use crate::{branding, scanner::ScanSettings, stamps::Slot};
 use kep_helper::Format;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     env, fs, io,
     path::{Path, PathBuf},
+};
+use windows::Win32::{
+    System::Com::CoTaskMemFree,
+    UI::Shell::{FOLDERID_Documents, KF_FLAG_DEFAULT, SHGetKnownFolderPath},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,6 +64,9 @@ pub struct Settings {
     pub auto_intercept_a6: bool,
     pub stamps: StampSettings,
     pub kep: KepSettings,
+    pub scan: ScanSettings,
+    /// Завантажувати нові версії у фоні.
+    pub auto_update: bool,
 }
 
 /// Куди дівається документ, дістаний із підписаного файлу.
@@ -153,6 +160,8 @@ impl Default for Settings {
             auto_intercept_a6: true,
             stamps: StampSettings::default(),
             kep: KepSettings::default(),
+            scan: ScanSettings::default(),
+            auto_update: true,
         }
     }
 }
@@ -168,6 +177,20 @@ pub fn user_dir() -> PathBuf {
         return dir.join("user_data");
     }
     env::var_os("APPDATA").map_or_else(env::temp_dir, PathBuf::from).join(branding::APP_DATA_DIR)
+}
+
+/// Папка «Документи», зокрема перенесена в OneDrive.
+pub fn documents_dir() -> PathBuf {
+    // SAFETY: рядок від Windows звільняється після копіювання.
+    unsafe {
+        SHGetKnownFolderPath(&FOLDERID_Documents, KF_FLAG_DEFAULT, None)
+            .map(|path| {
+                let dir = path.to_hstring().to_string_lossy();
+                CoTaskMemFree(Some(path.0.cast()));
+                dir.into()
+            })
+            .unwrap_or_else(|_| env::temp_dir())
+    }
 }
 
 const GEMINI_KEY: &str = "GEMINI_API_KEY";

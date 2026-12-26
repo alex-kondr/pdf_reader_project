@@ -128,6 +128,8 @@ pub struct View {
     pub zoom: Zoom,
     /// Точок інтерфейсу на пункт PDF; 0 до першого показу.
     scale: f64,
+    /// Сторінка, з якої почнеться перший показ.
+    start: usize,
     scroll: Vec2F64,
     viewport: Vec2F64,
     pub selection: Selection,
@@ -146,6 +148,7 @@ impl View {
             layout: Layout::new(sizes),
             zoom: Zoom::Auto,
             scale: 0.0,
+            start: 0,
             scroll: Vec2F64::default(),
             viewport: Vec2F64::default(),
             selection: Selection::default(),
@@ -213,11 +216,16 @@ impl View {
     }
 
     pub fn current_page(&self) -> usize {
+        if self.scale <= 0.0 {
+            return self.start.min(self.page_count() - 1);
+        }
         self.layout.page_at(self.scroll.y + self.viewport.y * 0.4, self.scale)
     }
 
     pub fn go_to(&mut self, page: usize) {
         let page = page.min(self.page_count() - 1);
+        // Без масштабу місця сторінки ще не знаємо.
+        self.start = page;
         self.scroll.y = self.layout.top(page, self.scale) - GAP;
     }
 
@@ -244,8 +252,7 @@ impl View {
             Zoom::FitWidth => width / POINTS_PER_PT,
             Zoom::Auto => (width / POINTS_PER_PT).min(1.4),
             Zoom::FitPage => {
-                let page = if self.scale > 0.0 { self.current_page() } else { 0 };
-                let [w, h] = self.layout.sizes[page].map(f64::from);
+                let [w, h] = self.layout.sizes[self.current_page()].map(f64::from);
                 let fit = ((self.viewport.x - 2.0 * GAP) / w).min((self.viewport.y - 2.0 * GAP) / h);
                 fit / POINTS_PER_PT
             }
@@ -258,6 +265,9 @@ impl View {
     fn apply_scale(&mut self, new: f64, anchor: Vec2F64) {
         let old = self.scale;
         self.scale = new;
+        if old <= 0.0 && self.start > 0 {
+            self.go_to(self.start);
+        }
         if old <= 0.0 || old == new {
             return;
         }
@@ -391,7 +401,7 @@ impl View {
     }
 
     /// Малює документ. Додає у `wanted` потрібні рендери (спершу видиме).
-    /// Повертає `true`, якщо намальовано справжнє зображення першої сторінки.
+    /// Повертає `true`, якщо намальовано справжнє зображення першої з видимих сторінок.
     pub fn show(
         &mut self,
         ui: &mut Ui,
@@ -476,7 +486,7 @@ impl View {
             let textures = cache.touch(doc, self.shown[page]);
             if let Some(t) = &textures.whole {
                 painter.image(t.handle.id(), rect, UNIT_UV, Color32::WHITE);
-                painted_first |= page == 0;
+                painted_first |= page == first;
                 // Текст запитуємо лише після картинки, щоб не затримувати показ.
                 if hovered.is_some_and(|h| h.page == page) || self.selection.on_page(page).is_some() {
                     self.request_text(page);
@@ -744,6 +754,18 @@ mod tests {
         }
         assert_eq!(v.layout.page_at(-5.0, v.scale), 0);
         assert_eq!(v.layout.page_at(f64::MAX, v.scale), 499);
+    }
+
+    #[test]
+    fn page_chosen_before_the_first_show_is_kept() {
+        let mut v = View::new(vec![[600.0, 800.0]; 9].into());
+        v.go_to(6);
+        assert_eq!(v.current_page(), 6);
+        v.viewport = Vec2F64 { x: 1000.0, y: 700.0 };
+        v.apply_scale(v.target_scale(), Vec2F64::default());
+        v.clamp_scroll();
+        assert_eq!(v.current_page(), 6);
+        assert!((v.scroll.y - (v.layout.top(6, v.scale) - GAP)).abs() < 0.01);
     }
 
     #[test]

@@ -26,10 +26,12 @@ const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=libs");
+    println!("cargo:rerun-if-changed=assets");
     println!("cargo:rerun-if-changed=kep_helper");
 
     winresource::WindowsResource::new()
         .set_manifest(MANIFEST)
+        .set_icon("assets/icon.ico")
         .compile()
         .expect("не вдалося вбудувати ресурси Windows (потрібен Windows SDK)");
 

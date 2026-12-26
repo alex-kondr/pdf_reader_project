@@ -2,6 +2,7 @@
 
 use crate::{
     branding,
+    context,
     compressor::dialog_ui::{self as shrink_ui, Dialog as ShrinkDialog},
     config::{self, DropMode, KepAutoSave, KepSettings, StampSettings, Settings, Theme, WindowGeometry, WindowMode},
     documents::{Documents, SignJob, UiMessage, is_a6, spawn_window},
@@ -255,6 +256,8 @@ pub struct App {
     nav_width: f32,
     start: Start,
     recent: recent::List,
+    /// Скільки байтів займає розпізнаний текст сканів, коли відкрито налаштування.
+    stored_text: u64,
     /// Документ, для якого після відкриття потрібне вікно друку.
     print_when_open: Option<DocId>,
     scanning: Option<Scanning>,
@@ -301,6 +304,7 @@ impl App {
             title_dark: None,
             nav_width: 280.0,
             start: Start::default(),
+            stored_text: 0,
             recent: recent::List(if settings.remember_recent { recent::load() } else { Vec::new() }),
             print_when_open: None,
             scanning: None,
@@ -455,14 +459,20 @@ impl App {
                         view.selection.set_text(at, text);
                     }
                 }
-                UiMessage::Searchable { id, page, token, text, scan } => {
+                UiMessage::Searchable { id, page, token, text, scan, known } => {
                     if let Some(tab) = self.tab_mut(&id) {
-                        tab.search.page_read(page, token, text, scan);
+                        tab.search.page_read(page, token, text, scan, known);
                     }
                 }
                 UiMessage::Recognized { id, page, token, result } => {
                     if let Some(tab) = self.tab_mut(&id) {
                         tab.search.recognized(page, token, result);
+                    }
+                }
+                UiMessage::Context(outcome) => {
+                    let (context::Outcome::Query { doc, .. } | context::Outcome::Page { doc, .. } | context::Outcome::Failed { doc, .. }) = &outcome;
+                    if let Some(tab) = self.tab_mut(&doc.clone()) {
+                        tab.search.compared(outcome);
                     }
                 }
                 UiMessage::Shrinking { token, progress } => {
@@ -1407,6 +1417,7 @@ impl App {
         // Панель праворуч одна.
         self.stamps.open = false;
         self.close_signer();
+        self.modules.refresh();
         if let Some(Tab { state: TabState::Open(view), search, .. }) = self.tabs.get_mut(self.active) {
             search.show_up(view.current_page());
         }
@@ -1424,22 +1435,30 @@ impl App {
             return;
         }
         let pages = view.model().pages().clone();
+        let mut turns = Vec::new();
         let answers = egui::Panel::right("search")
             .frame(side_frame(ui))
             .resizable(false)
             .exact_size(310.0)
-            .show(ui, |ui| search.show(ui, &pages, view.current_page()))
+            .show(ui, |ui| search.show(ui, &pages, view.current_page(), &mut self.modules))
             .inner;
         for answer in answers {
             match answer {
                 search::Answer::Close => search.open = false,
                 search::Answer::Show { page, rect } => view.reveal(page, rect),
+                search::Answer::GoTo(page) => view.go_to(page),
+                search::Answer::Turn(pages) => turns = pages,
+                search::Answer::Install(order) => self.docs.install_module(order),
             }
         }
         for r in search.requests(&pages) {
             self.docs.look_up(id, r.page, r.token, r.picture);
         }
+        search.questions(id, &pages).into_iter().for_each(|job| self.docs.compare(job));
         view.marks = search.marks(&pages, view.shown_pages());
+        if !turns.is_empty() {
+            self.edit(|m, _| m.turn(&turns));
+        }
     }
 
     fn sign_panel(&mut self, ui: &mut Ui, frame: &eframe::Frame, keys: bool) {
@@ -2087,6 +2106,7 @@ impl App {
         if self.show_settings {
             self.registered = file_types::is_registered();
             self.modules.refresh();
+            self.stored_text = self.docs.texts.size();
             let repaint = ctx.clone();
             self.printers.refresh(move || repaint.request_repaint());
             let saved = Settings::load();
@@ -2324,11 +2344,12 @@ impl App {
         let (mut auto_save, mut update) = (self.settings.kep.auto_save_mode, false);
         let (mut auto_update, mut check, mut restart) = (self.settings.auto_update, false, false);
         let mut remember = self.settings.remember_recent;
+        let (mut remember_text, mut forget_text) = (self.settings.remember_text, false);
         let (mut register, mut unregister, mut defaults) = (false, false, false);
         let release = self.updater.state();
         let height = (ctx.content_rect().height() - 110.0).min(620.0);
         let width = (ctx.content_rect().width() - 60.0).min(480.0);
-        let (mut theme, mut orders) = (self.settings.theme, [None, None]);
+        let (mut theme, mut orders) = (self.settings.theme, [None, None, None]);
         // Список принтерів відкривається поза вікном: клацання в ньому не закриває налаштування.
         let popup = egui::Popup::is_any_open(ctx);
         let window = egui::Window::new("Налаштування").open(&mut open).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| egui::ScrollArea::vertical().max_height(height).min_scrolled_height(height).show(ui, |ui| {
@@ -2347,7 +2368,16 @@ impl App {
             ui.checkbox(&mut remember, "Показувати останні документи на початковому екрані");
             ui.separator();
             ui.label(look::bold("Додаткові модулі", 14.0));
-            orders = [Module::Scan, Module::Kep].map(|m| self.modules.show(ui, m));
+            orders = Module::ALL.map(|m| self.modules.show(ui, m));
+            ui.separator();
+            ui.label(look::bold("Пошук у сканах", 14.0));
+            ui.checkbox(&mut remember_text, "Пам'ятати розпізнаний текст, щоб наступного разу шукати миттєво");
+            let hint = "Текст лежить лише на цьому комп'ютері й зашифрований для вашого облікового запису Windows. \
+                        Чим ви не користувалися пів року, те видаляється саме.";
+            ui.label(RichText::new(hint).weak());
+            if self.stored_text > 0 {
+                forget_text = ui.button(format!("Видалити збережений текст ({})", size_text(self.stored_text))).clicked();
+            }
             ui.separator();
             ui.label(look::bold("Файли, перетягнуті на відкритий документ", 14.0));
             ui.radio_value(&mut drop_mode, DropMode::Ask, "Питати щоразу");
@@ -2457,6 +2487,20 @@ impl App {
             if let Err(e) = Settings::update(|s| s.remember_recent = remember) {
                 self.notice = Some(format!("Не вдалося зберегти налаштування: {e}"));
             }
+        }
+        if remember_text != self.settings.remember_text {
+            self.settings.remember_text = remember_text;
+            self.docs.texts.switch(remember_text);
+            forget_text |= !remember_text;
+            if let Err(e) = Settings::update(|s| s.remember_text = remember_text) {
+                self.notice = Some(format!("Не вдалося зберегти налаштування: {e}"));
+            }
+        }
+        if forget_text {
+            if let Err(e) = self.docs.texts.clear() {
+                self.notice = Some(format!("Не вдалося видалити збережений текст: {e}"));
+            }
+            self.stored_text = self.docs.texts.size();
         }
         if auto_update != self.settings.auto_update {
             self.settings.auto_update = auto_update;

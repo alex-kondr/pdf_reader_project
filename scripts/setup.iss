@@ -1,5 +1,6 @@
 ﻿; Легкий інсталятор: сама програма всередині, вибрані модулі завантажуються під час встановлення.
-; Збирає scripts/package.ps1, який передає Version, Stage, Output, Naps2Url, Naps2Hash, KepUrl.
+; Збирає scripts/package.ps1, який передає Version, Stage, Output, Naps2Url, Naps2Hash, KepUrl
+; та адреси й суми модуля пошуку за змістом: RuntimeUrl, RuntimeHash, ModelUrl, ModelHash, VocabularyUrl, VocabularyHash.
 ; Встановлення лише для поточного користувача: інакше програма не змогла б оновлювати себе без адміністратора.
 
 #define AppName "PDF Майстерня"
@@ -45,6 +46,7 @@ Name: "custom"; Description: "Вибір модулів"; Flags: iscustom
 Name: "main"; Description: "{#AppName}: перегляд, редагування, OCR, штампи, друк, стиснення"; Types: custom; Flags: fixed
 Name: "scan"; Description: "Модуль сканування NAPS2: TWAIN, двостороннє й мережеве сканування (завантажиться 67 МБ)"; Types: custom; ExtraDiskSpaceRequired: 180000000
 Name: "kep"; Description: "Підпис КЕП: програма «ІІТ Користувач ЦСК-1» (завантажиться 13 МБ, потрібен адміністратор)"; Types: custom; ExtraDiskSpaceRequired: 40000000
+Name: "context"; Description: "Пошук за змістом: знаходить потрібне місце, навіть якщо слова інші (завантажиться 140 МБ)"; Types: custom; ExtraDiskSpaceRequired: 150000000
 
 [Tasks]
 Name: "desktop"; Description: "Ярлик на робочому столі"
@@ -74,7 +76,7 @@ Type: files; Name: "{app}\kep_helper.exe"
 [Code]
 var
   Downloads: TDownloadWizardPage;
-  ScanFile, KepFile: String;
+  ScanFile, KepFile, ContextDir: String;
 
 { Та сама папка, що й у програми, разом із перевизначенням для перевірок. }
 function UserDir: String;
@@ -92,6 +94,11 @@ end;
 function HasScan: Boolean;
 begin
   Result := FileExists(UserDir + '\scan_worker\naps2-{#Naps2Version}\App\NAPS2.Console.exe');
+end;
+
+function HasContext: Boolean;
+begin
+  Result := FileExists(UserDir + '\context\minilm-1\model.onnx');
 end;
 
 procedure InitializeWizard;
@@ -120,6 +127,22 @@ begin
   end;
 end;
 
+{ Модуль пошуку за змістом складається з трьох файлів. Порожній рядок - якогось із них немає. }
+function DownloadContext: String;
+var
+  Title, Loaded: String;
+begin
+  Result := '';
+  Title := 'Модуль пошуку за змістом';
+  Loaded := Download('{#RuntimeUrl}', 'runtime.zip', '{#RuntimeHash}', Title);
+  if Loaded <> '' then
+    Loaded := Download('{#ModelUrl}', 'model.onnx', '{#ModelHash}', Title);
+  if Loaded <> '' then
+    Loaded := Download('{#VocabularyUrl}', 'tokenizer.json', '{#VocabularyHash}', Title);
+  if Loaded <> '' then
+    Result := ExpandConstant('{tmp}');
+end;
+
 function NextButtonClick(Page: Integer): Boolean;
 begin
   Result := True;
@@ -129,6 +152,8 @@ begin
     ScanFile := Download('{#Naps2Url}', 'naps2.zip', '{#Naps2Hash}', 'Модуль сканування');
   if WizardIsComponentSelected('kep') and not HasKep then
     KepFile := Download('{#KepUrl}', 'EUInstall.exe', '', 'Програму ІІТ для підпису КЕП');
+  if WizardIsComponentSelected('context') and not HasContext then
+    ContextDir := DownloadContext;
 end;
 
 { Контрольну суму архіву й цифровий підпис ІІТ перевіряє сама програма. }
@@ -152,6 +177,7 @@ begin
   if Step <> ssPostInstall then
     Exit;
   AddModule('--install-scan-module', ScanFile, 'Встановлення модуля сканування...', 'Модуль сканування не встановлено.');
+  AddModule('--install-context-module', ContextDir, 'Встановлення модуля пошуку за змістом...', 'Модуль пошуку за змістом не встановлено.');
   AddModule('--install-kep', KepFile, 'Завершіть встановлення у вікні ІІТ...', 'Програму ІІТ не встановлено.');
 end;
 
@@ -161,6 +187,8 @@ begin
     Exit;
   DelTree(UserDir + '\scan_worker', True, True, True);
   DelTree(UserDir + '\updates', True, True, True);
+  DelTree(UserDir + '\context', True, True, True);
+  DelTree(UserDir + '\text', True, True, True);
   if DirExists(UserDir) and (SuppressibleMsgBox('Видалити також ваші налаштування, шаблони штампів і сертифікати?' + #13#10 +
     'Якщо плануєте встановити програму знову, залиште їх.', mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO) = IDYES) then
     DelTree(UserDir, True, True, True);

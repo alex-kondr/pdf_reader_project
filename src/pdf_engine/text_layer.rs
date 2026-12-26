@@ -19,6 +19,8 @@ pub struct PageText {
     rects: Vec<PtRect>,
     broken: Vec<bool>,
     hidden: Vec<bool>,
+    /// Рядки стоять сторчма: сторінка лежить на боці.
+    sideways: bool,
 }
 
 impl PageText {
@@ -59,6 +61,13 @@ impl PageText {
         text
     }
 
+    /// Той самий текст після повороту сторінки розміром `size` на `turns` чвертей.
+    pub fn turned(mut self, size: [f32; 2], turns: u8) -> Self {
+        self.sideways ^= turns % 2 == 1;
+        self.rects.iter_mut().filter(|r| **r != [0.0; 4]).for_each(|r| *r = super::turn_rect(*r, size, turns));
+        self
+    }
+
     fn push(&mut self, char: char, rect: PtRect) {
         self.chars.push(char);
         self.rects.push(rect);
@@ -76,7 +85,7 @@ impl PageText {
             let (x, y) = (f32::midpoint(r[0], r[2]), f32::midpoint(r[1], r[3]));
             own.iter().any(|o| (o[0]..=o[2]).contains(&x) && (o[1]..=o[3]).contains(&y))
         };
-        let mut text = Self::default();
+        let mut text = Self { sideways: recognized.sideways, ..Self::default() };
         for i in (0..recognized.chars.len()).filter(|i| !recognized.visible(*i) || !covered(&recognized.rects[*i])) {
             text.push(recognized.chars[i], recognized.rects[i]);
         }
@@ -155,9 +164,12 @@ impl PageText {
         for i in self.clamp(range).filter(|i| self.visible(*i)) {
             let r = self.rects[i];
             if let Some(last) = out.last_mut() {
+                let width = (r[2] - r[0]).min(last[2] - last[0]);
+                let beside = r[2].min(last[2]) - r[0].max(last[0]) > width * 0.5
+                    && r[1].max(last[1]) - r[3].min(last[3]) < width * 1.5;
                 let height = (r[3] - r[1]).min(last[3] - last[1]);
                 let overlap = r[3].min(last[3]) - r[1].max(last[1]);
-                if overlap > height * 0.5 && r[0] >= last[0] - height && r[0] - last[2] < height * 1.5 {
+                if self.sideways && beside || overlap > height * 0.5 && r[0] >= last[0] - height && r[0] - last[2] < height * 1.5 {
                     *last = [last[0].min(r[0]), last[1].min(r[1]), last[2].max(r[2]), last[3].max(r[3])];
                     continue;
                 }

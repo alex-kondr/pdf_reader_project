@@ -1,7 +1,7 @@
 //! Додаткові модулі, яких немає в дистрибутиві: сканування (NAPS2) і бібліотека КЕП (ІІТ).
 //! Завантажує їх сама програма на прохання користувача або інсталятор, який передає сюди готовий файл.
 
-use crate::{config, download, file_types, kep_crypto::client, scanner::naps2};
+use crate::{config, context, download, file_types, kep_crypto::client, scanner::naps2};
 use eframe::egui::{self, RichText, Ui};
 use std::{
     env,
@@ -38,6 +38,12 @@ use windows::{
 pub enum Module {
     Scan,
     Kep,
+    /// Пошук за змістом.
+    Context,
+}
+
+impl Module {
+    pub const ALL: [Self; 3] = [Self::Scan, Self::Kep, Self::Context];
 }
 
 /// Файл за цією адресою час від часу оновлюють, тому замість контрольної суми перевіряється цифровий підпис.
@@ -48,6 +54,8 @@ const KEP_PUBLISHER: &str = "22723472";
 /// Команди інсталятора нашої програми.
 const INSTALL_SCAN: &str = "--install-scan-module";
 const INSTALL_KEP: &str = "--install-kep";
+/// Далі - папка з файлами модуля.
+const INSTALL_CONTEXT: &str = "--install-context-module";
 const REGISTER: &str = "--register";
 const UNREGISTER: &str = "--unregister";
 
@@ -56,6 +64,7 @@ impl Module {
         match self {
             Self::Scan => "Модуль сканування (NAPS2)",
             Self::Kep => "Підпис КЕП («ІІТ Користувач ЦСК-1»)",
+            Self::Context => "Пошук за змістом (модель MiniLM)",
         }
     }
 
@@ -63,6 +72,7 @@ impl Module {
         match self {
             Self::Scan => "TWAIN, двостороннє сканування й мережеві сканери. Без модуля працюють сканери з драйвером WIA.",
             Self::Kep => "Безкоштовна програма АТ «ІІТ» з бібліотекою для перевірки й накладання підпису.",
+            Self::Context => "Знаходить потрібне місце, навіть якщо в документі інші слова. Працює без інтернету.",
         }
     }
 
@@ -70,6 +80,7 @@ impl Module {
         match self {
             Self::Scan => format!("Завантажити модуль ({} МБ)", naps2::SIZE_MB),
             Self::Kep => "Завантажити й встановити (13 МБ)".into(),
+            Self::Context => format!("Завантажити модуль ({} МБ)", context::SIZE_MB),
         }
     }
 
@@ -80,6 +91,7 @@ impl Module {
                 "Завантажується з iit.com.ua, цифровий підпис АТ «ІІТ» перевіряється.\n\
                  Далі відкриється вікно встановлення від ІІТ: Windows попросить дозвіл адміністратора."
             }
+            Self::Context => "Завантажується з huggingface.co і pypi.org, контрольні суми перевіряються. Документи нікуди не надсилаються.",
         }
     }
 
@@ -87,12 +99,14 @@ impl Module {
         match self {
             Self::Scan => naps2::find().is_some(),
             Self::Kep => client::is_available(),
+            Self::Context => context::is_installed(),
         }
     }
 
     pub fn install(self, cancel: &AtomicBool, progress: impl FnMut(u64, u64)) -> Result<(), String> {
         match self {
             Self::Scan => naps2::install(cancel, progress),
+            Self::Context => context::install(cancel, progress),
             Self::Kep => {
                 let fail = |e: String| format!("Не вдалося завантажити програму ІІТ: {e}.");
                 let dir = env::temp_dir().join(format!("pdfws-kep-{}", std::process::id()));
@@ -197,6 +211,7 @@ pub fn command(args: &[OsString]) -> Option<i32> {
     let result = match (name, file) {
         (INSTALL_SCAN, Some(file)) => naps2::install_archive(file),
         (INSTALL_KEP, Some(file)) => run_kep_installer(file),
+        (INSTALL_CONTEXT, Some(dir)) => context::install_files(dir),
         (REGISTER, _) => file_types::register(),
         // Реєстрацію іншої копії програми не чіпаємо.
         (UNREGISTER, _) => if file_types::is_registered() { file_types::unregister() } else { Ok(()) },
@@ -231,7 +246,7 @@ pub type Order = (Module, Arc<AtomicBool>);
 
 impl Modules {
     pub fn refresh(&mut self) {
-        self.installed = [Module::Scan, Module::Kep].into_iter().filter(|m| m.is_installed()).collect();
+        self.installed = Module::ALL.into_iter().filter(|m| m.is_installed()).collect();
     }
 
     pub fn has(&self, module: Module) -> bool {
@@ -267,7 +282,9 @@ impl Modules {
             }
             Some(r) => {
                 let share = if r.total > 0 { r.done as f32 / r.total as f32 } else { 0.0 };
-                ui.add(egui::ProgressBar::new(share).desired_width(260.0).show_percentage());
+                // Поруч має вміститися кнопка, зокрема й у вузькій панелі пошуку.
+                let width = (ui.available_width() - 100.0).clamp(80.0, 260.0);
+                ui.add(egui::ProgressBar::new(share).desired_width(width).show_percentage());
                 if ui.button("Скасувати").clicked() {
                     r.cancel.store(true, Ordering::Relaxed);
                 }

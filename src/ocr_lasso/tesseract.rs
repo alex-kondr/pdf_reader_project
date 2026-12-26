@@ -19,10 +19,21 @@ const OEM_LSTM_ONLY: c_int = 1;
 const PSM_SINGLE_BLOCK: c_int = 6;
 /// Сторінка з колонками, заголовками й таблицями: рушій сам шукає блоки тексту.
 const PSM_AUTO: c_int = 3;
-/// Стільки частин великого фрагмента розпізнається одночасно.
 /// Рядок сторінки: слова та їхні місця в пікселях (ліво, верх, право, низ).
 pub type Line = Vec<(String, [f32; 4])>;
 
+/// Наскільки прочитане схоже на справжній текст.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Quality {
+    /// Літери в словах, довших за одну літеру.
+    pub letters: f32,
+    /// Середня певність рушія на літеру, 0-100.
+    pub mean: f32,
+    /// `false` - рядки стоять сторчма. Tesseract сам читає сторінку, яку повернули праворуч.
+    pub upright: bool,
+}
+
+/// Стільки частин великого фрагмента розпізнається одночасно.
 pub const WORKERS: usize = 3;
 /// Менші частини не варті поділу (близько двох рядків тексту на 300 DPI).
 const MIN_PART: usize = 120;
@@ -118,7 +129,7 @@ impl Tesseract {
     }
 
     /// Слова цілої сторінки за рядками, місця - у пікселях.
-    pub fn words(&mut self, image: &Gray) -> Result<Vec<Line>, String> {
+    pub fn words(&mut self, image: &Gray) -> Result<(Vec<Line>, Quality), String> {
         let api = self.workers[0].0;
         // SAFETY: розміри відповідають буферу; Tesseract копіює його в SetImage.
         let raw = unsafe {
@@ -188,16 +199,24 @@ impl Tesseract {
 }
 
 /// Стовпці TSV: рівень, сторінка, блок, абзац, рядок, слово, x, y, ширина, висота, певність, текст.
-fn parse_words(table: &str) -> Vec<Line> {
+fn parse_words(table: &str) -> (Vec<Line>, Quality) {
     let (mut lines, mut place) = (Vec::<Vec<_>>::new(), None);
+    let (mut letters, mut sure, mut standing) = (0.0, 0.0, 0.0);
     for row in table.lines() {
         let fields: Vec<&str> = row.splitn(12, '\t').collect();
-        let [level, _, block, paragraph, line, _, x, y, w, h, _, text] = fields[..] else { continue };
+        let [level, _, block, paragraph, line, _, x, y, w, h, confidence, text] = fields[..] else { continue };
         let text = text.trim();
         if level != "5" || text.is_empty() {
             continue;
         }
         let [x, y, w, h] = [x, y, w, h].map(|v| v.parse::<f32>().unwrap_or(0.0));
+        let count = text.chars().filter(|c| c.is_alphabetic()).count() as f32;
+        if count > 1.0 {
+            letters += count;
+            sure += count * confidence.parse::<f32>().unwrap_or(0.0);
+            // Коротке слово і в звичайному рядку буває вищим, ніж ширшим.
+            standing += if count < 4.0 { 0.0 } else if h > w { count } else { -count };
+        }
         if place.replace((block, paragraph, line)) != Some((block, paragraph, line)) {
             lines.push(Vec::new());
         }
@@ -205,7 +224,7 @@ fn parse_words(table: &str) -> Vec<Line> {
             line.push((text.to_owned(), [x, y, x + w, y + h]));
         }
     }
-    lines
+    (lines, Quality { letters, mean: sure / letters.max(1.0), upright: standing <= 0.0 })
 }
 
 /// Прямокутник сірих пікселів без копіювання.
@@ -269,7 +288,8 @@ mod tests {
             5\t1\t1\t1\t1\t2\t45\t20\t10\t8\t90\t№\n\
             5\t1\t1\t1\t2\t1\t10\t40\t5\t8\t95\t \n\
             5\t1\t1\t1\t2\t2\t10\t40\t20\t8\t95\tдата\n";
-        let words = parse_words(table);
+        let (words, quality) = parse_words(table);
+        assert!(quality.letters == 9.0 && (95.0..96.0).contains(&quality.mean) && quality.upright, "{quality:?}");
         assert_eq!(words, [
             vec![("Наказ".into(), [10.0, 20.0, 40.0, 28.0]), ("№".into(), [45.0, 20.0, 55.0, 28.0])],
             vec![("дата".into(), [10.0, 40.0, 30.0, 48.0])],

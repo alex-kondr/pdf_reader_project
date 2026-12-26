@@ -90,6 +90,8 @@ pub struct Settings {
     pub auto_update: bool,
     /// Показувати останні документи на початковому екрані.
     pub remember_recent: bool,
+    /// Зберігати розпізнаний текст сканів для наступного пошуку.
+    pub remember_text: bool,
 }
 
 /// Куди дівається документ, дістаний із підписаного файлу.
@@ -187,6 +189,7 @@ impl Default for Settings {
             scan: ScanSettings::default(),
             auto_update: true,
             remember_recent: true,
+            remember_text: true,
         }
     }
 }

@@ -6,6 +6,7 @@
 
 use crate::{
     config::{self, KepSettings, Settings, WindowMode},
+    context,
     ipc_server::{DocInfo, Handler, Node, now_ms},
     kep_crypto::{self, Refusal, Summary, auto_pair::{self, Targets}, client},
     modules::{self, Module},
@@ -13,7 +14,7 @@ use crate::{
     page_editor::converters,
     pdf_engine::{
         self, DocId, Drawing, Engine, EngineEvent, Extracted, Input, Mode, OpenError, PageSize, Part, RenderRequest,
-        RenderedImage, Source,
+        RenderedImage, ScanPage, Source,
         page_model::{Page, Pages},
         same_path, shrink,
         sniffer::{self, FileKind},
@@ -23,6 +24,7 @@ use crate::{
     printing::{self, Failure, Options, Paper, Sheet},
     scanner::{self, Device, Driver, Profile, Scan},
     stamps::Stamping,
+    text_store::{Reading, Store},
     viewer,
     win_pipe::BrokerLock,
 };
@@ -82,10 +84,11 @@ pub enum UiMessage {
     Closed(DocId),
     Rendered(RenderedImage),
     Text { id: DocId, page: Page, text: Arc<PageText> },
-    /// Сторінка для пошуку; `scan` - текст треба ще розпізнати. `token` - з `Documents::look_up`.
-    Searchable { id: DocId, page: Page, token: u64, text: Arc<PageText>, scan: bool },
+    /// Сторінка для пошуку; `scan` - текст треба ще розпізнати, `known` - його розпізнано раніше.
+    /// `token` - з `Documents::look_up`.
+    Searchable { id: DocId, page: Page, token: u64, text: Arc<PageText>, scan: Option<ScanPage>, known: Option<Reading> },
     /// Розпізнана сторінка.
-    Recognized { id: DocId, page: Page, token: u64, result: Result<PageText, String> },
+    Recognized { id: DocId, page: Page, token: u64, result: Result<Reading, String> },
     /// Текст або таблиця для буфера обміну; `token` - з `Documents::extract`.
     Copied { token: u64, result: Outcome },
     /// Файли готові до вставлення; `token` - з `Documents::attach`.
@@ -111,6 +114,8 @@ pub enum UiMessage {
     Scanned { token: u64, result: Result<Option<Scan>, String> },
     ModuleProgress { module: Module, done: u64, total: u64 },
     ModuleInstalled { module: Module, result: Result<(), String> },
+    /// Вектори запиту або сторінки для пошуку за змістом.
+    Context(context::Outcome),
     /// Стільки сторінок із битим шрифтом лишилися нерозпізнаними.
     Skipped { token: u64, pages: usize },
 }
@@ -151,6 +156,8 @@ struct Entry {
     current: PathBuf,
     /// Відкрито тимчасовий PDF, отриманий з Word або зображення.
     converted: bool,
+    /// Документ із підписаного файлу або під паролем: доки його не збережено, тексту на диск не пишемо.
+    private: bool,
     dirty: bool,
     /// Порожньо, доки документ не відкрито.
     pages: Arc<[PageSize]>,
@@ -173,6 +180,7 @@ impl Entry {
             path: path.into(),
             current: path.into(),
             converted: false,
+            private: false,
             dirty: false,
             pages: Arc::new([]),
             ready: false,
@@ -190,6 +198,9 @@ pub struct Documents {
     engine: OnceLock<Engine>,
     ocr: OnceLock<ocr_lasso::Service>,
     page_ocr: ocr_lasso::pages::Pool,
+    context: OnceLock<context::Service>,
+    /// Розпізнаний раніше текст сканів.
+    pub texts: Arc<Store>,
     converter: converters::Service,
     kep: kep_crypto::Service,
     me: OnceLock<Weak<Self>>,
@@ -237,6 +248,8 @@ impl Documents {
             engine: OnceLock::new(),
             ocr: OnceLock::new(),
             page_ocr: ocr_lasso::pages::Pool::new(config::exe_dir().unwrap_or_default()),
+            context: OnceLock::new(),
+            texts: Arc::new(Store::new(config::user_dir().join("text"), settings.remember_text)),
             converter: converters::Service::start(),
             kep: kep_crypto::Service::start(),
             me: OnceLock::new(),
@@ -257,6 +270,12 @@ impl Documents {
         let _ = docs.ocr.set(ocr_lasso::Service::start(dir, move |token, result| {
             if let Some(docs) = ocr_docs.upgrade() {
                 docs.notify(UiMessage::Copied { token, result });
+            }
+        }));
+        let context_docs = weak.clone();
+        let _ = docs.context.set(context::Service::new(move |outcome| {
+            if let Some(docs) = context_docs.upgrade() {
+                docs.notify(UiMessage::Context(outcome));
             }
         }));
         let engine = Engine::start(dll, move |event| {
@@ -435,7 +454,7 @@ impl Documents {
         let path = {
             let mut entries = self.entries.lock().unwrap();
             let Some(e) = entries.iter_mut().find(|e| e.id == id && !e.closing) else { return };
-            (e.converted, e.checking) = (true, true);
+            (e.converted, e.private, e.checking) = (true, true, true);
             e.path.clone()
         };
         self.notify(UiMessage::Checking(id.clone()));
@@ -562,7 +581,10 @@ impl Documents {
     }
 
     pub fn retry_with_password(&self, id: &DocId, password: String) {
-        let path = self.entries.lock().unwrap().iter().find(|e| e.id == *id).map(|e| e.path.clone());
+        let path = self.entries.lock().unwrap().iter_mut().find(|e| e.id == *id).map(|e| {
+            e.private = true;
+            e.path.clone()
+        });
         if let Some(path) = path {
             self.engine().open(id.clone(), Input { path, temporary: false }, Some(password));
         }
@@ -737,8 +759,15 @@ impl Documents {
     }
 
     /// Текст сторінки для пошуку (`UiMessage::Searchable`), а з `picture` - розпізнаний зі скану (`Recognized`).
-    pub fn look_up(&self, id: &DocId, page: Page, token: u64, picture: bool) {
+    pub fn look_up(&self, id: &DocId, page: Page, token: u64, picture: Option<ScanPage>) {
         self.engine().look_up(id.clone(), page, token, picture);
+    }
+
+    /// Робота для пошуку за змістом; відповідь - `UiMessage::Context`.
+    pub fn compare(&self, job: context::Job) {
+        if let Some(service) = self.context.get() {
+            service.run(job);
+        }
     }
 
     /// Готує офлайн OCR заздалегідь, поки користувач ще обводить фрагмент.
@@ -863,11 +892,19 @@ impl Documents {
             EngineEvent::Rendered(image) => self.notify(UiMessage::Rendered(image)),
             EngineEvent::Text { id, page, text } => self.notify(UiMessage::Text { id, page, text }),
             EngineEvent::Searchable { id, page, token, text, scan } => {
-                self.notify(UiMessage::Searchable { id, page, token, text, scan });
+                let known = scan.and_then(|scan| self.texts.load(&scan));
+                self.notify(UiMessage::Searchable { id, page, token, text, scan, known });
             }
-            EngineEvent::Pictured { id, page, token, image, size } => {
+            EngineEvent::Pictured { id, page, token, scan, image, size } => {
                 let docs = self.me.get().cloned().unwrap_or_default();
+                let private = self.entries.lock().unwrap().iter().any(|e| e.id == id && e.private);
+                let texts = self.texts.clone();
                 let done = move |result| {
+                    if let Ok(reading) = &result
+                        && !private
+                    {
+                        texts.save(&scan, reading);
+                    }
                     if let Some(docs) = docs.upgrade() {
                         docs.notify(UiMessage::Recognized { id, page, token, result });
                     }
@@ -892,6 +929,8 @@ impl Documents {
                 if let (Some(info), Some(e)) =
                     (&info, self.entries.lock().unwrap().iter_mut().find(|e| e.id == id))
                 {
+                    // Захищений паролем документ лишається захищеним і після збереження.
+                    e.private &= !e.converted;
                     (e.pages, e.dirty, e.converted) = (info.sizes.clone(), false, false);
                     e.current = path.clone();
                 }

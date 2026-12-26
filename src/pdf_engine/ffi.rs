@@ -242,6 +242,7 @@ pdfium_api! {
     fn FPDF_RenderPage(*mut c_void, Page, c_int, c_int, c_int, c_int, c_int, c_int) -> c_int;
     fn FPDFPage_HasTransparency(Page) -> c_int;
     fn FPDFPage_CountObjects(Page) -> c_int;
+    fn FPDFPage_GetAnnotCount(Page) -> c_int;
     fn FPDFPage_GetObject(Page, c_int) -> PageObject;
     fn FPDFPage_InsertObjectAtIndex(Page, PageObject, usize) -> c_int;
     fn FPDFPage_RemoveObject(Page, PageObject) -> c_int;

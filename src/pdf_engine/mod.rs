@@ -23,6 +23,7 @@ use shrink::{Shrink, Step};
 use sniffer::FileKind;
 use stamping::{Badge, StampReply, StampRequest, Stamps};
 use crate::stamps::Stamping;
+use sha2::{Digest, Sha256};
 use text_layer::{PageText, PtRect, RawChar};
 use std::{
     collections::{HashMap, VecDeque},
@@ -113,6 +114,25 @@ pub struct Extracted {
     pub skipped: usize,
 }
 
+/// Скан, текст якого треба розпізнати.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScanPage {
+    /// Відбиток вмісту: однаковий, доки не зміниться те, що на сторінці видно. Поворот на нього не впливає.
+    pub key: [u8; 32],
+    /// Чверті оберту, з якими сторінку показано.
+    pub turn: u8,
+}
+
+/// Один оберт прямокутника за годинниковою стрілкою разом зі сторінкою висотою `h`.
+fn turn_once([x0, y0, x1, y1]: PtRect, h: f32) -> PtRect {
+    [h - y1, x0, h - y0, x1]
+}
+
+/// Місце `rect` після `turns` чвертей оберту сторінки розміром `size` за годинниковою стрілкою.
+pub fn turn_rect(rect: PtRect, [w, h]: PageSize, turns: u8) -> PtRect {
+    (0..turns % 4).fold(rect, |r, i| turn_once(r, if i % 2 == 0 { h } else { w }))
+}
+
 const OCR_DPI: f32 = 300.0;
 /// Для великих форматів DPI зменшується, щоб сторона не перевищила цього розміру.
 const OCR_MAX_SIDE: f32 = 5000.0;
@@ -137,9 +157,9 @@ pub enum EngineEvent {
     Text { id: DocId, page: Page, text: Arc<PageText> },
     Extracted(Extracted),
     /// Текст сторінки для пошуку; `scan` - сторінку треба ще розпізнати.
-    Searchable { id: DocId, page: Page, token: u64, text: Arc<PageText>, scan: bool },
+    Searchable { id: DocId, page: Page, token: u64, text: Arc<PageText>, scan: Option<ScanPage> },
     /// Уся сторінка зображенням; `None` - намалювати не вдалося. `size` - у пунктах.
-    Pictured { id: DocId, page: Page, token: u64, image: Option<Snapshot>, size: PageSize },
+    Pictured { id: DocId, page: Page, token: u64, scan: ScanPage, image: Option<Snapshot>, size: PageSize },
     /// Файли додано до документа; їхні сторінки ще ніде не стоять.
     Attached { id: DocId, token: u64, sources: Vec<(u32, Arc<[PageSize]>)>, errors: Vec<String> },
     /// `info` - якщо документ тепер живе у збереженому файлі, `None` - якщо це окрема копія сторінок.
@@ -197,7 +217,7 @@ struct Lookup {
     doc: DocId,
     page: Page,
     token: u64,
-    picture: bool,
+    picture: Option<ScanPage>,
 }
 
 #[derive(Default)]
@@ -281,7 +301,7 @@ impl Engine {
     }
 
     /// Сторінка для пошуку: відповідь - `EngineEvent::Searchable`, а з `picture` - `EngineEvent::Pictured`.
-    pub fn look_up(&self, doc: DocId, page: Page, token: u64, picture: bool) {
+    pub fn look_up(&self, doc: DocId, page: Page, token: u64, picture: Option<ScanPage>) {
         self.shared.0.lock().unwrap().lookups.push_back(Lookup { doc, page, token, picture });
         self.shared.1.notify_one();
     }
@@ -476,13 +496,13 @@ fn run(dll: &Path, shared: &Shared, on_event: impl Fn(EngineEvent)) {
             Task::LookUp(Lookup { doc: id, page, token, picture }) => {
                 // Відповідь потрібна завжди: пошук рахує сторінки, на які чекає.
                 let mut doc = docs.get_mut(&id).and_then(|d| d.source(page)).zip(pdfium.as_ref().ok());
-                on_event(if picture {
+                on_event(if let Some(scan) = picture {
                     let size = doc.as_ref().map_or(A4, |(d, _)| page.turned(d.sizes[page.index as usize]));
                     let image = doc.and_then(|(d, api)| d.snapshot(api, page, [0.0, 0.0, size[0], size[1]]));
-                    EngineEvent::Pictured { id, page, token, image, size }
+                    EngineEvent::Pictured { id, page, token, scan, image, size }
                 } else {
                     let text = doc.as_mut().map(|(d, api)| d.text(api, page)).unwrap_or_default();
-                    let scan = doc.is_some_and(|(d, api)| d.needs_ocr(api, page, &text));
+                    let scan = doc.and_then(|(d, api)| d.needs_ocr(api, page, &text).then(|| d.scan_page(api, page, &text)));
                     EngineEvent::Searchable { id, page, token, text: Arc::new(text), scan }
                 });
             }
@@ -618,6 +638,32 @@ fn open_input(input: &Input, own: bool) -> Result<File, OpenError> {
 
 fn read_failed(e: std::io::Error) -> OpenError {
     OpenError::Failed(format!("Не вдалося прочитати файл: {e}"))
+}
+
+/// # Safety
+/// `object` має належати завантаженій сторінці.
+unsafe fn hash_object(api: &Pdfium, object: ffi::PageObject, hash: &mut Sha256, depth: usize) {
+    const DEPTH: usize = 8;
+    // SAFETY: буфер має розмір, який назвав сам PDFium.
+    unsafe {
+        let kind = (api.FPDFPageObj_GetType)(object);
+        let mut bounds = [0.0f32; 4];
+        let [left, bottom, right, top] = &mut bounds;
+        (api.FPDFPageObj_GetBounds)(object, left, bottom, right, top);
+        hash.update(kind.to_le_bytes());
+        bounds.iter().for_each(|v| hash.update(((v * 10.0).round() as i32).to_le_bytes()));
+        if kind == ffi::OBJECT_IMAGE {
+            let size = (api.FPDFImageObj_GetImageDataRaw)(object, ptr::null_mut(), 0);
+            let mut data = vec![0u8; size as usize];
+            (api.FPDFImageObj_GetImageDataRaw)(object, data.as_mut_ptr().cast(), size);
+            hash.update(size.to_le_bytes());
+            hash.update(data);
+        } else if kind == ffi::OBJECT_FORM && depth < DEPTH {
+            for i in 0..(api.FPDFFormObj_CountObjects)(object).max(0) {
+                hash_object(api, (api.FPDFFormObj_GetObject)(object, i as c_ulong), hash, depth + 1);
+            }
+        }
+    }
 }
 
 impl SourceSet {
@@ -891,6 +937,31 @@ impl OpenDocument {
         // Якщо текст є, розпізнаємо лише велике зображення, а не логотип.
         let enough = if visible < 20 { 0.02 } else { 0.25 };
         pictures > w * h * enough || visible < 20 && objects > visible.div_ceil(8) + 2
+    }
+
+    /// Відбиток того, що розпізнаватиме OCR: зображення, літери, місця всіх об'єктів.
+    fn scan_page(&mut self, api: &Pdfium, which: Page, text: &PageText) -> ScanPage {
+        /// Збільшити, якщо розпізнавання стане помітно іншим: старі записи тоді не підійдуть.
+        const VERSION: u8 = 1;
+        let mut hash = Sha256::new();
+        hash.update([VERSION]);
+        let [w, h] = self.sizes[which.index as usize];
+        for side in [w.min(h), w.max(h)] {
+            hash.update(((side * 10.0).round() as i32).to_le_bytes());
+        }
+        let mut turn = which.turn;
+        text.chars().iter().for_each(|c| hash.update(u32::from(*c).to_le_bytes()));
+        if let Some(page) = self.page(api, which.index as usize) {
+            // SAFETY: сторінка завантажена, а її об'єкти живуть разом із нею.
+            unsafe {
+                turn = ((api.FPDFPage_GetRotation)(page).rem_euclid(4) as u8 + turn) % 4;
+                hash.update((api.FPDFPage_GetAnnotCount)(page).to_le_bytes());
+                for i in 0..(api.FPDFPage_CountObjects)(page) {
+                    hash_object(api, (api.FPDFPage_GetObject)(page, i), &mut hash, 0);
+                }
+            }
+        }
+        ScanPage { key: hash.finalize().into(), turn }
     }
 
     /// Видимі символи ділянки в пікселях її знімка.

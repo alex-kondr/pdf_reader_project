@@ -97,6 +97,17 @@ impl PageModel {
         true
     }
 
+    /// Кожну сторінку на свою кількість чвертей; скасовується одним кроком.
+    pub fn turn(&mut self, turns: &[(usize, u8)]) {
+        let mut pages = self.pages.to_vec();
+        for (i, turn) in turns {
+            if let Some(p) = pages.get_mut(*i) {
+                p.turn = (p.turn + turn) % 4;
+            }
+        }
+        self.commit(pages);
+    }
+
     pub fn rotate(&mut self, which: &BTreeSet<usize>, quarter_turns: u8) {
         let mut pages = self.pages.to_vec();
         for (_, p) in pages.iter_mut().enumerate().filter(|(i, _)| which.contains(i)) {

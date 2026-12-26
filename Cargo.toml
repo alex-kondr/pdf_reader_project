@@ -19,6 +19,7 @@ kep_helper = { path = "kep_helper" }
 libloading = "0.8"
 lopdf = { version = "0.48", default-features = false, features = ["rayon"] }
 memchr = "2.8.4"
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dynamic", "std"] }
 raw-window-handle = "0.6"
 rfd = "0.18"
 serde = { version = "1", features = ["derive"] }

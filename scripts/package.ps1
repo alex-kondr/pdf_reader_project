@@ -64,6 +64,9 @@ function Read-Constant($file, $name) {
 }
 & "$inno\tools\ISCC.exe" /Qp "/DVersion=$version" "/DStage=$stage" "/DOutput=$dist" `
     "/DNaps2Version=$(Read-Constant 'scanner\naps2.rs' 'VERSION')" "/DNaps2Url=$(Read-Constant 'scanner\naps2.rs' 'URL')" `
+    "/DRuntimeUrl=$(Read-Constant 'context\mod.rs' 'RUNTIME_URL')" "/DRuntimeHash=$(Read-Constant 'context\mod.rs' 'RUNTIME_SHA256')" `
+    "/DModelUrl=$(Read-Constant 'context\mod.rs' 'MODEL_URL')" "/DModelHash=$(Read-Constant 'context\mod.rs' 'MODEL_SHA256')" `
+    "/DVocabularyUrl=$(Read-Constant 'context\mod.rs' 'VOCABULARY_URL')" "/DVocabularyHash=$(Read-Constant 'context\mod.rs' 'VOCABULARY_SHA256')" `
     "/DNaps2Hash=$(Read-Constant 'scanner\naps2.rs' 'SHA256')" "/DKepUrl=$(Read-Constant 'modules.rs' 'KEP_URL')" "$root\scripts\setup.iss"
 if ($LASTEXITCODE) { throw 'Inno Setup: помилка' }
 Remove-Item $stage -Recurse -Force

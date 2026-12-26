@@ -31,8 +31,8 @@ pub fn text(url: &str) -> Result<Option<String>, String> {
     response.body_mut().with_config().limit(4 << 20).read_to_string().map(Some).map_err(|e| e.to_string())
 }
 
-/// Завантажує файл і звіряє контрольну суму. Файл із хибною сумою не лишається на диску.
-pub fn file(url: &str, target: &Path, sha256: &str, cancel: &AtomicBool, mut progress: impl FnMut(u64, u64)) -> Result<(), String> {
+/// Завантажує файл і звіряє контрольну суму, якщо вона відома. Файл із хибною сумою не лишається на диску.
+pub fn file(url: &str, target: &Path, sha256: Option<&str>, cancel: &AtomicBool, mut progress: impl FnMut(u64, u64)) -> Result<(), String> {
     let result = (|| {
         let mut response = agent(Duration::from_secs(20)).get(url).call().map_err(|e| e.to_string())?;
         let total = response.headers().get("content-length").and_then(|v| v.to_str().ok()?.parse().ok()).unwrap_or(0);
@@ -53,7 +53,7 @@ pub fn file(url: &str, target: &Path, sha256: &str, cancel: &AtomicBool, mut pro
             progress(done, total);
         }
         out.sync_all().map_err(|e| e.to_string())?;
-        if hex(&hash.finalize()).eq_ignore_ascii_case(sha256) {
+        if sha256.is_none_or(|s| hex(&hash.finalize()).eq_ignore_ascii_case(s)) {
             Ok(())
         } else {
             Err("контрольна сума не збігається: файл пошкоджено або підмінено".into())
@@ -63,6 +63,26 @@ pub fn file(url: &str, target: &Path, sha256: &str, cancel: &AtomicBool, mut pro
         let _ = fs::remove_file(target);
     }
     result
+}
+
+/// Чи має готовий файл таку контрольну суму.
+pub fn matches(file: &Path, sha256: &str) -> Result<bool, String> {
+    let mut hash = Sha256::new();
+    std::io::copy(&mut File::open(file).map_err(|e| e.to_string())?, &mut HashWriter(&mut hash)).map_err(|e| e.to_string())?;
+    Ok(hex(&hash.finalize()).eq_ignore_ascii_case(sha256))
+}
+
+struct HashWriter<'a>(&'a mut Sha256);
+
+impl Write for HashWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 fn hex(bytes: &[u8]) -> String {

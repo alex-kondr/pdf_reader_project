@@ -1,6 +1,7 @@
 //! Область перегляду: безперервна стрічка сторінок, зум, прокручування, кеш текстур.
 
 use crate::{
+    look,
     pdf_engine::{
         DocId, PageSize, RenderRequest, RenderedImage,
         page_model::{Page, PageModel, Pages},
@@ -135,6 +136,8 @@ pub struct View {
     pub selection: Selection,
     drag: Option<Drag>,
     pub actions: Vec<Action>,
+    /// Знайдене пошуком: сторінка, місце, чи це поточний результат. Задається щокадру.
+    pub marks: Vec<(usize, PtRect, bool)>,
     /// Макет штампів; задається щокадру.
     pub overlays: Vec<Overlay>,
 }
@@ -154,6 +157,7 @@ impl View {
             selection: Selection::default(),
             drag: None,
             actions: Vec::new(),
+            marks: Vec::new(),
             overlays: Vec::new(),
         }
     }
@@ -227,6 +231,34 @@ impl View {
         // Без масштабу місця сторінки ще не знаємо.
         self.start = page;
         self.scroll.y = self.layout.top(page, self.scale) - GAP;
+    }
+
+    /// Сторінки, які видно на екрані.
+    pub fn shown_pages(&self) -> std::ops::Range<usize> {
+        if self.scale <= 0.0 {
+            return 0..0;
+        }
+        self.layout.page_at(self.scroll.y, self.scale)..self.layout.page_at(self.scroll.y + self.viewport.y, self.scale) + 1
+    }
+
+    /// Прокручує до місця на сторінці, якщо його не видно.
+    pub fn reveal(&mut self, page: usize, rect: PtRect) {
+        /// Стільки точок лишається між місцем і краєм області.
+        const MARGIN: f64 = 40.0;
+        if self.scale <= 0.0 {
+            return self.go_to(page);
+        }
+        let r = rect.map(|v| f64::from(v) * self.scale);
+        let top = self.layout.top(page, self.scale);
+        let seen = top + r[1] >= self.scroll.y + MARGIN && top + r[3] <= self.scroll.y + self.viewport.y - MARGIN;
+        if !seen {
+            self.scroll.y = top + r[1] - self.viewport.y / 3.0;
+        }
+        let left = self.page_left(page);
+        if left + r[0] < 0.0 || left + r[2] > self.viewport.x {
+            self.scroll.x += left + (r[0] + r[2] - self.viewport.x) / 2.0;
+        }
+        self.clamp_scroll();
     }
 
     pub fn scroll_by(&mut self, x: f64, y: f64) {
@@ -481,6 +513,7 @@ impl View {
             let full = [(w * ppp).round().max(1.0), (h * ppp).round().max(1.0)];
             let rect = Rect::from_min_size(min, vec2((full[0] / ppp) as f32, (full[1] / ppp) as f32));
 
+            look::sheet_shadow(&painter, rect, ui.visuals().dark_mode);
             painter.rect_filled(rect, 0.0, Color32::WHITE);
             let whole = whole_page_request(doc, self.shown[page], full);
             let textures = cache.touch(doc, self.shown[page]);
@@ -525,6 +558,14 @@ impl View {
                     painter.rect_filled(to_screen(r), 0.0, Color32::from_rgba_unmultiplied(30, 110, 255, 80));
                 }
             }
+            for (_, r, current) in self.marks.iter().filter(|m| page == m.0) {
+                let at = to_screen(*r).expand(1.5);
+                let color = if *current { [255, 120, 0] } else { [255, 205, 0] };
+                painter.rect_filled(at, 2.0, Color32::from_rgba_unmultiplied(color[0], color[1], color[2], 95));
+                if *current {
+                    painter.rect_stroke(at, 2.0, Stroke::new(1.5, Color32::from_rgb(210, 80, 0)), StrokeKind::Outside);
+                }
+            }
             for o in self.overlays.iter().filter(|o| page == o.page) {
                 let at = to_screen(o.rect);
                 let color = if o.warn { Color32::from_rgb(220, 90, 0) } else { Color32::from_rgb(20, 110, 230) };
@@ -539,7 +580,7 @@ impl View {
                 painter.rect_filled(to_screen(r), 0.0, color.gamma_multiply(0.12));
                 painter.rect_stroke(to_screen(r), 0.0, Stroke::new(1.5, color), StrokeKind::Inside);
             }
-            painter.rect_stroke(rect, 0.0, Stroke::new(1.0, Color32::from_black_alpha(60)), StrokeKind::Outside);
+            painter.rect_stroke(rect, 0.0, Stroke::new(1.0, Color32::from_black_alpha(30)), StrokeKind::Outside);
         }
 
         wanted.append(&mut details);

@@ -8,6 +8,7 @@ use crate::{
     config::{self, KepSettings, Settings, WindowMode},
     ipc_server::{DocInfo, Handler, Node, now_ms},
     kep_crypto::{self, Refusal, Summary, auto_pair::{self, Targets}, client},
+    modules::{self, Module},
     ocr_lasso::{self, Gemini, Outcome},
     page_editor::converters,
     pdf_engine::{
@@ -20,7 +21,7 @@ use crate::{
         text_layer::PageText,
     },
     printing::{self, Failure, Options, Paper, Sheet},
-    scanner::{self, Device, Driver, Profile, Scan, naps2},
+    scanner::{self, Device, Driver, Profile, Scan},
     stamps::Stamping,
     viewer,
     win_pipe::BrokerLock,
@@ -44,7 +45,10 @@ use std::{
 use zeroize::Zeroizing;
 use windows::Win32::{
     Foundation::{HWND, LPARAM, POINT, WPARAM},
-    Graphics::Gdi::ScreenToClient,
+    Graphics::{
+        Dwm::{DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DwmSetWindowAttribute},
+        Gdi::ScreenToClient,
+    },
     UI::WindowsAndMessaging::{
         GetCursorPos, IsIconic, PostMessageW, SW_HIDE, SW_RESTORE, SetForegroundWindow, ShowWindow, ShowWindowAsync, WM_CLOSE,
     },
@@ -78,6 +82,10 @@ pub enum UiMessage {
     Closed(DocId),
     Rendered(RenderedImage),
     Text { id: DocId, page: Page, text: Arc<PageText> },
+    /// Сторінка для пошуку; `scan` - текст треба ще розпізнати. `token` - з `Documents::look_up`.
+    Searchable { id: DocId, page: Page, token: u64, text: Arc<PageText>, scan: bool },
+    /// Розпізнана сторінка.
+    Recognized { id: DocId, page: Page, token: u64, result: Result<PageText, String> },
     /// Текст або таблиця для буфера обміну; `token` - з `Documents::extract`.
     Copied { token: u64, result: Outcome },
     /// Файли готові до вставлення; `token` - з `Documents::attach`.
@@ -90,7 +98,7 @@ pub enum UiMessage {
     /// Зовнішня програма просить закрити документ із незбереженими змінами.
     CloseRequested(DocId),
     /// Хід стиснення; `token` - з `Documents::shrink`.
-    Shrinking { token: u64, done: usize, total: usize },
+    Shrinking { token: u64, progress: shrink::Progress },
     Shrunk { token: u64, outcome: shrink::Outcome },
     /// Хід друку; `token` - з `Documents::print`.
     Printing { token: u64, done: usize, total: usize },
@@ -101,8 +109,8 @@ pub enum UiMessage {
     Scanning { token: u64, pages: usize },
     /// `None` - скасовано.
     Scanned { token: u64, result: Result<Option<Scan>, String> },
-    ModuleProgress { done: u64, total: u64 },
-    ModuleInstalled(Result<(), String>),
+    ModuleProgress { module: Module, done: u64, total: u64 },
+    ModuleInstalled { module: Module, result: Result<(), String> },
     /// Стільки сторінок із битим шрифтом лишилися нерозпізнаними.
     Skipped { token: u64, pages: usize },
 }
@@ -181,6 +189,7 @@ impl Entry {
 pub struct Documents {
     engine: OnceLock<Engine>,
     ocr: OnceLock<ocr_lasso::Service>,
+    page_ocr: ocr_lasso::pages::Pool,
     converter: converters::Service,
     kep: kep_crypto::Service,
     me: OnceLock<Weak<Self>>,
@@ -227,6 +236,7 @@ impl Documents {
         let docs = Arc::new(Self {
             engine: OnceLock::new(),
             ocr: OnceLock::new(),
+            page_ocr: ocr_lasso::pages::Pool::new(config::exe_dir().unwrap_or_default()),
             converter: converters::Service::start(),
             kep: kep_crypto::Service::start(),
             me: OnceLock::new(),
@@ -288,6 +298,12 @@ impl Documents {
     fn window(&self) -> Option<HWND> {
         let raw = self.hwnd.load(Ordering::Relaxed);
         (raw != 0).then_some(HWND(raw as _))
+    }
+
+    pub fn color_title(&self, background: egui::Color32, text: egui::Color32) {
+        if let Some(hwnd) = self.window() {
+            color_title(hwnd, background, text);
+        }
     }
 
     pub fn is_minimized(&self) -> bool {
@@ -364,18 +380,18 @@ impl Documents {
     }
 
     /// Результат - `UiMessage::ModuleInstalled`.
-    pub fn install_scan_module(self: &Arc<Self>, cancel: Arc<AtomicBool>) {
+    pub fn install_module(self: &Arc<Self>, (module, cancel): modules::Order) {
         let docs = self.clone();
         std::thread::spawn(move || {
             let mut shown = 0;
-            let result = naps2::install(&cancel, |done, total| {
+            let result = module.install(&cancel, |done, total| {
                 // Повідомлення щомегабайта, а не на кожен пакет.
-                if done >> 20 != shown {
+                if done >> 20 != shown || done == total {
                     shown = done >> 20;
-                    docs.notify(UiMessage::ModuleProgress { done, total });
+                    docs.notify(UiMessage::ModuleProgress { module, done, total });
                 }
             });
-            docs.notify(UiMessage::ModuleInstalled(result));
+            docs.notify(UiMessage::ModuleInstalled { module, result });
         });
     }
 
@@ -720,6 +736,11 @@ impl Documents {
         self.engine().load_text(id.clone(), page);
     }
 
+    /// Текст сторінки для пошуку (`UiMessage::Searchable`), а з `picture` - розпізнаний зі скану (`Recognized`).
+    pub fn look_up(&self, id: &DocId, page: Page, token: u64, picture: bool) {
+        self.engine().look_up(id.clone(), page, token, picture);
+    }
+
     /// Готує офлайн OCR заздалегідь, поки користувач ще обводить фрагмент.
     pub fn warm_ocr(&self) {
         if let Some(ocr) = self.ocr.get() {
@@ -841,6 +862,21 @@ impl Documents {
             }
             EngineEvent::Rendered(image) => self.notify(UiMessage::Rendered(image)),
             EngineEvent::Text { id, page, text } => self.notify(UiMessage::Text { id, page, text }),
+            EngineEvent::Searchable { id, page, token, text, scan } => {
+                self.notify(UiMessage::Searchable { id, page, token, text, scan });
+            }
+            EngineEvent::Pictured { id, page, token, image, size } => {
+                let docs = self.me.get().cloned().unwrap_or_default();
+                let done = move |result| {
+                    if let Some(docs) = docs.upgrade() {
+                        docs.notify(UiMessage::Recognized { id, page, token, result });
+                    }
+                };
+                match image {
+                    Some(image) => self.page_ocr.read(&image, size, done),
+                    None => done(Err("Сторінку не вдалося намалювати.".into())),
+                }
+            }
             EngineEvent::Extracted(extracted) => self.on_extracted(extracted),
             EngineEvent::Attached { id, token: REPORT_TOKEN, sources, .. } => {
                 let summary = self.entries.lock().unwrap().iter().find(|e| e.id == id).and_then(|e| e.kep.clone());
@@ -869,7 +905,7 @@ impl Documents {
                 }
                 self.notify(UiMessage::Saved { id, path, info, stamped: stamped.is_some() });
             }
-            EngineEvent::Shrinking { token, done, total } => self.notify(UiMessage::Shrinking { token, done, total }),
+            EngineEvent::Shrinking { token, progress } => self.notify(UiMessage::Shrinking { token, progress }),
             EngineEvent::Shrunk { token, outcome } => self.notify(UiMessage::Shrunk { token, outcome }),
             EngineEvent::SaveFailed { id, error } => self.notify(UiMessage::SaveFailed { id, error }),
         }
@@ -988,6 +1024,16 @@ impl Handler for Documents {
                 let _ = SetForegroundWindow(h);
             }
         }
+    }
+}
+
+/// Заголовок вікна кольору самої програми: інакше у світлій темі чорна назва губиться на темному акценті Windows.
+/// Windows 10 цього не вміє й лишає свій колір.
+pub fn color_title(hwnd: HWND, background: egui::Color32, text: egui::Color32) {
+    for (attribute, color) in [(DWMWA_CAPTION_COLOR, background), (DWMWA_TEXT_COLOR, text)] {
+        let color = u32::from_le_bytes([color.r(), color.g(), color.b(), 0]);
+        // SAFETY: вікно наше, а значення живе до кінця виклику.
+        let _ = unsafe { DwmSetWindowAttribute(hwnd, attribute, (&raw const color).cast(), 4) };
     }
 }
 

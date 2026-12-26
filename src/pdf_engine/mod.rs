@@ -136,6 +136,10 @@ pub enum EngineEvent {
     Rendered(RenderedImage),
     Text { id: DocId, page: Page, text: Arc<PageText> },
     Extracted(Extracted),
+    /// Текст сторінки для пошуку; `scan` - сторінку треба ще розпізнати.
+    Searchable { id: DocId, page: Page, token: u64, text: Arc<PageText>, scan: bool },
+    /// Уся сторінка зображенням; `None` - намалювати не вдалося. `size` - у пунктах.
+    Pictured { id: DocId, page: Page, token: u64, image: Option<Snapshot>, size: PageSize },
     /// Файли додано до документа; їхні сторінки ще ніде не стоять.
     Attached { id: DocId, token: u64, sources: Vec<(u32, Arc<[PageSize]>)>, errors: Vec<String> },
     /// `info` - якщо документ тепер живе у збереженому файлі, `None` - якщо це окрема копія сторінок.
@@ -144,7 +148,7 @@ pub enum EngineEvent {
     SaveFailed { id: DocId, error: String },
     Stamp(StampReply),
     /// Хід стиснення; `total` = 0, доки зображення ще шукають.
-    Shrinking { token: u64, done: usize, total: usize },
+    Shrinking { token: u64, progress: shrink::Progress },
     Shrunk { token: u64, outcome: shrink::Outcome },
 }
 
@@ -188,9 +192,19 @@ struct Job {
     out: Extracted,
 }
 
+/// Сторінка для пошуку: спершу її текст, а якщо це скан - зображення для OCR.
+struct Lookup {
+    doc: DocId,
+    page: Page,
+    token: u64,
+    picture: bool,
+}
+
 #[derive(Default)]
 struct Queue {
     commands: VecDeque<Command>,
+    /// Пошук чергується з рендером, щоб сторінки гортались і під час розпізнавання.
+    lookups: VecDeque<Lookup>,
     wanted: VecDeque<RenderRequest>,
     /// Рендериться просто зараз; UI ще не знає про результат і може попросити його знову.
     rendering: Option<RenderRequest>,
@@ -266,6 +280,12 @@ impl Engine {
         self.push(Command::Text { id, page });
     }
 
+    /// Сторінка для пошуку: відповідь - `EngineEvent::Searchable`, а з `picture` - `EngineEvent::Pictured`.
+    pub fn look_up(&self, doc: DocId, page: Page, token: u64, picture: bool) {
+        self.shared.0.lock().unwrap().lookups.push_back(Lookup { doc, page, token, picture });
+        self.shared.1.notify_one();
+    }
+
     /// Відповідь - `EngineEvent::Extracted` із тим самим `token`.
     pub fn extract(&self, doc: DocId, pages: Pages, source: Source, token: u64, mode: Mode) {
         let out = Extracted { token, mode, parts: Vec::new(), skipped: 0 };
@@ -299,6 +319,7 @@ enum Task {
     Render(RenderRequest),
     Extract(Job),
     Shrink(Box<Shrink>),
+    LookUp(Lookup),
 }
 
 fn run(dll: &Path, shared: &Shared, on_event: impl Fn(EngineEvent)) {
@@ -309,6 +330,7 @@ fn run(dll: &Path, shared: &Shared, on_event: impl Fn(EngineEvent)) {
     let mut job_turn = true;
     let mut shrinks: VecDeque<Box<Shrink>> = VecDeque::new();
     let mut shrink_turn = true;
+    let mut lookup_turn = true;
     let mut stamps = Stamps::new(crate::stamps::dir());
 
     loop {
@@ -332,6 +354,13 @@ fn run(dll: &Path, shared: &Shared, on_event: impl Fn(EngineEvent)) {
                     break Task::Shrink(s);
                 }
                 shrink_turn = true;
+                if (lookup_turn || queue.wanted.is_empty())
+                    && let Some(l) = queue.lookups.pop_front()
+                {
+                    lookup_turn = false;
+                    break Task::LookUp(l);
+                }
+                lookup_turn = true;
                 if let Some(r) = queue.wanted.pop_front() {
                     queue.rendering = Some(r.clone());
                     break Task::Render(r);
@@ -415,15 +444,16 @@ fn run(dll: &Path, shared: &Shared, on_event: impl Fn(EngineEvent)) {
                 shrinks.push_back(Box::new(Shrink::new(id, token, request)));
             }
             Task::Shrink(mut current) => {
+                let token = current.token;
+                let report = |progress| on_event(EngineEvent::Shrinking { token, progress });
                 let step = match (docs.get_mut(&current.doc), &pdfium) {
-                    (Some(doc), Ok(api)) => current.step(api, doc),
+                    (Some(doc), Ok(api)) => current.step(api, doc, &report),
                     _ => Step::Finished(shrink::Outcome::Cancelled),
                 };
-                let token = current.token;
                 on_event(match step {
-                    Step::Continue { done, total } => {
+                    Step::Continue(progress) => {
                         shrinks.push_front(current);
-                        EngineEvent::Shrinking { token, done, total }
+                        EngineEvent::Shrinking { token, progress }
                     }
                     Step::Finished(outcome) => EngineEvent::Shrunk { token, outcome },
                 });
@@ -442,6 +472,19 @@ fn run(dll: &Path, shared: &Shared, on_event: impl Fn(EngineEvent)) {
                 } else {
                     job = Some(current);
                 }
+            }
+            Task::LookUp(Lookup { doc: id, page, token, picture }) => {
+                // Відповідь потрібна завжди: пошук рахує сторінки, на які чекає.
+                let mut doc = docs.get_mut(&id).and_then(|d| d.source(page)).zip(pdfium.as_ref().ok());
+                on_event(if picture {
+                    let size = doc.as_ref().map_or(A4, |(d, _)| page.turned(d.sizes[page.index as usize]));
+                    let image = doc.and_then(|(d, api)| d.snapshot(api, page, [0.0, 0.0, size[0], size[1]]));
+                    EngineEvent::Pictured { id, page, token, image, size }
+                } else {
+                    let text = doc.as_mut().map(|(d, api)| d.text(api, page)).unwrap_or_default();
+                    let scan = doc.is_some_and(|(d, api)| d.needs_ocr(api, page, &text));
+                    EngineEvent::Searchable { id, page, token, text: Arc::new(text), scan }
+                });
             }
             Task::Render(request) => {
                 if let (Some(doc), Ok(api)) = (docs.get_mut(&request.doc).and_then(|d| d.source(request.page)), &pdfium) {
@@ -814,6 +857,40 @@ impl OpenDocument {
             (api.FPDFText_ClosePage)(text);
             PageText::new(chars)
         }
+    }
+
+    /// Чи доведеться розпізнавати сторінку, щоб знайти на ній текст.
+    fn needs_ocr(&mut self, api: &Pdfium, which: Page, text: &PageText) -> bool {
+        /// Стільки тексту на скані вже не буває випадково: колонтитул чи штамп коротші.
+        const ENOUGH: usize = 400;
+        let (visible, hidden) = text.letters();
+        if visible > 0 && text.is_broken(0..usize::MAX) {
+            return true;
+        }
+        // Невидимий текст над сканом залишила інша програма розпізнавання.
+        if visible >= ENOUGH || hidden >= 20 {
+            return false;
+        }
+        let index = which.index as usize;
+        let [w, h] = self.sizes[index];
+        let Some(page) = self.page(api, index) else { return false };
+        let (mut pictures, mut objects) = (0.0, 0);
+        // SAFETY: сторінка завантажена, а її об'єкти живуть разом із нею.
+        unsafe {
+            for i in 0..(api.FPDFPage_CountObjects)(page) {
+                let object = (api.FPDFPage_GetObject)(page, i);
+                objects += 1;
+                if matches!((api.FPDFPageObj_GetType)(object), ffi::OBJECT_IMAGE | ffi::OBJECT_FORM) {
+                    let [mut left, mut bottom, mut right, mut top] = [0.0; 4];
+                    (api.FPDFPageObj_GetBounds)(object, &mut left, &mut bottom, &mut right, &mut top);
+                    pictures += ((right - left) * (top - bottom)).max(0.0);
+                }
+            }
+        }
+        // Майже без тексту: скан, картинка з текстом або літери, перетворені на контури.
+        // Якщо текст є, розпізнаємо лише велике зображення, а не логотип.
+        let enough = if visible < 20 { 0.02 } else { 0.25 };
+        pictures > w * h * enough || visible < 20 && objects > visible.div_ceil(8) + 2
     }
 
     /// Видимі символи ділянки в пікселях її знімка.

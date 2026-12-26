@@ -3,6 +3,7 @@
 use super::{Date, Grid, Placed, Rect, Slot, Stamping, ink_finder::Ink, ink_finder::{MAX_EMPTY, TOLERANCE}, moved};
 use crate::{
     config::StampSettings,
+    look,
     pdf_engine::{
         DocId,
         page_model::Page,
@@ -338,24 +339,20 @@ impl Panel {
     pub fn show(&mut self, ui: &mut Ui, draft: &mut Draft, size: [f32; 2], settings: &StampSettings, keys: bool) -> Vec<Answer> {
         let mut answers = Vec::new();
         let mut new = settings.clone();
-        ui.horizontal(|ui| {
-            ui.heading("Штампи");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("×").on_hover_text("Закрити (F2 або Esc)").clicked() {
-                    self.open = false;
-                }
-            });
-        });
-        ui.add_space(4.0);
-        egui::Grid::new("stamp-fields").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
-            ui.label("Вхідний номер:");
-            let number = ui.add(egui::TextEdit::singleline(&mut draft.number).desired_width(110.0));
+        if look::panel_title(ui, "Штампи", "Закрити (F2 або Esc)") {
+            self.open = false;
+        }
+        ui.add_space(6.0);
+        egui::Grid::new("stamp-fields").num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
+            ui.label("Вхідний номер");
+            ui.label("Дата");
+            ui.end_row();
+            let field = |text| egui::TextEdit::singleline(text).desired_width(118.0).margin(egui::Margin::symmetric(9, 6));
+            let number = ui.add(field(&mut draft.number));
             if std::mem::take(&mut self.focus_number) {
                 number.request_focus();
             }
-            ui.end_row();
-            ui.label("Дата:");
-            let date = ui.add(egui::TextEdit::singleline(&mut self.date).desired_width(110.0));
+            let date = ui.add(field(&mut self.date));
             ui.end_row();
             let enter = ui.input(|i| i.modifiers.is_none() && i.key_pressed(Key::Enter));
             let ours = number.lost_focus() || date.lost_focus() || ui.memory(|m| m.focused().is_none());
@@ -374,12 +371,12 @@ impl Panel {
         }
 
         for (row, (title, slots)) in [("Верхній штамп", Slot::TOP), ("Нижній штамп", Slot::BOTTOM)].into_iter().enumerate() {
-            ui.add_space(6.0);
-            ui.label(RichText::new(title).strong());
+            ui.add_space(8.0);
+            ui.label(look::bold(title, 14.0));
             for slot in slots.into_iter().map(Some).chain([None]) {
                 let missing = slot.is_some_and(|s| matches!(self.slots.get(&s), Some(Status::Empty | Status::Broken(_))));
                 let text = if missing { format!("{} (немає шаблону)", slot_label(slot)) } else { slot_label(slot).into() };
-                ui.radio_value(&mut self.chosen[row], slot, text);
+                look::choice(ui, &mut self.chosen[row], slot, &text);
             }
         }
         // Штамп, підставлений за перевіркою підпису, не стає звичним вибором.
@@ -424,13 +421,12 @@ impl Panel {
             draft.find_places(&Grid::of(size));
         }
         ui.add_space(8.0);
-        let wide = vec2(ui.available_width(), 30.0);
-        let apply = egui::Button::new(RichText::new("Накласти штампи і зберегти").strong()).min_size(wide);
-        if ui.add_enabled(keys && ready.is_ok(), apply).on_hover_text("Enter").clicked() {
+        let apply = look::primary(ui, "Накласти штампи і зберегти");
+        if look::wide(ui, keys && ready.is_ok(), 38.0, apply).on_hover_text("Enter").clicked() {
             self.queued = Some(false);
         }
-        let copy = egui::Button::new("Зберегти копію як...").min_size(vec2(wide.x, 24.0));
-        if ui.add_enabled(keys && ready.is_ok(), copy).clicked() {
+        let copy = egui::Button::new("Зберегти копію як...");
+        if look::wide(ui, keys && ready.is_ok(), 32.0, copy).clicked() {
             self.queued = Some(true);
         }
         match ready {
@@ -455,7 +451,7 @@ impl Panel {
             return None;
         }
         let mut answer = None;
-        let response = egui::Modal::new(egui::Id::unique("stamp-manager")).show(ctx, |ui| {
+        let response = egui::Modal::new(egui::Id::unique("stamp-manager")).frame(look::modal(ctx)).show(ctx, |ui| {
             ui.set_width(560.0);
             ui.heading("Шаблони штампів");
             ui.label(

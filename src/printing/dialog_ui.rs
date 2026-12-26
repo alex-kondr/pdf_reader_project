@@ -4,6 +4,7 @@ use super::{Capabilities, Catalog, Duplex, Options, Paper, Sheet, format_range, 
 use crate::{
     branding,
     config::Settings,
+    look,
     pdf_engine::{DocId, PageSize, page_model::Pages},
 };
 use eframe::egui::{self, Key, Modifiers, RichText, Ui};
@@ -98,6 +99,11 @@ impl Dialog {
         dialog
     }
 
+    /// У кінець документа додано сторінки, наприклад протокол підпису.
+    pub fn set_pages(&mut self, pages: Pages, sizes: Arc<[PageSize]>) {
+        (self.pages, self.sizes) = (pages, sizes);
+    }
+
     /// Конверти друкуються на своєму принтері й без підгонки до А4.
     fn set_a6(&mut self, on: bool, settings: &Settings) {
         self.a6 = on;
@@ -148,7 +154,7 @@ impl Dialog {
         // Поки відкрито список принтерів, Enter і Esc належать йому.
         let popup = egui::Popup::is_any_open(ctx);
         let (mut print, mut cancel) = (false, false);
-        egui::Modal::new(egui::Id::unique("print")).show(ctx, |ui| {
+        egui::Modal::new(egui::Id::unique("print")).frame(look::modal(ctx)).show(ctx, |ui| {
             ui.set_width(430.0);
             ui.heading("Друк");
             ui.label(RichText::new(&self.title).weak());
@@ -202,7 +208,8 @@ impl Dialog {
             });
             ui.add_space(12.0);
             ui.horizontal(|ui| {
-                print = ui.add_enabled(ready, egui::Button::new(RichText::new("Друкувати").strong())).clicked();
+                let main = look::primary(ui, "Друкувати");
+                print = ui.add_enabled(ready, main).clicked();
                 cancel = ui.button("Скасувати").clicked();
                 if !self.printer.is_empty() && known.is_none() {
                     ui.spinner();

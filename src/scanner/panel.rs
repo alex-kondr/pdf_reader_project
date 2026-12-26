@@ -1,24 +1,18 @@
 //! Вікно налаштування сканерів: профілі кнопок, пошук пристроїв, завантаження модуля.
 
-use super::{Device, Driver, Place, Profile, ScanSettings, Shades, Source, naps2, titles};
-use eframe::egui::{self, Key, Modifiers, RichText, Ui};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use super::{Device, Driver, Place, Profile, ScanSettings, Shades, Source, titles};
+use crate::{
+    look,
+    modules::{Module, Modules, Order},
 };
+use eframe::egui::{self, Key, Modifiers, RichText, Ui};
 
 pub enum Answer {
     /// Опитати ці драйвери.
     Search(Vec<Driver>),
-    Install(Arc<AtomicBool>),
+    Install(Order),
     Settings(ScanSettings),
     Scan(Profile),
-}
-
-struct Installing {
-    done: u64,
-    total: u64,
-    cancel: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
@@ -29,8 +23,6 @@ pub struct Panel {
     /// Драйвери, відповіді яких ще чекаємо.
     searching: Vec<Driver>,
     network_asked: bool,
-    installing: Option<Installing>,
-    module: bool,
     error: Option<String>,
     /// Натиснуто «Оновити список».
     again: bool,
@@ -42,7 +34,6 @@ impl Panel {
     /// Відкриває вікно на профілі `index` і одразу шукає під'єднані сканери.
     pub fn show_up(&mut self, index: usize) -> Vec<Answer> {
         (self.open, self.selected, self.error) = (true, index, None);
-        self.module = naps2::find().is_some();
         self.search(LOCAL.to_vec())
     }
 
@@ -62,27 +53,13 @@ impl Panel {
         self.devices.sort_by(|a, b| (&a.name, a.driver.label()).cmp(&(&b.name, b.driver.label())));
     }
 
-    pub fn progress(&mut self, done: u64, total: u64) {
-        if let Some(i) = &mut self.installing {
-            (i.done, i.total) = (done, total);
-        }
-    }
-
     /// Модуль встановлено: тепер видно й сканери TWAIN.
-    pub fn installed(&mut self, result: Result<(), String>) -> Vec<Answer> {
-        self.installing = None;
-        self.module = naps2::find().is_some();
-        match result {
-            Ok(()) => self.search(LOCAL.to_vec()),
-            Err(e) => {
-                self.error = Some(e);
-                Vec::new()
-            }
-        }
+    pub fn module_installed(&mut self) -> Vec<Answer> {
+        if self.open { self.search(LOCAL.to_vec()) } else { Vec::new() }
     }
 
     /// `busy` - сканування вже йде.
-    pub fn show(&mut self, ctx: &egui::Context, settings: &ScanSettings, busy: bool) -> Vec<Answer> {
+    pub fn show(&mut self, ctx: &egui::Context, settings: &ScanSettings, modules: &mut Modules, busy: bool) -> Vec<Answer> {
         let mut answers = Vec::new();
         if !self.open {
             return answers;
@@ -90,7 +67,7 @@ impl Panel {
         let mut new = settings.clone();
         let popup = egui::Popup::is_any_open(ctx);
         let mut close = false;
-        egui::Modal::new(egui::Id::unique("scanners")).show(ctx, |ui| {
+        egui::Modal::new(egui::Id::unique("scanners")).frame(look::modal(ctx)).show(ctx, |ui| {
             ui.set_width(470.0);
             let names = titles(&new.profiles);
             ui.heading("Сканери");
@@ -108,7 +85,7 @@ impl Panel {
             ui.separator();
             self.selected = self.selected.min(new.profiles.len().saturating_sub(1));
             if let Some(profile) = new.profiles.get_mut(self.selected) {
-                let network = self.devices_ui(ui, profile);
+                let network = self.devices_ui(ui, profile, modules.has(Module::Scan));
                 if network {
                     self.network_asked = true;
                     answers.extend(self.search(vec![Driver::Escl]));
@@ -118,11 +95,15 @@ impl Panel {
             if let Some(e) = &self.error {
                 ui.colored_label(ui.visuals().error_fg_color, e);
             }
-            self.module_ui(ui, &mut answers);
+            if !modules.has(Module::Scan) {
+                ui.add_space(6.0);
+                ui.separator();
+                answers.extend(modules.show(ui, Module::Scan).map(Answer::Install));
+            }
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 let ready = new.profiles.get(self.selected).filter(|p| !p.device.is_empty());
-                let button = egui::Button::new(RichText::new("Сканувати").strong());
+                let button = look::primary(ui, "Сканувати");
                 if ui.add_enabled(ready.is_some() && !busy, button).clicked()
                     && let Some(profile) = ready
                 {
@@ -153,7 +134,7 @@ impl Panel {
     }
 
     /// Повертає `true`, якщо просять шукати в мережі.
-    fn devices_ui(&mut self, ui: &mut Ui, profile: &mut Profile) -> bool {
+    fn devices_ui(&mut self, ui: &mut Ui, profile: &mut Profile, module: bool) -> bool {
         let mut network = false;
         ui.horizontal(|ui| {
             ui.label("Назва кнопки:");
@@ -182,7 +163,7 @@ impl Panel {
             let hint = "Знайти мережеві сканери без драйвера (AirScan / eSCL).\n\
                         Windows може запитати дозвіл брандмауера для модуля сканування: дозвольте приватні мережі.";
             let button = egui::Button::new("Шукати в мережі");
-            network = ui.add_enabled(self.module && self.searching.is_empty(), button).on_hover_text(hint).clicked();
+            network = ui.add_enabled(module && self.searching.is_empty(), button).on_hover_text(hint).clicked();
             if !self.searching.is_empty() {
                 ui.spinner();
                 ui.label(RichText::new("Пошук сканерів...").weak());
@@ -196,32 +177,6 @@ impl Panel {
         network
     }
 
-    fn module_ui(&mut self, ui: &mut Ui, answers: &mut Vec<Answer>) {
-        if self.module {
-            return;
-        }
-        ui.add_space(6.0);
-        ui.separator();
-        ui.label("Зараз працюють лише сканери з драйвером WIA. Для TWAIN, двостороннього сканування й мережевих сканерів потрібен безкоштовний модуль NAPS2.");
-        ui.horizontal(|ui| match &self.installing {
-            Some(i) => {
-                let share = if i.total > 0 { i.done as f32 / i.total as f32 } else { 0.0 };
-                ui.add(egui::ProgressBar::new(share).desired_width(320.0).show_percentage());
-                if ui.button("Скасувати").clicked() {
-                    i.cancel.store(true, Ordering::Relaxed);
-                }
-            }
-            None => {
-                let hint = "Завантажується з офіційної сторінки NAPS2 на GitHub, контрольна сума перевіряється.";
-                if ui.button(format!("Завантажити модуль ({} МБ)", naps2::SIZE_MB)).on_hover_text(hint).clicked() {
-                    let cancel = Arc::new(AtomicBool::new(false));
-                    self.error = None;
-                    self.installing = Some(Installing { done: 0, total: 0, cancel: cancel.clone() });
-                    answers.push(Answer::Install(cancel));
-                }
-            }
-        });
-    }
 }
 
 fn options_ui(ui: &mut Ui, profile: &mut Profile) {
@@ -289,7 +244,7 @@ mod tests {
             let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 700.0));
             let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
             let mut output = ctx.run_ui(input, |ui| {
-                let answers = panel.show(ui.ctx(), &settings, false);
+                let answers = panel.show(ui.ctx(), &settings, &mut Modules::default(), false);
                 assert!(answers.is_empty());
                 used = ui.ctx().memory(|m| m.area_rect(egui::Id::unique("scanners"))).unwrap_or(egui::Rect::NOTHING);
             });

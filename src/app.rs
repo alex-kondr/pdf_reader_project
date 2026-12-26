@@ -3,15 +3,17 @@
 use crate::{
     branding,
     compressor::dialog_ui::{self as shrink_ui, Dialog as ShrinkDialog},
-    config::{self, DropMode, KepAutoSave, KepSettings, StampSettings, Settings, WindowGeometry, WindowMode},
+    config::{self, DropMode, KepAutoSave, KepSettings, StampSettings, Settings, Theme, WindowGeometry, WindowMode},
     documents::{Documents, SignJob, UiMessage, is_a6, spawn_window},
     file_types,
     kep_crypto::{
-        Summary, auto_pair, client, now,
+        Summary, auto_pair, now,
         panel::{self as sign_ui, Panel as SignPanel},
     },
+    look::{self, icons},
+    modules::{Module, Modules},
     ocr_lasso::{Copied, Outcome},
-    page_editor::{PageAction, Thumbs, ask},
+    page_editor::{self, PageAction, Thumbs, ask},
     pdf_engine::{
         DocId, DocInfo, Mode, OpenError, RenderRequest, Source,
         page_model::{Page, PageModel, Pages},
@@ -23,10 +25,13 @@ use crate::{
         Catalog, Failure,
         dialog_ui::{self as print_ui, Dialog as PrintDialog},
     },
+    recent::{self, Recent},
     scanner::{
         self, Place, Profile, Scan, ScanSettings,
         panel::{self as scan_ui, Panel as ScanPanel},
     },
+    search::{self, Search},
+    start::{self, Start},
     stamps::{
         Slot, Stamping,
         panel::{self as stamp_ui, Draft as StampDraft, Panel as StampPanel, Subject},
@@ -83,6 +88,7 @@ struct Tab {
     /// Користувач відмовився зберігати зміни.
     discard: bool,
     stamps: StampDraft,
+    search: Search,
     /// Масштаб до розміщення штампів чи відмітки КЕП: тоді сторінку показано цілою.
     zoom_before: Option<Zoom>,
 }
@@ -243,6 +249,14 @@ pub struct App {
     signer: SignPanel,
     updating_authorities: bool,
     scanners: ScanPanel,
+    modules: Modules,
+    title_dark: Option<bool>,
+    /// Ширина номера сторінки з масштабом.
+    nav_width: f32,
+    start: Start,
+    recent: recent::List,
+    /// Документ, для якого після відкриття потрібне вікно друку.
+    print_when_open: Option<DocId>,
     scanning: Option<Scanning>,
     new_scan: Option<NewScan>,
     scan_note: Option<ScanNote>,
@@ -255,6 +269,8 @@ pub struct App {
 }
 
 const THUMB_CACHE_MB: usize = 48;
+/// Замість номера вкладки: показано початковий екран, хоча документи можуть бути відкриті.
+const HOME: usize = usize::MAX;
 
 const fn ctrl(key: Key) -> KeyboardShortcut {
     KeyboardShortcut::new(Modifiers::CTRL, key)
@@ -269,7 +285,7 @@ impl App {
         presence: Presence,
         mut restored: Restored,
     ) -> Self {
-        setup_style(ctx);
+        look::setup(ctx, settings.theme);
         let repaint = ctx.clone();
         Self {
             docs,
@@ -281,6 +297,12 @@ impl App {
             signer: SignPanel::new(),
             updating_authorities: false,
             scanners: ScanPanel::default(),
+            modules: Modules::default(),
+            title_dark: None,
+            nav_width: 280.0,
+            start: Start::default(),
+            recent: recent::List(if settings.remember_recent { recent::load() } else { Vec::new() }),
+            print_when_open: None,
             scanning: None,
             new_scan: None,
             scan_note: None,
@@ -348,9 +370,11 @@ impl App {
                         }
                         tab.state = TabState::Open(Box::new(view));
                     }
+                    self.remember(&id, None);
                     if let Some(scan) = self.new_scan.take_if(|s| s.token == 0 && s.id == id) {
                         self.scan_opened(ctx, scan);
                     }
+                    self.print_if_asked(ctx, &id);
                 }
                 UiMessage::Checking(id) => {
                     if let Some(tab) = self.tab_mut(&id) {
@@ -384,9 +408,11 @@ impl App {
                     }
                 }
                 UiMessage::Scanned { token, result } => self.finish_scan(ctx, token, result),
-                UiMessage::ModuleProgress { done, total } => self.scanners.progress(done, total),
-                UiMessage::ModuleInstalled(result) => {
-                    let answers = self.scanners.installed(result);
+                UiMessage::ModuleProgress { module, done, total } => self.modules.progress(module, done, total),
+                UiMessage::ModuleInstalled { module, result } => {
+                    let scanners = module == Module::Scan && result.is_ok();
+                    self.modules.finished(module, result);
+                    let answers = if scanners { self.scanners.module_installed() } else { Vec::new() };
                     self.scan_answers(ctx, answers);
                 }
                 UiMessage::Attached { id, token, sources, errors } if self.new_scan.as_ref().is_some_and(|s| s.token == token) => {
@@ -429,9 +455,19 @@ impl App {
                         view.selection.set_text(at, text);
                     }
                 }
-                UiMessage::Shrinking { token, done, total } => {
+                UiMessage::Searchable { id, page, token, text, scan } => {
+                    if let Some(tab) = self.tab_mut(&id) {
+                        tab.search.page_read(page, token, text, scan);
+                    }
+                }
+                UiMessage::Recognized { id, page, token, result } => {
+                    if let Some(tab) = self.tab_mut(&id) {
+                        tab.search.recognized(page, token, result);
+                    }
+                }
+                UiMessage::Shrinking { token, progress } => {
                     if let Some(dialog) = &mut self.shrink {
-                        dialog.progress(token, done, total);
+                        dialog.progress(token, progress);
                     }
                 }
                 UiMessage::Shrunk { token, outcome } => self.finish_shrink(ctx, token, outcome),
@@ -494,18 +530,6 @@ impl App {
             active: open().position(|(i, ..)| i == self.active).unwrap_or(0),
             error: None,
         }
-    }
-
-    fn update_button(&mut self, ui: &mut Ui) {
-        let UpdateState::Ready(ready) = self.updater.state() else { return };
-        toolbar_group(ui, "update", |ui| {
-            let text = format!("🔄 Оновлення v{} готове — Перезапустити", ready.version);
-            let button = egui::Button::new(RichText::new(text).color(Color32::WHITE)).fill(Color32::from_rgb(22, 122, 62));
-            let hint = if ready.notes.is_empty() { "Документи відкриються на тих самих сторінках." } else { &ready.notes };
-            if ui.add(button).on_hover_text(hint).clicked() {
-                self.restart_updated();
-            }
-        });
     }
 
     /// Запускає отримання тексту й показує плашку. Попереднє копіювання скасовується.
@@ -703,8 +727,9 @@ impl App {
         if self.signer.doc() == Some(id) {
             self.close_signer();
         }
-        if i < self.active || self.active >= self.tabs.len() {
-            self.select(self.active.saturating_sub(1));
+        let active = after_close(self.active, i, self.tabs.len());
+        if active != self.active {
+            self.select(active);
         }
         self.page_input = None;
         if self.tabs.is_empty() && self.settings.window_mode == WindowMode::SeparateWindows {
@@ -766,6 +791,7 @@ impl App {
             close_after_save: false,
             discard: false,
             stamps: StampDraft::default(),
+            search: Search::default(),
             zoom_before: None,
         });
         self.select(self.tabs.len() - 1);
@@ -918,6 +944,7 @@ impl App {
     fn open_scanners(&mut self, ctx: &egui::Context, index: usize) {
         // Профілі могли змінити в іншому вікні.
         self.settings.scan = Settings::load().scan;
+        self.modules.refresh();
         let answers = self.scanners.show_up(index);
         self.scan_answers(ctx, answers);
     }
@@ -926,7 +953,7 @@ impl App {
         for answer in answers {
             match answer {
                 scan_ui::Answer::Search(drivers) => self.docs.find_scanners(drivers),
-                scan_ui::Answer::Install(cancel) => self.docs.install_scan_module(cancel),
+                scan_ui::Answer::Install(order) => self.docs.install_module(order),
                 scan_ui::Answer::Scan(profile) => self.start_scan(ctx, &profile, profile.place),
                 scan_ui::Answer::Settings(new) => self.change_scan_settings(new),
             }
@@ -1012,23 +1039,20 @@ impl App {
 
     /// Хід сканування і його підсумок.
     fn scan_banner(&mut self, ui: &mut Ui) {
-        let show = |ui: &mut Ui, name: &str, color: Color32, text: String, buttons: &[&str]| {
+        let show = |ui: &mut Ui, name: &'static str, warn: bool, text: String, buttons: &[&str]| {
             let mut clicked = None;
-            egui::Panel::top(name.to_owned()).frame(egui::Frame::new().fill(color).inner_margin(egui::Margin::symmetric(8, 4))).show(ui, |ui| {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    for (i, button) in buttons.iter().enumerate() {
-                        if ui.button(*button).clicked() {
-                            clicked = Some(i);
-                        }
+            let c = look::colors(ui);
+            let (tint, icon) = if warn { (c.warn, icons::WARN) } else { (c.info, icons::SCAN) };
+            look::banner(ui, name, tint, icon, &text, |ui| {
+                for (i, button) in buttons.iter().enumerate() {
+                    let pressed = if button.is_empty() { look::close(ui, tint.text, "Сховати") } else { ui.button(*button) };
+                    if pressed.clicked() {
+                        clicked = Some(i);
                     }
-                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        ui.add(egui::Label::new(RichText::new(text).color(Color32::WHITE).strong()).truncate());
-                    });
-                });
+                }
             });
             clicked
         };
-        const BUSY: Color32 = Color32::from_rgb(0, 90, 140);
         if let Some(scanning) = &self.scanning {
             let stopping = scanning.cancel.load(Ordering::Relaxed);
             let text = match scanning.pages {
@@ -1036,7 +1060,7 @@ impl App {
                 0 => format!("{}: сканування...", scanning.name),
                 n => format!("{}: відскановано сторінок: {n}", scanning.name),
             };
-            if show(ui, "scanning", BUSY, text, if stopping { &[] } else { &["Скасувати"] }).is_some() {
+            if show(ui, "scanning", false, text, if stopping { &[] } else { &["Скасувати"] }).is_some() {
                 scanning.cancel.store(true, Ordering::Relaxed);
             }
         }
@@ -1046,13 +1070,12 @@ impl App {
         if !note.blank.is_empty() {
             text += &format!(" Пропущено порожніх: {}.", note.blank.len());
         }
-        let mut color = BUSY;
         if let Some(e) = &note.error {
-            text = format!("⚠ {e} {text}");
-            color = Color32::from_rgb(170, 95, 0);
+            text = format!("{e} {text}");
         }
-        let buttons: &[&str] = if note.blank.is_empty() { &["×"] } else { &["×", "Повернути пропущені"] };
-        let clicked = show(ui, "scan-note", color, text, buttons);
+        // Порожня назва - хрестик.
+        let buttons: &[&str] = if note.blank.is_empty() { &[""] } else { &["", "Повернути пропущені"] };
+        let clicked = show(ui, "scan-note", note.error.is_some(), text, buttons);
         if clicked == Some(1)
             && let Some(note) = self.scan_note.take()
         {
@@ -1065,8 +1088,8 @@ impl App {
         }
     }
 
-    /// Кнопки швидкого сканування.
-    fn scan_buttons(&mut self, ui: &mut Ui) {
+    /// Кнопки швидкого сканування: по одній на кожен профіль, у кутку - меню.
+    fn scan_buttons(&mut self, ui: &mut Ui, compact: bool) {
         let profiles = self.settings.scan.profiles.clone();
         let free = self.scanning.is_none();
         for (i, (profile, title)) in profiles.iter().zip(scanner::titles(&profiles)).enumerate() {
@@ -1077,10 +1100,21 @@ impl App {
             } else {
                 "Вибрати сканер для цієї кнопки".into()
             };
-            if ui.add_enabled(free, egui::Button::new(title)).on_hover_text(hint).clicked() {
+            let button = ui.add_enabled_ui(free, |ui| look::rail(ui, icons::SCAN, &title, compact, false)).inner.on_hover_text(hint);
+            let corner = egui::Rect::from_min_size(button.rect.right_top() - egui::vec2(24.0, 0.0), egui::vec2(24.0, 24.0));
+            let more = ui.interact(corner, button.id.with("more"), egui::Sense::click()).on_hover_text("Куди сканувати, налаштування");
+            more.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Меню сканера"));
+            let c = look::colors(ui);
+            if !compact || button.contains_pointer() || more.hovered() {
+                if more.hovered() {
+                    ui.painter().rect_filled(corner.shrink(2.0), 6, c.line);
+                }
+                look::icon(ui.painter(), corner.center(), 13.0, icons::DOWN, c.weak);
+            }
+            if button.clicked() && !more.clicked() {
                 self.scan_with(ui.ctx(), i);
             }
-            ui.menu_button("▾", |ui| {
+            let menu = |ui: &mut Ui| {
                 let places = [
                     (Place::End, "Додати в кінець документа"),
                     (Place::AfterCurrent, "Вставити після поточної сторінки"),
@@ -1097,9 +1131,10 @@ impl App {
                     self.open_scanners(ui.ctx(), i);
                     ui.close();
                 }
-            });
+            };
+            egui::Popup::menu(&more).show(menu);
         }
-        if profiles.is_empty() && ui.button("Сканувати...").clicked() {
+        if profiles.is_empty() && look::rail(ui, icons::SCAN, "Сканувати", compact, false).clicked() {
             self.open_scanners(ui.ctx(), 0);
         }
     }
@@ -1139,6 +1174,7 @@ impl App {
             return;
         }
         self.close_signer();
+        self.close_search();
         let docs = &self.docs;
         self.stamps.show_up(&mut |r| docs.stamp(r));
     }
@@ -1213,8 +1249,9 @@ impl App {
         let (TabState::Open(view), false) = (&tab.state, tab.saving) else { return };
         let (panel, settings, size) = (&mut self.stamps, &self.settings.stamps, view.page_size(0));
         let answers = egui::Panel::right("stamps")
+            .frame(side_frame(ui))
             .resizable(false)
-            .exact_size(250.0)
+            .exact_size(300.0)
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()
                     .show(ui, |ui| panel.show(ui, &mut tab.stamps, size, settings, keys))
@@ -1261,11 +1298,21 @@ impl App {
         let report = sources.last().map_or(Page::main(0), |(source, _)| Page { source: *source, index: 0, turn: 0 });
         view.edit(|m| sources.into_iter().for_each(|(source, sizes)| m.append(source, sizes)));
         tab.stamps.kep = summary.status != Status::Invalid;
+        let signed = Some(summary.status == Status::Valid);
         tab.kep = Some(Kep { summary, report });
         // Протоколу в самому файлі немає, тому документ зберігається під новим іменем.
         tab.converted = true;
         let (sizes, dirty, path) = (view.model().sizes(), view.model().is_dirty(), tab.path.clone());
+        let pages = view.model().pages().clone();
+        // Вікна друку й стиснення могли відкрити ще до кінця перевірки.
+        if let Some(dialog) = self.print.as_mut().filter(|d| d.doc == *id) {
+            dialog.set_pages(pages.clone(), sizes.clone());
+        }
+        if let Some(dialog) = self.shrink.as_mut().filter(|d| d.doc == *id) {
+            dialog.set_pages(pages);
+        }
         self.docs.report_shown(id, sizes, dirty);
+        self.remember(id, signed);
         if auto_save {
             match auto_pair::report_names(&path).into_iter().find(|p| !p.exists()) {
                 Some(target) => self.start_save(ctx, id, target),
@@ -1274,7 +1321,16 @@ impl App {
         }
     }
 
-    /// Смужка зі станом підпису над документом.
+    /// Додає документ до останніх. Скану й перетвореного файлу, яких ще немає на диску, там не буде.
+    fn remember(&mut self, id: &DocId, signed: Option<bool>) {
+        let Some(tab) = self.tabs.iter().find(|t| t.id == *id).filter(|_| self.settings.remember_recent) else { return };
+        let scan = self.new_scan.as_ref().is_some_and(|s| s.id == *id);
+        if let Some(view) = tab.view().filter(|_| !scan) {
+            self.recent.add(Recent { signed, ..Recent::new(&tab.path, view.page_count()) });
+        }
+    }
+
+    /// Картка зі станом підпису над документом.
     fn kep_banner(&mut self, ui: &mut Ui) {
         let Some(tab) = self.tabs.get(self.active) else { return };
         let (status, text) = match (&tab.kep, &tab.kep_note) {
@@ -1282,21 +1338,16 @@ impl App {
             (None, Some(note)) => (Status::Unconfirmed, note),
             _ => return,
         };
-        let (mark, color) = match status {
-            Status::Valid => ("✔", Color32::from_rgb(24, 120, 60)),
-            Status::Unconfirmed => ("⚠", Color32::from_rgb(170, 95, 0)),
-            Status::Invalid => ("✖", Color32::from_rgb(175, 30, 30)),
+        let c = look::colors(ui);
+        let (icon, tint) = match status {
+            Status::Valid => (icons::SHIELD, c.good),
+            Status::Unconfirmed => (icons::WARN, c.warn),
+            Status::Invalid => (icons::CLOSE, c.bad),
         };
         let report = tab.report_page();
         let mut go = false;
-        egui::Panel::top("kep").frame(egui::Frame::new().fill(color).inner_margin(egui::Margin::symmetric(8, 4))).show(ui, |ui| {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                go = report.is_some() && ui.button("Протокол").on_hover_text("Перейти до сторінки протоколу").clicked();
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    let text = RichText::new(format!("{mark} {text}")).color(Color32::WHITE).strong();
-                    ui.add(egui::Label::new(text).truncate());
-                });
-            });
+        look::banner(ui, "kep", tint, icon, text, |ui| {
+            go = report.is_some() && ui.button("Протокол").on_hover_text("Перейти до сторінки протоколу").clicked();
         });
         if let (true, Some(page), Some(view)) = (go, report, self.view_mut()) {
             view.go_to(page);
@@ -1315,6 +1366,7 @@ impl App {
     fn open_signer(&mut self) {
         let Some(id) = self.tabs.get(self.active).filter(|t| t.view().is_some()).map(|t| t.id.clone()) else { return };
         self.stamps.open = false;
+        self.close_search();
         self.signer.show_up(id);
         // Ключ і пристрій могли вибрати в іншому вікні.
         self.settings.kep = Settings::load().kep;
@@ -1347,6 +1399,49 @@ impl App {
         tab.report_page().filter(|p| *p > 0).unwrap_or(count) - 1
     }
 
+    /// Відкриває пошук або ставить курсор у вже відкритий.
+    fn open_search(&mut self) {
+        if self.view_mut().is_none() {
+            return;
+        }
+        // Панель праворуч одна.
+        self.stamps.open = false;
+        self.close_signer();
+        if let Some(Tab { state: TabState::Open(view), search, .. }) = self.tabs.get_mut(self.active) {
+            search.show_up(view.current_page());
+        }
+    }
+
+    fn close_search(&mut self) -> bool {
+        self.tabs.get_mut(self.active).is_some_and(|t| std::mem::take(&mut t.search.open))
+    }
+
+    fn search_panel(&mut self, ui: &mut Ui) {
+        let Some(Tab { id, state: TabState::Open(view), search, .. }) = self.tabs.get_mut(self.active) else { return };
+        view.marks.clear();
+        // Штампи й підпис діють у всіх вкладках, а пошук - лише у своїй.
+        if !search.open || self.stamps.open || self.signer.doc().is_some() {
+            return;
+        }
+        let pages = view.model().pages().clone();
+        let answers = egui::Panel::right("search")
+            .frame(side_frame(ui))
+            .resizable(false)
+            .exact_size(310.0)
+            .show(ui, |ui| search.show(ui, &pages, view.current_page()))
+            .inner;
+        for answer in answers {
+            match answer {
+                search::Answer::Close => search.open = false,
+                search::Answer::Show { page, rect } => view.reveal(page, rect),
+            }
+        }
+        for r in search.requests(&pages) {
+            self.docs.look_up(id, r.page, r.token, r.picture);
+        }
+        view.marks = search.marks(&pages, view.shown_pages());
+    }
+
     fn sign_panel(&mut self, ui: &mut Ui, frame: &eframe::Frame, keys: bool) {
         if self.signer.doc().is_none() {
             return;
@@ -1356,8 +1451,9 @@ impl App {
         let shown = sign_ui::Shown { current: view.current_page(), last, count: view.page_count() };
         let (panel, settings) = (&mut self.signer, &self.settings.kep);
         let answers = egui::Panel::right("sign")
+            .frame(side_frame(ui))
             .resizable(false)
-            .exact_size(270.0)
+            .exact_size(310.0)
             .show(ui, |ui| egui::ScrollArea::vertical().show(ui, |ui| panel.show(ui, settings, shown, keys)).inner)
             .inner;
         for answer in answers {
@@ -1493,6 +1589,7 @@ impl App {
             let old = view.model().pages().clone();
             self.cache.renumber(id, &old);
             self.thumb_cache.renumber(id, &old);
+            tab.search.renumber(&old, stamped);
             view.saved(info.sizes);
             if stamped {
                 self.cache.expire(id, view.page(0));
@@ -1507,7 +1604,9 @@ impl App {
         tab.stamps.file_changed(stamped);
         (tab.path, tab.file_size, tab.signed) = (path, info.file_size, info.signed);
         (tab.saving, tab.converted) = (false, false);
-        if std::mem::take(&mut tab.close_after_save) {
+        let close = std::mem::take(&mut tab.close_after_save);
+        self.remember(id, None);
+        if close {
             self.close_tab(i);
         }
     }
@@ -1723,6 +1822,10 @@ impl App {
     fn toggle_thumbnails(&mut self) {
         self.settings.thumbnails = !self.settings.thumbnails;
         let shown = self.settings.thumbnails;
+        if !shown {
+            // Невидимий вибір не має впливати на поворот чи вилучення.
+            self.tabs.iter_mut().for_each(|t| t.thumbs.clear());
+        }
         let _ = Settings::update(|s| s.thumbnails = shown);
     }
 
@@ -1741,9 +1844,11 @@ impl App {
         if !self.settings.thumbnails {
             return Vec::new();
         }
+        let frame = egui::Frame::new().fill(look::colors(ui).side).inner_margin(egui::Margin::symmetric(8, 6));
         egui::Panel::left("thumbnails")
+            .frame(frame)
             .resizable(true)
-            .default_size(232.0)
+            .default_size(244.0)
             .size_range(130.0..=420.0)
             .show(ui, |ui| thumbs.show(ui, id, view.model(), view.current_page(), editable, files_at, cache, wanted))
             .inner
@@ -1776,6 +1881,23 @@ impl App {
         if self.stamps.open && ctx.egui_wants_keyboard_input() && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             self.stamps.open = false;
         }
+        if pressed(ctrl(Key::F)) {
+            self.open_search();
+        }
+        for (modifiers, back) in [(Modifiers::SHIFT, true), (Modifiers::NONE, false)] {
+            if ctx.input_mut(|i| i.consume_key(modifiers, Key::F3)) {
+                match self.tabs.get_mut(self.active).filter(|t| t.search.open) {
+                    Some(tab) => tab.search.step(back),
+                    None => self.open_search(),
+                }
+            }
+        }
+        if ctx.egui_wants_keyboard_input()
+            && self.tabs.get(self.active).is_some_and(|t| t.search.open)
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            self.close_search();
+        }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F4)) {
             self.toggle_thumbnails();
         }
@@ -1795,9 +1917,9 @@ impl App {
         if !self.tabs.is_empty() {
             let n = self.tabs.len();
             if pressed(KeyboardShortcut::new(Modifiers::CTRL | Modifiers::SHIFT, Key::Tab)) {
-                self.select((self.active + n - 1) % n);
+                self.select(neighbour(self.active, n, true));
             } else if pressed(ctrl(Key::Tab)) {
-                self.select((self.active + 1) % n);
+                self.select(neighbour(self.active, n, false));
             }
         }
 
@@ -1826,7 +1948,11 @@ impl App {
                 let drawing = self.view_mut().is_some_and(View::cancel_lasso);
                 if !drawing && self.signer.doc().is_some() {
                     self.close_signer();
-                } else if !drawing && !std::mem::take(&mut self.lasso_tool) && !std::mem::take(&mut self.stamps.open) {
+                } else if !drawing
+                    && !std::mem::take(&mut self.lasso_tool)
+                    && !std::mem::take(&mut self.stamps.open)
+                    && !self.close_search()
+                {
                     self.toast.take_if(|t| t.until < f64::MAX);
                     if let Some(Tab { state: TabState::Open(view), thumbs, .. }) = self.tabs.get_mut(self.active) {
                         view.selection.clear();
@@ -1873,87 +1999,170 @@ impl App {
         }
     }
 
-    fn toolbar(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
-        // «Налаштування» завжди праворуч угорі, решта за браком місця переходить на наступний рядок.
-        let area = ui.available_rect_before_wrap();
-        let mut corner = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(egui::Rect::from_min_size(area.min, egui::vec2(area.width(), ui.spacing().interact_size.y)))
-                .layout(Layout::right_to_left(Align::Center)),
-        );
-        let button = corner.button("Налаштування");
-        self.settings_button = button.rect;
-        if button.clicked() {
-            self.show_settings = !self.show_settings;
-            if self.show_settings {
-                self.registered = file_types::is_registered();
-                let ctx = ui.ctx().clone();
-                self.printers.refresh(move || ctx.request_repaint());
-                let saved = Settings::load();
-                (self.settings.a6_printer, self.settings.a6_tray) = (saved.a6_printer, saved.a6_tray);
+    /// Рейка ліворуч: усі інструменти, внизу - оформлення й налаштування.
+    fn rail(&mut self, ui: &mut Ui, frame: &eframe::Frame, compact: bool) {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
+            ui.add_space(6.0);
+            let settings = look::rail(ui, icons::SETTINGS, "Налаштування", compact, self.show_settings);
+            self.settings_button = settings.rect;
+            if settings.clicked() {
+                self.toggle_settings(ui.ctx());
             }
-        }
-        ui.horizontal_wrapped(|ui| {
-            ui.set_max_width(area.width() - button.rect.width() - 2.0 * ui.spacing().item_spacing.x);
-            toolbar_group(ui, "file", |ui| self.file_buttons(ui, frame));
-            toolbar_group(ui, "scan", |ui| self.scan_buttons(ui));
-            if self.view_mut().is_some() {
-                toolbar_group(ui, "page", |ui| self.page_buttons(ui));
-                toolbar_group(ui, "zoom", |ui| self.zoom_buttons(ui));
-                toolbar_group(ui, "lasso", |ui| {
-                    ui.toggle_value(&mut self.lasso_tool, "Ласо").on_hover_text(
-                        "Розпізнати й скопіювати обведений фрагмент.\n\
-                         Без кнопки: права кнопка миші або Shift + ліва.\n\
-                         З Alt - через Gemini, для рукописного тексту.",
-                    );
+            let (icon, hint, theme) = if ui.visuals().dark_mode {
+                (icons::SUN, "Світле оформлення", Theme::Light)
+            } else {
+                (icons::MOON, "Темне оформлення", Theme::Dark)
+            };
+            let label = if compact { hint } else { "Тема" };
+            if look::rail(ui, icon, label, compact, false).on_hover_text(hint).clicked() {
+                self.change_theme(ui.ctx(), theme);
+            }
+            ui.add_space(6.0);
+            ui.with_layout(Layout::top_down(Align::Center), |ui| {
+                egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                    ui.vertical_centered(|ui| self.instruments(ui, frame, compact));
                 });
-            }
-            self.update_button(ui);
+            });
         });
     }
 
-    fn file_buttons(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
-        if ui.button("Відкрити").on_hover_text("Ctrl+O").clicked() {
+    fn instruments(&mut self, ui: &mut Ui, frame: &eframe::Frame, compact: bool) {
+        if let UpdateState::Ready(ready) = self.updater.state() {
+            let at = egui::Align2::CENTER_TOP.align_size_within_rect(look::rail_size(compact), ui.available_rect_before_wrap());
+            ui.painter().rect_filled(at, 10, look::colors(ui).good.back);
+            let notes = if ready.notes.is_empty() { "Документи відкриються на тих самих сторінках." } else { &ready.notes };
+            let hint = format!("Готова версія {}. Натисніть, щоб перезапустити.\n{notes}", ready.version);
+            if look::rail(ui, icons::RIGHT_TURN, "Оновити", compact, false).on_hover_text(hint).clicked() {
+                self.restart_updated();
+            }
+        }
+        let home = self.tabs.get(self.active).is_none();
+        if look::rail(ui, icons::HOME, "Початок", compact, home).clicked() {
+            self.select(HOME);
+        }
+        if look::rail(ui, icons::OPEN, "Відкрити", compact, false).on_hover_text("Ctrl+O").clicked() {
             self.open_dialog(frame);
         }
-        let Some(tab) = self.tabs.get(self.active).filter(|t| t.view().is_some()) else { return };
-        let (saving, changed) = (tab.saving, tab.is_dirty() || tab.converted);
-        let save = ui.add_enabled(changed && !saving, egui::Button::new("Зберегти")).on_hover_text("Ctrl+S");
-        let save_as = ui.add_enabled(!saving, egui::Button::new("Зберегти як")).on_hover_text("Ctrl+Shift+S");
-        if save.clicked() || save_as.clicked() {
-            self.save(ui.ctx(), frame, self.active, save_as.clicked());
-        }
-        let hint = "Зберегти копію зі зменшеним розміром, наприклад для пошти";
-        if ui.add_enabled(!saving, egui::Button::new("Стиснути")).on_hover_text(hint).clicked() {
-            self.open_shrink();
-        }
-        if ui.selectable_label(self.stamps.open, "Штампи").on_hover_text("Вхідний номер і штампи (F2)").clicked() && !saving {
-            if self.stamps.open { self.stamps.open = false } else { self.open_stamps() }
-        }
-        let signing = self.signer.doc().is_some();
-        let hint = "Підписати документ власним КЕП";
-        if ui.selectable_label(signing, "Підписати").on_hover_text(hint).clicked() && !saving {
-            if signing { self.close_signer() } else { self.open_signer() }
-        }
-        if ui.add_enabled(!saving, egui::Button::new("Друк")).on_hover_text("Ctrl+P").clicked() {
-            self.open_print(ui.ctx());
-        }
-        ui.separator();
-        let hint = "Панель мініатюр (F4)";
-        if ui.selectable_label(self.settings.thumbnails, "Сторінки").on_hover_text(hint).clicked() {
-            self.toggle_thumbnails();
+        self.scan_buttons(ui, compact);
+        let tab = self.tabs.get(self.active).filter(|t| t.view().is_some());
+        let (open, saving) = (tab.is_some(), tab.is_some_and(|t| t.saving));
+        ui.add_enabled_ui(open, |ui| {
+            let button = look::rail(ui, icons::PAGES, "Сторінки", compact, open && self.settings.thumbnails);
+            if button.on_hover_text("Панель мініатюр (F4)").clicked() {
+                self.toggle_thumbnails();
+            }
+        });
+        ui.add_enabled_ui(open && !saving, |ui| {
+            let button = look::rail(ui, icons::STAMP, "Штампи", compact, open && self.stamps.open);
+            if button.on_hover_text("Вхідний номер і штампи (F2)").clicked() {
+                if self.stamps.open { self.stamps.open = false } else { self.open_stamps() }
+            }
+            let signing = self.signer.doc().is_some();
+            if look::rail(ui, icons::SIGN, "Підписати", compact, signing).on_hover_text("Підписати документ власним КЕП").clicked() {
+                if signing { self.close_signer() } else { self.open_signer() }
+            }
+        });
+        ui.add_enabled_ui(open, |ui| {
+            let hint = "Розпізнати й скопіювати обведений фрагмент.\n\
+                        Без кнопки: права кнопка миші або Shift + ліва.\n\
+                        З Alt - через Gemini, для рукописного тексту.";
+            if look::rail(ui, icons::TEXT, "Ласо", compact, open && self.lasso_tool).on_hover_text(hint).clicked() {
+                self.lasso_tool = !self.lasso_tool;
+            }
+        });
+        ui.add_enabled_ui(open && !saving, |ui| {
+            let hint = "Зберегти копію зі зменшеним розміром, наприклад для пошти";
+            if look::rail(ui, icons::SHRINK, "Стиснути", compact, false).on_hover_text(hint).clicked() {
+                self.open_shrink();
+            }
+            if look::rail(ui, icons::PRINT, "Друк", compact, false).on_hover_text("Ctrl+P").clicked() {
+                self.open_print(ui.ctx());
+            }
+        });
+    }
+
+    fn toggle_settings(&mut self, ctx: &egui::Context) {
+        self.show_settings = !self.show_settings;
+        if self.show_settings {
+            self.registered = file_types::is_registered();
+            self.modules.refresh();
+            let repaint = ctx.clone();
+            self.printers.refresh(move || repaint.request_repaint());
+            let saved = Settings::load();
+            (self.settings.a6_printer, self.settings.a6_tray) = (saved.a6_printer, saved.a6_tray);
         }
     }
 
-    fn page_buttons(&mut self, ui: &mut Ui) {
+    /// Рядок над документом: збереження ліворуч, номер сторінки й масштаб праворуч.
+    /// Повертає дію зі сторінками, якщо панель мініатюр з її кнопками сховано.
+    fn document_bar(&mut self, ui: &mut Ui, frame: &eframe::Frame) -> Option<PageAction> {
+        let editable = !self.has_dialog();
+        let tab = self.tabs.get(self.active)?;
+        let (saving, changed, view) = (tab.saving, tab.is_dirty() || tab.converted, tab.view()?);
+        let (history, tools) = (page_editor::history(view.model()), !self.settings.thumbnails);
+        let wide = ui.available_width() > if tools { 950.0 } else { 710.0 };
+        // Обидві частини не вміщаються: номер сторінки й масштаб переходять на другий рядок.
+        let one_row = ui.available_width() > if tools { 670.0 } else { 450.0 };
+        let (mut action, mut save_to) = (None, None);
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.horizontal(|ui| {
+            let text = |t| wide.then_some(t);
+            let save = ui.add_enabled_ui(changed && !saving, |ui| look::tool(ui, icons::SAVE, text("Зберегти"), "Зберегти (Ctrl+S)"));
+            let hint = "Зберегти як (Ctrl+Shift+S)";
+            let save_as = ui.add_enabled_ui(!saving, |ui| look::tool(ui, icons::SAVE_AS, text("Зберегти як"), hint));
+            if save.inner.clicked() || save_as.inner.clicked() {
+                save_to = Some(save_as.inner.clicked());
+            }
+            if tools {
+                ui.separator();
+                action = page_editor::tools(ui, history, editable && !saving);
+            }
+            if one_row {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let size = egui::vec2(self.nav_width, look::TOOL);
+                    let shown = ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
+                        self.navigation(ui);
+                        ui.min_rect().width()
+                    });
+                    // Ширина залежить від номерів і масштабу, тому відома лише з попереднього кадру.
+                    if (shown.inner - self.nav_width).abs() > 0.5 {
+                        self.nav_width = shown.inner;
+                        ui.ctx().request_repaint();
+                    }
+                });
+            }
+        });
+        if !one_row {
+            ui.horizontal(|ui| self.navigation(ui));
+        }
+        if let Some(choose) = save_to {
+            self.save(ui.ctx(), frame, self.active, choose);
+        }
+        action
+    }
+
+    /// Номер сторінки й масштаб.
+    fn navigation(&mut self, ui: &mut Ui) {
+        let searching = self.tabs.get(self.active).is_some_and(|t| t.search.open);
+        let find = look::tool(ui, icons::SEARCH, None, "Пошук у документі (Ctrl+F)");
+        if searching {
+            ui.painter().rect_stroke(find.rect.shrink(1.0), 8, egui::Stroke::new(1.5, look::colors(ui).accent_text), egui::StrokeKind::Inside);
+        }
+        if find.clicked() && !self.close_search() {
+            self.open_search();
+        }
+        ui.separator();
         let mut page_input = self.page_input.take();
         let Some(view) = self.view_mut() else { return };
         let (current, count) = (view.current_page(), view.page_count());
-        if ui.add_enabled(current > 0, egui::Button::new("<")).on_hover_text("Попередня сторінка").clicked() {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let back = ui.add_enabled_ui(current > 0, |ui| look::tool(ui, icons::LEFT, None, "Попередня сторінка"));
+        if back.inner.clicked() {
             view.go_to(current - 1);
         }
         let mut text = page_input.clone().unwrap_or_else(|| (current + 1).to_string());
-        let edit = ui.add(egui::TextEdit::singleline(&mut text).desired_width(44.0));
+        let edit = ui.add(egui::TextEdit::singleline(&mut text).desired_width(38.0).align(egui::Align2::CENTER_CENTER));
         if edit.lost_focus() {
             if let Ok(n) = text.trim().parse::<usize>()
                 && page_input.is_some()
@@ -1964,52 +2173,66 @@ impl App {
         } else {
             page_input = edit.has_focus().then_some(text);
         }
-        ui.label(format!("/ {count}"));
-        if ui.add_enabled(current + 1 < count, egui::Button::new(">")).on_hover_text("Наступна сторінка").clicked() {
+        ui.label(format!("з {count}"));
+        let next = ui.add_enabled_ui(current + 1 < count, |ui| look::tool(ui, icons::RIGHT, None, "Наступна сторінка"));
+        if next.inner.clicked() {
             view.go_to(current + 1);
+        }
+        ui.separator();
+        if look::tool(ui, icons::MINUS, None, "Зменшити (Ctrl+-)").clicked() {
+            view.zoom_by(1.0 / 1.2);
+        }
+        let percent = egui::Button::new(format!("{:.0}%", view.zoom_factor() * 100.0)).min_size(egui::vec2(58.0, 28.0));
+        let zoom = ui.add(percent).on_hover_text("Вибрати масштаб");
+        egui::Popup::menu(&zoom).show(|ui| {
+            for (zoom, text) in [(Zoom::FitWidth, "По ширині вікна"), (Zoom::FitPage, "Уся сторінка"), (Zoom::Custom(1.0), "100% (Ctrl+0)")] {
+                if ui.selectable_label(view.zoom == zoom, text).clicked() {
+                    view.zoom = zoom;
+                    ui.close();
+                }
+            }
+        });
+        if look::tool(ui, icons::PLUS, None, "Збільшити (Ctrl++)").clicked() {
+            view.zoom_by(1.2);
         }
         self.page_input = page_input;
     }
 
-    fn zoom_buttons(&mut self, ui: &mut Ui) {
-        let Some(view) = self.view_mut() else { return };
-        if ui.button("-").on_hover_text("Зменшити (Ctrl+-)").clicked() {
-            view.zoom_by(1.0 / 1.2);
-        }
-        ui.add_sized([48.0, 20.0], egui::Label::new(format!("{:.0}%", view.zoom_factor() * 100.0)));
-        if ui.button("+").on_hover_text("Збільшити (Ctrl++)").clicked() {
-            view.zoom_by(1.2);
-        }
-        for (zoom, text) in [(Zoom::FitWidth, "По ширині"), (Zoom::FitPage, "Сторінка"), (Zoom::Custom(1.0), "100%")] {
-            if ui.selectable_label(view.zoom == zoom, text).clicked() {
-                view.zoom = zoom;
-            }
-        }
-    }
-
-    fn tab_bar(&mut self, ui: &mut Ui) {
-        let (mut select, mut close) = (None, None);
+    fn tab_bar(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
+        let (mut select, mut close, mut open) = (None, None, false);
+        let c = look::colors(ui);
         egui::ScrollArea::horizontal().show(ui, |ui| {
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
                 for (i, tab) in self.tabs.iter().enumerate() {
-                    let mut title = tab.title();
-                    if title.chars().count() > 32 {
-                        title = title.chars().take(30).chain("...".chars()).collect();
+                    let (active, title) = (i == self.active, tab.title());
+                    let shown = if tab.is_dirty() { format!("* {title}") } else { title };
+                    let color = if active { c.text } else { c.weak };
+                    let font = egui::TextStyle::Body.resolve(ui.style());
+                    let mut job = egui::text::LayoutJob::simple_singleline(shown.clone(), font, color);
+                    job.wrap = egui::text::TextWrapping::truncate_at_width(230.0);
+                    let galley = ui.painter().layout_job(job);
+                    let (rect, label) = ui.allocate_exact_size(egui::vec2(galley.size().x + 50.0, 36.0), egui::Sense::click());
+                    label.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, active, &shown));
+                    let corners = egui::CornerRadius { nw: 10, ne: 10, sw: 0, se: 0 };
+                    if active {
+                        ui.painter().rect_filled(rect, corners, c.surface);
+                    } else if label.hovered() {
+                        ui.painter().rect_filled(rect, corners, c.hover);
                     }
-                    if tab.is_dirty() {
-                        title.insert_str(0, "* ");
-                    }
-                    let label = ui
-                        .selectable_label(i == self.active, title)
-                        .on_hover_text(tab.path.to_string_lossy());
-                    if label.clicked() {
+                    ui.painter().galley(egui::pos2(rect.min.x + 14.0, rect.center().y - galley.size().y / 2.0), galley, color);
+                    let corner = egui::Rect::from_center_size(egui::pos2(rect.max.x - 18.0, rect.center().y), egui::vec2(22.0, 22.0));
+                    let cross = ui.scope_builder(egui::UiBuilder::new().max_rect(corner).id_salt(("close", i)), |ui| {
+                        look::close(ui, color, "Закрити (Ctrl+W)")
+                    });
+                    if cross.inner.clicked() || label.middle_clicked() {
+                        close = Some(i);
+                    } else if label.on_hover_text(tab.path.to_string_lossy()).clicked() {
                         select = Some(i);
                     }
-                    if label.middle_clicked() || ui.small_button("×").on_hover_text("Закрити (Ctrl+W)").clicked() {
-                        close = Some(i);
-                    }
-                    ui.separator();
                 }
+                ui.add_space(4.0);
+                open = look::tool(ui, icons::PLUS, None, "Відкрити ще документ (Ctrl+O)").clicked();
             });
         });
         if let Some(i) = select {
@@ -2018,31 +2241,78 @@ impl App {
         if let Some(i) = close {
             self.request_close(i);
         }
+        if open {
+            self.open_dialog(frame);
+        }
     }
 
     fn status_bar(&self, ui: &mut Ui) {
+        let weak = look::colors(ui).weak;
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 18.0;
             if let Some(tab) = self.tabs.get(self.active)
                 && let TabState::Open(view) = &tab.state
             {
-                let page = view.current_page();
-                ui.label(format!("Стор. {} / {}", page + 1, view.page_count()));
-                ui.separator();
-                ui.label(format!("Формат: {}", format_name(view.page_size(page))));
-                ui.separator();
-                ui.label(format!("Розмір: {}", size_text(tab.file_size)));
-                if tab.is_dirty() {
-                    ui.separator();
-                    ui.label("Змінено, не збережено");
+                let size = format_name(view.page_size(view.current_page()));
+                for text in [size, size_text(tab.file_size)] {
+                    ui.label(RichText::new(text).color(weak).size(12.5));
                 }
-                if self.notice.is_some() {
-                    ui.separator();
+                if tab.is_dirty() {
+                    ui.label(RichText::new("Змінено, не збережено").color(weak).size(12.5));
                 }
             }
             if let Some(notice) = &self.notice {
                 ui.colored_label(ui.visuals().warn_fg_color, notice);
             }
         });
+    }
+
+    /// Початковий екран.
+    fn show_start(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
+        let names = scanner::titles(&self.settings.scan.profiles);
+        let scanner = names.first().filter(|_| self.settings.scan.profiles.iter().take(1).any(|p| !p.device.is_empty()));
+        let Some(answer) = self.start.show(ui, &mut self.recent, self.settings.remember_recent, scanner.map(|s| s.as_str())) else { return };
+        match answer {
+            start::Answer::Open => self.open_dialog(frame),
+            start::Answer::Scan if self.settings.scan.profiles.is_empty() => self.open_scanners(ui.ctx(), 0),
+            start::Answer::Scan => self.scan_with(ui.ctx(), 0),
+            start::Answer::Check => {
+                let dialog = rfd::FileDialog::new().set_parent(frame).set_title("Перевірити підпис");
+                let files = dialog.add_filter("Файли з КЕП", &["p7s", "asice", "asics"]).add_filter("Усі файли", &["*"]).pick_files();
+                self.open_paths(files.unwrap_or_default());
+            }
+            start::Answer::Print => {
+                let Some(path) = documents_dialog(frame, "Що надрукувати").pick_file() else { return };
+                let id = self.docs.open(&path);
+                self.print_when_open = Some(id.clone());
+                // Документ міг бути вже відкритим: тоді повідомлення про відкриття не буде.
+                if let Some(i) = self.tabs.iter().position(|t| t.id == id && t.view().is_some()) {
+                    self.select(i);
+                    self.print_if_asked(ui.ctx(), &id);
+                }
+            }
+            start::Answer::Recent(path) if path.is_file() => self.open_paths([path]),
+            start::Answer::Recent(path) => {
+                self.recent.remove(&path);
+                self.show_message(ui.ctx(), "Цього файлу вже немає на місці, тому його прибрано зі списку.", 5.0);
+            }
+        }
+    }
+
+    fn print_if_asked(&mut self, ctx: &egui::Context, id: &DocId) {
+        if self.print_when_open.take_if(|p| p == id).is_some() && self.tabs.get(self.active).is_some_and(|t| t.id == *id) {
+            self.open_print(ctx);
+        }
+    }
+
+    fn change_theme(&mut self, ctx: &egui::Context, theme: Theme) {
+        if theme != self.settings.theme {
+            self.settings.theme = theme;
+            ctx.set_theme(theme);
+            if let Err(e) = Settings::update(|s| s.theme = theme) {
+                self.notice = Some(format!("Не вдалося зберегти налаштування: {e}"));
+            }
+        }
     }
 
     fn settings_window(&mut self, ctx: &egui::Context) {
@@ -2053,31 +2323,45 @@ impl App {
         let (mut intercept, mut a6_printer) = (self.settings.auto_intercept_a6, self.settings.a6_printer.clone());
         let (mut auto_save, mut update) = (self.settings.kep.auto_save_mode, false);
         let (mut auto_update, mut check, mut restart) = (self.settings.auto_update, false, false);
+        let mut remember = self.settings.remember_recent;
         let (mut register, mut unregister, mut defaults) = (false, false, false);
         let release = self.updater.state();
-        let height = ctx.content_rect().height() - 130.0;
-        let library = client::is_available();
+        let height = (ctx.content_rect().height() - 110.0).min(620.0);
+        let width = (ctx.content_rect().width() - 60.0).min(480.0);
+        let (mut theme, mut orders) = (self.settings.theme, [None, None]);
         // Список принтерів відкривається поза вікном: клацання в ньому не закриває налаштування.
         let popup = egui::Popup::is_any_open(ctx);
-        let window = egui::Window::new("Налаштування").open(&mut open).collapsible(false).resizable(false).anchor(egui::Align2::RIGHT_TOP, [-16.0, 60.0]).show(ctx, |ui| egui::ScrollArea::vertical().max_height(height).min_scrolled_height(height).show(ui, |ui| {
-            ui.label(RichText::new("Як відкривати документи").strong());
+        let window = egui::Window::new("Налаштування").open(&mut open).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| egui::ScrollArea::vertical().max_height(height).min_scrolled_height(height).show(ui, |ui| {
+            ui.set_width(width);
+            ui.label(look::bold("Як відкривати документи", 14.0));
             ui.radio_value(&mut mode, WindowMode::Tabs, "Вкладки в одному вікні");
             ui.radio_value(&mut mode, WindowMode::SeparateWindows, "Окреме вікно для кожного документа");
             ui.label(RichText::new("Діє для документів, відкритих після зміни.").weak());
             ui.separator();
-            ui.label(RichText::new("Файли, перетягнуті на відкритий документ").strong());
+            ui.label(look::bold("Оформлення", 14.0));
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut theme, Theme::System, "Як у Windows");
+                ui.radio_value(&mut theme, Theme::Light, "Світле");
+                ui.radio_value(&mut theme, Theme::Dark, "Темне");
+            });
+            ui.checkbox(&mut remember, "Показувати останні документи на початковому екрані");
+            ui.separator();
+            ui.label(look::bold("Додаткові модулі", 14.0));
+            orders = [Module::Scan, Module::Kep].map(|m| self.modules.show(ui, m));
+            ui.separator();
+            ui.label(look::bold("Файли, перетягнуті на відкритий документ", 14.0));
             ui.radio_value(&mut drop_mode, DropMode::Ask, "Питати щоразу");
             ui.radio_value(&mut drop_mode, DropMode::Append, "Додавати в кінець документа");
             ui.radio_value(&mut drop_mode, DropMode::Open, "Відкривати як нові документи");
             ui.separator();
-            ui.label(RichText::new("Конверти А6").strong());
+            ui.label(look::bold("Конверти А6", 14.0));
             ui.checkbox(&mut intercept, "Одразу пропонувати друк, якщо відкрито документ А6");
             ui.horizontal(|ui| {
                 ui.label("Принтер:");
                 print_ui::printer_box(ui, "a6-printer", &self.printers, &mut a6_printer, 260.0);
             });
             ui.separator();
-            ui.label(RichText::new("Електронний підпис (КЕП)").strong());
+            ui.label(look::bold("Електронний підпис (КЕП)", 14.0));
             ui.label("Документ із підписаного файлу:");
             ui.radio_value(&mut auto_save, KepAutoSave::MemoryOnly, "Не записувати на диск, доки не збережу");
             ui.radio_value(&mut auto_save, KepAutoSave::AutoSaveAlongside, "Одразу зберігати поруч PDF із протоколом");
@@ -2089,11 +2373,8 @@ impl App {
                     ui.spinner();
                 }
             });
-            if !library {
-                ui.colored_label(ui.visuals().warn_fg_color, "⚠ Бібліотеку EUSignCP.dll не знайдено.").on_hover_text(client::NO_LIBRARY);
-            }
             ui.separator();
-            ui.label(RichText::new("ШІ-OCR рукописного тексту (Gemini)").strong());
+            ui.label(look::bold("ШІ-OCR рукописного тексту (Gemini)", 14.0));
             ui.label(if self.has_gemini_key { "Ключ API збережено." } else { "Ключ API не додано." });
             ui.horizontal(|ui| {
                 let hint = "Ключ API";
@@ -2104,7 +2385,7 @@ impl App {
             });
             ui.label(RichText::new("У Google надсилаються лише фрагменти, які ви розпізнаєте через ШІ.").weak());
             ui.separator();
-            ui.label(RichText::new("Файли .pdf, .p7s і .asice у Windows").strong());
+            ui.label(look::bold("Файли .pdf, .p7s і .asice у Windows", 14.0));
             if self.registered {
                 ui.label("Програма є у списку «Відкрити за допомогою».");
                 ui.horizontal(|ui| {
@@ -2116,7 +2397,7 @@ impl App {
                 register = ui.button("Додати до «Відкрити за допомогою»").clicked();
             }
             ui.separator();
-            ui.label(RichText::new("Оновлення програми").strong());
+            ui.label(look::bold("Оновлення програми", 14.0));
             ui.label(format!("{} {}", branding::APP_NAME, branding::VERSION)).on_hover_text(branding::TAGLINE);
             ui.checkbox(&mut auto_update, "Завантажувати нові версії у фоні й встановлювати під час закриття");
             ui.horizontal(|ui| {
@@ -2163,8 +2444,19 @@ impl App {
                 self.notice = Some(format!("Не вдалося зберегти налаштування: {e}"));
             }
         }
+        orders.into_iter().flatten().for_each(|o| self.docs.install_module(o));
+        self.change_theme(ctx, theme);
         if auto_save != self.settings.kep.auto_save_mode {
             self.change_kep_settings(|s| s.auto_save_mode = auto_save);
+        }
+        if remember != self.settings.remember_recent {
+            self.settings.remember_recent = remember;
+            if !remember {
+                self.recent.clear();
+            }
+            if let Err(e) = Settings::update(|s| s.remember_recent = remember) {
+                self.notice = Some(format!("Не вдалося зберегти налаштування: {e}"));
+            }
         }
         if auto_update != self.settings.auto_update {
             self.settings.auto_update = auto_update;
@@ -2217,16 +2509,7 @@ impl App {
     /// Повертає підпис, до якого треба вибрати оригінал.
     fn content(&mut self, ui: &mut Ui, wanted: &mut Vec<RenderRequest>) -> Option<(DocId, PathBuf)> {
         let mut pick_original = None;
-        let Some(tab) = self.tabs.get_mut(self.active) else {
-            ui.vertical_centered(|ui| {
-                ui.add_space(ui.available_height() * 0.35);
-                ui.label(RichText::new(branding::APP_NAME).size(30.0).strong());
-                ui.label(branding::TAGLINE);
-                ui.add_space(24.0);
-                ui.label(RichText::new("Перетягніть сюди PDF, Word, зображення чи файл із КЕП або натисніть Ctrl+O").weak());
-            });
-            return None;
-        };
+        let tab = self.tabs.get_mut(self.active)?;
         let (mut close, mut pick) = (false, false);
         match &mut tab.state {
             TabState::Loading(text) => {
@@ -2317,6 +2600,11 @@ impl App {
 }
 
 impl eframe::App for App {
+    /// Між панелями можливий проміжок до одного пікселя: хай він має колір лінії, а не чорний.
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        look::of(visuals.dark_mode).line.to_normalized_gamma_f32()
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Кадр із намальованою сторінкою вже показано: logic() викликається перед наступним.
         let painted: Vec<DocId> =
@@ -2366,28 +2654,57 @@ impl eframe::App for App {
             }
         });
 
-        egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui, frame));
-        if self.settings.window_mode == WindowMode::Tabs || self.tabs.len() > 1 {
-            egui::Panel::top("tabs").show(ui, |ui| self.tab_bar(ui));
+        let dark = ui.visuals().dark_mode;
+        let c = look::of(dark);
+        if self.title_dark != Some(dark) {
+            self.title_dark = Some(dark);
+            self.docs.color_title(c.chrome, c.text);
         }
-        self.scan_banner(ui);
-        self.kep_banner(ui);
-        // У порожньому вікні показувати нічого.
-        if !self.tabs.is_empty() || self.notice.is_some() {
-            egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
+        let plain = |fill: Color32, x: i8, y: i8| egui::Frame::new().fill(fill).inner_margin(egui::Margin::symmetric(x, y));
+        // У малому вікні лишаються самі значки.
+        let compact = ui.available_width() < 800.0 || ui.available_height() < 730.0;
+        let width = look::rail_size(compact).x + 14.0;
+        egui::Panel::left("rail")
+            .frame(plain(c.chrome, 4, 6))
+            .resizable(false)
+            .show_separator_line(false)
+            .exact_size(width)
+            .show(ui, |ui| self.rail(ui, frame, compact));
+        // Єдиний документ окремого вікна вкладки не потребує, але з початкового екрана треба якось повернутися.
+        let home = self.tabs.get(self.active).is_none();
+        if self.tabs.len() > 1 || (home || self.settings.window_mode == WindowMode::Tabs) && !self.tabs.is_empty() {
+            egui::Panel::top("tabs")
+                .frame(egui::Frame::new().fill(c.chrome).inner_margin(egui::Margin { left: 2, right: 8, top: 4, bottom: 0 }))
+                .show_separator_line(false)
+                .show(ui, |ui| self.tab_bar(ui, frame));
         }
-        let background = if ui.visuals().dark_mode { Color32::from_gray(38) } else { Color32::from_gray(200) };
+        let mut from_bar = None;
+        if self.view_mut().is_some() {
+            from_bar = egui::Panel::top("document").frame(plain(c.surface, 10, 6)).show(ui, |ui| self.document_bar(ui, frame)).inner;
+        }
+        // На початковому екрані показувати нічого.
+        if self.tabs.get(self.active).is_some() || self.notice.is_some() {
+            egui::Panel::bottom("status").frame(plain(c.surface, 14, 3)).show(ui, |ui| self.status_bar(ui));
+        }
         let (mut wanted, mut thumbs) = (Vec::new(), Vec::new());
         let before = ui.available_rect_before_wrap();
-        let actions = self.thumbnails(ui, files_at, &mut thumbs);
+        let mut actions = self.thumbnails(ui, files_at, &mut thumbs);
+        actions.extend(from_bar);
         let after = ui.available_rect_before_wrap();
         self.thumbs_area = egui::Rect::from_min_max(before.min, egui::pos2(after.min.x, before.max.y));
         self.stamp_panel(ui, frame, stamp_keys);
         self.sign_panel(ui, frame, stamp_keys);
+        self.search_panel(ui);
+        self.scan_banner(ui);
+        self.kep_banner(ui);
+        let home = self.tabs.get(self.active).is_none();
         let original = egui::CentralPanel::no_frame()
-            .frame(egui::Frame::new().fill(background))
+            .frame(egui::Frame::new().fill(if home { c.surface } else { c.canvas }))
             .show(ui, |ui| {
                 self.docs.set_viewport(ui.available_size().into(), ctx.pixels_per_point());
+                if home {
+                    self.show_start(ui, frame);
+                }
                 self.content(ui, &mut wanted)
             })
             .inner;
@@ -2405,7 +2722,7 @@ impl eframe::App for App {
         }
         self.show_shrink(&ctx, frame);
         self.show_print(&ctx);
-        let answers = self.scanners.show(&ctx, &self.settings.scan, self.scanning.is_some());
+        let answers = self.scanners.show(&ctx, &self.settings.scan, &mut self.modules, self.scanning.is_some());
         self.scan_answers(&ctx, answers);
         if let Some(answer) = self.stamps.show_manager(&ctx, &self.settings.stamps) {
             self.stamp_answer(&ctx, frame, answer);
@@ -2455,6 +2772,10 @@ fn scan_path() -> PathBuf {
 }
 
 fn pick_files(frame: &eframe::Frame, title: &str) -> Vec<PathBuf> {
+    documents_dialog(frame, title).pick_files().unwrap_or_default()
+}
+
+fn documents_dialog(frame: &eframe::Frame, title: &str) -> rfd::FileDialog {
     rfd::FileDialog::new()
         .set_parent(frame)
         .set_title(title)
@@ -2463,8 +2784,6 @@ fn pick_files(frame: &eframe::Frame, title: &str) -> Vec<PathBuf> {
             &["pdf", "docx", "doc", "rtf", "jpg", "jpeg", "png", "bmp", "webp", "tif", "tiff", "p7s", "asice", "asics"],
         )
         .add_filter("Усі файли", &["*"])
-        .pick_files()
-        .unwrap_or_default()
 }
 
 fn pick_target(frame: &eframe::Frame, title: &str, near: &Path, name: &str) -> Option<PathBuf> {
@@ -2496,47 +2815,23 @@ pub fn size_text(bytes: u64) -> String {
     if kb < 1024.0 { format!("{kb:.0} КБ") } else { format!("{:.1} МБ", kb / 1024.0) }
 }
 
-/// Системний шрифт Windows: звичний вигляд і повна кирилиця.
-/// Група кнопок панелі: якщо не вміщується в рядок, переходить на наступний цілою.
-/// Ширину беремо з попереднього кадру.
-fn toolbar_group(ui: &mut Ui, name: &str, add: impl FnOnce(&mut Ui)) {
-    let id = ui.scope_id().with(name);
-    let known: f32 = ui.data(|d| d.get_temp(id)).unwrap_or(0.0);
-    if ui.cursor().min.x > ui.max_rect().min.x + 1.0 {
-        let separator = 6.0 + 2.0 * ui.spacing().item_spacing.x;
-        if known + separator > ui.available_size_before_wrap().x {
-            ui.end_row();
-        } else {
-            ui.separator();
-        }
-    }
-    let start = ui.cursor().min;
-    add(ui);
-    let end = ui.cursor().min;
-    // Групу розірвало: наступного кадру вона почнеться з нового рядка.
-    let width = if end.y > start.y + 1.0 { f32::INFINITY } else { end.x - start.x - ui.spacing().item_spacing.x };
-    if width != known {
-        ui.data_mut(|d| d.insert_temp(id, width));
-        ui.ctx().request_repaint();
+/// Сусідня вкладка по колу; з початкового екрана - перша або остання.
+fn neighbour(active: usize, count: usize, back: bool) -> usize {
+    match (active, back) {
+        (HOME, true) => count - 1,
+        (HOME, false) => 0,
+        (i, true) => (i + count - 1) % count,
+        (i, false) => (i + 1) % count,
     }
 }
 
-pub fn setup_style(ctx: &egui::Context) {
-    let fonts_dir = std::env::var_os("WINDIR").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from).join("Fonts");
-    let mut fonts = egui::FontDefinitions::default();
-    // Другий шрифт потрібен лише для значків на кнопках.
-    for (place, name, file) in [(0, "segoe", "segoeui.ttf"), (1, "symbols", "seguisym.ttf")] {
-        if let Ok(bytes) = std::fs::read(fonts_dir.join(file)) {
-            fonts.font_data.insert(name.into(), Arc::new(egui::FontData::from_owned(bytes)));
-            let family = fonts.families.entry(egui::FontFamily::Proportional).or_default();
-            family.insert(place.min(family.len()), name.into());
-        }
-    }
-    ctx.set_fonts(fonts);
-    // Ctrl+C належить виділенню в документі, а не написам інтерфейсу.
-    ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
-    // Ctrl+/- змінює масштаб документа, а не інтерфейсу.
-    ctx.options_mut(|o| o.zoom_with_keyboard = false);
+/// Активна вкладка після закриття `closed`, коли лишилося `count`.
+fn after_close(active: usize, closed: usize, count: usize) -> usize {
+    if active != HOME && (closed < active || active >= count) { active.saturating_sub(1) } else { active }
+}
+
+fn side_frame(ui: &Ui) -> egui::Frame {
+    egui::Frame::new().fill(look::colors(ui).surface).inner_margin(egui::Margin { left: 16, right: 14, top: 14, bottom: 10 })
 }
 
 #[cfg(test)]
@@ -2544,31 +2839,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn toolbar_groups_wrap_whole_and_stay_visible() {
-        let ctx = egui::Context::default();
-        for width in [900.0, 480.0, 330.0, 700.0, 250.0, 1200.0] {
-            let mut rows = Vec::new();
-            for _ in 0..4 {
-                rows.clear();
-                let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 400.0));
-                let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
-                let mut output = ctx.run_ui(input, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        for name in ["a", "b", "c"] {
-                            toolbar_group(ui, name, |ui| {
-                                rows.push([0; 3].map(|_| ui.add_sized([60.0, 20.0], egui::Button::new(name)).rect));
-                            });
-                        }
-                    });
-                });
-                output.textures_delta.clear();
-            }
-            for group in &rows {
-                assert!(group.iter().all(|r| r.max.x <= width), "{width}: {group:?}");
-                assert!(group.iter().all(|r| (r.min.y - group[0].min.y).abs() < 1.0), "{width}: {group:?}");
-            }
-            let one_row = rows.iter().all(|g| (g[0].min.y - rows[0][0].min.y).abs() < 1.0);
-            assert_eq!(one_row, width >= 700.0, "{width}: {rows:?}");
-        }
+    fn home_page_takes_part_in_tab_switching() {
+        assert_eq!([(HOME, false), (HOME, true), (2, false), (0, true)].map(|(i, back)| neighbour(i, 3, back)), [0, 2, 0, 2]);
+        // Закриття іншої вкладки не забирає з початкового екрана.
+        assert_eq!(after_close(HOME, 0, 0), HOME);
+        assert_eq!(after_close(HOME, 1, 2), HOME);
+        // Активна вкладка лишається тією самою, а після закриття останньої стає сусідня.
+        assert_eq!([(2, 0, 2), (0, 1, 1), (1, 1, 1), (1, 1, 2), (0, 0, 0)].map(|(a, i, n)| after_close(a, i, n)), [1, 0, 0, 1, 0]);
     }
 }

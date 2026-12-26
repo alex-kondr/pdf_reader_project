@@ -3,6 +3,7 @@
 use super::{client, now, visual_badge};
 use crate::{
     config::{KepSettings, KeyKind},
+    look,
     pdf_engine::{
         DocId,
         page_model::Page,
@@ -12,7 +13,7 @@ use crate::{
     stamps::{Grid, Rect, ink_finder::Ink, ink_finder::TOLERANCE, moved},
     viewer::Overlay,
 };
-use eframe::egui::{self, ColorImage, Key, RichText, TextureHandle, TextureOptions, Ui, vec2};
+use eframe::egui::{self, ColorImage, Key, RichText, TextureHandle, TextureOptions, Ui};
 use kep_helper::{Failure, Format, Signer, Status, Trouble};
 use std::{path::Path, sync::Arc};
 use zeroize::Zeroizing;
@@ -272,15 +273,10 @@ impl Panel {
     pub fn show(&mut self, ui: &mut Ui, settings: &KepSettings, shown: Shown, keys: bool) -> Vec<Answer> {
         let mut answers = Vec::new();
         let mut new = settings.clone();
-        ui.horizontal(|ui| {
-            ui.heading("Підписати КЕП");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("×").on_hover_text("Закрити (Esc)").clicked() {
-                    answers.push(Answer::Close);
-                }
-            });
-        });
-        ui.add_space(4.0);
+        if look::panel_title(ui, "Підписати КЕП", "Закрити (Esc)") {
+            answers.push(Answer::Close);
+        }
+        ui.add_space(6.0);
         let opened = self.owner().is_some();
         ui.add_enabled_ui(!opened && !self.is_busy(), |ui| self.key_fields(ui, &mut new, &mut answers));
         ui.separator();
@@ -298,8 +294,7 @@ impl Panel {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
         ui.add_space(6.0);
-        let wide = vec2(ui.available_width(), 30.0);
-        let button = |text: &str| egui::Button::new(RichText::new(text).strong()).min_size(wide);
+        let button = |ui: &Ui, text: &str| look::primary(ui, text);
         let enter = keys
             && ui.input(|i| i.modifiers.is_none() && i.key_pressed(Key::Enter))
             && ui.memory(|m| m.focused().is_none());
@@ -316,7 +311,8 @@ impl Panel {
                     KeyKind::Device => !new.media_device.is_empty(),
                 };
                 let ready = keys && chosen && !self.password.is_empty();
-                let clicked = ui.add_enabled(ready, button("Підписати")).on_hover_text("Enter").clicked();
+                let main = button(ui, "Підписати");
+                let clicked = look::wide(ui, ready, 38.0, main).on_hover_text("Enter").clicked();
                 if ready && (clicked || enter) {
                     self.error = None;
                     self.state = State::Opening;
@@ -335,13 +331,14 @@ impl Panel {
                     ui.label("Перетягніть відмітку мишею, якщо потрібно, і підпишіть.");
                 }
                 let text = if self.no_timestamp { "Спробувати ще раз" } else { "Підписати" };
-                if ui.add_enabled(keys && placed, button(text)).on_hover_text("Enter").clicked() || enter && placed {
+                let main = button(ui, text);
+                if look::wide(ui, keys && placed, 38.0, main).on_hover_text("Enter").clicked() || enter && placed {
                     answers.push(Answer::Sign { timestamp: true });
                 }
                 if self.no_timestamp {
                     ui.label(RichText::new("Без позначки часу підпис складніше перевірити після завершення строку сертифіката.").weak());
-                    let plain = egui::Button::new("Підписати без позначки часу").min_size(vec2(wide.x, 24.0));
-                    if ui.add_enabled(placed, plain).clicked() {
+                    let plain = egui::Button::new("Підписати без позначки часу");
+                    if look::wide(ui, placed, 32.0, plain).clicked() {
                         answers.push(Answer::Sign { timestamp: false });
                     }
                 }
@@ -354,7 +351,7 @@ impl Panel {
     }
 
     fn key_fields(&mut self, ui: &mut Ui, new: &mut KepSettings, answers: &mut Vec<Answer>) {
-        ui.label(RichText::new("Ключ").strong());
+        ui.label(look::bold("Ключ", 14.0));
         ui.horizontal(|ui| {
             ui.radio_value(&mut new.key, KeyKind::File, "Файл");
             ui.radio_value(&mut new.key, KeyKind::Device, "Токен або карта");
@@ -426,13 +423,13 @@ impl Panel {
     }
 
     fn output_fields(&mut self, ui: &mut Ui, new: &mut KepSettings, shown: Shown, answers: &mut Vec<Answer>) {
-        ui.label(RichText::new("Результат").strong());
+        ui.label(look::bold("Результат", 14.0));
         for (format, text, hint) in [
             (Format::Enveloped, "Один файл .pdf.p7s", "Документ усередині підпису"),
             (Format::Detached, "PDF та окремий .p7s", "Обидва файли треба передавати разом"),
             (Format::Asic, "Контейнер .asice", "Формат ASiC-E"),
         ] {
-            ui.radio_value(&mut new.format, format, text).on_hover_text(hint);
+            look::choice(ui, &mut new.format, format, text).on_hover_text(hint);
         }
         ui.add_space(4.0);
         ui.checkbox(&mut new.badge, "Видима відмітка про КЕП на сторінці");

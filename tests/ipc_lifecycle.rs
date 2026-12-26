@@ -48,7 +48,7 @@ impl Env {
     }
 
     fn launch(&mut self, args: &[&Path]) -> u32 {
-        self.launch_with(Command::new(env!("CARGO_BIN_EXE_pdf_maisternia")).args(args))
+        self.launch_with(Command::new(env!("CARGO_BIN_EXE_pdf_workstation")).args(args))
     }
 
     fn launch_with(&mut self, command: &mut Command) -> u32 {
@@ -653,7 +653,7 @@ fn serve_release(version: &str, archive: Vec<u8>, sum: &str) -> String {
     use std::io::{Read, Write};
     let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", server.local_addr().unwrap());
-    let name = format!("pdf_maisternia-v{version}-windows-x64.zip");
+    let name = format!("pdf_workstation-v{version}-windows-x64.zip");
     let asset = |name: &str| json!({"name": name, "browser_download_url": format!("{base}/{name}")});
     let release = json!({"tag_name": format!("v{version}"), "body": "Нове", "assets": [asset(&name), asset("SHA256SUMS.txt")]});
     let sums = format!("{sum}  {name}\n");
@@ -679,10 +679,10 @@ fn serve_release(version: &str, archive: Vec<u8>, sum: &str) -> String {
 fn prepare_update(env: &Env) -> (PathBuf, Vec<u8>, String) {
     use sha2::{Digest, Sha256};
     use std::io::{Cursor, Write};
-    let built = Path::new(env!("CARGO_BIN_EXE_pdf_maisternia"));
+    let built = Path::new(env!("CARGO_BIN_EXE_pdf_workstation"));
     let program = env.dir.join("program");
     fs::create_dir(&program).unwrap();
-    for name in ["pdf_maisternia.exe", "pdfium.dll"] {
+    for name in ["pdf_workstation.exe", "pdfium.dll"] {
         fs::copy(built.with_file_name(name), program.join(name)).unwrap();
     }
     fs::write(program.join("notes.txt"), "old").unwrap();
@@ -690,7 +690,7 @@ fn prepare_update(env: &Env) -> (PathBuf, Vec<u8>, String) {
     exe.extend(b"new version");
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
     let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
-    for (name, bytes) in [("pdf_maisternia.exe", &exe[..]), ("notes.txt", b"new"), ("licenses/a.txt", b"text")] {
+    for (name, bytes) in [("pdf_workstation.exe", &exe[..]), ("notes.txt", b"new"), ("licenses/a.txt", b"text")] {
         zip.start_file(name, options).unwrap();
         zip.write_all(bytes).unwrap();
     }
@@ -713,7 +713,7 @@ fn update_is_installed_when_the_window_closes() {
     let files = [env.pdf("перший.pdf", 3, [595, 842]), env.pdf("другий.pdf", 3, [595, 842])];
     let (program, archive, sum) = prepare_update(&env);
     let url = serve_release("99.0.0", archive, &sum);
-    let exe = program.join("pdf_maisternia.exe");
+    let exe = program.join("pdf_workstation.exe");
     let old = fs::metadata(&exe).unwrap().len();
 
     let pid = env.launch_with(Command::new(&exe).arg(&files[0]).env("PDF_WORKSTATION_UPDATE_URL", url));
@@ -740,7 +740,7 @@ fn update_is_installed_when_the_window_closes() {
     assert_eq!(client.event("DOCUMENT_READY", &files[0])["pid"], pid);
     let docs = client.send(json!({"cmd": "GET_OPEN_DOCUMENTS"}));
     assert_eq!(docs["documents"].as_array().unwrap().len(), 2);
-    wait_until("прибирання", || !program.join("pdf_maisternia.exe.update-old").exists() && !env.dir.join("updates/applied").exists());
+    wait_until("прибирання", || !program.join("pdf_workstation.exe.update-old").exists() && !env.dir.join("updates/applied").exists());
     assert!(!program.join("notes.txt.update-old").exists() && !env.dir.join("restore_session.json").exists());
 }
 
@@ -749,7 +749,7 @@ fn damaged_update_is_ignored() {
     let mut env = Env::new("badupdate", "Tabs");
     let (program, archive, _) = prepare_update(&env);
     let url = serve_release("99.0.0", archive, &"0".repeat(64));
-    let exe = program.join("pdf_maisternia.exe");
+    let exe = program.join("pdf_workstation.exe");
     let old = fs::metadata(&exe).unwrap().len();
     let pid = env.launch_with(Command::new(&exe).env("PDF_WORKSTATION_UPDATE_URL", url));
     let updates = env.dir.join("updates");

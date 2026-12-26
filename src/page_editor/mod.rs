@@ -5,6 +5,7 @@ pub mod images;
 mod word;
 
 use crate::{
+    look::{self, icons},
     pdf_engine::{
         DocId, RenderRequest,
         page_model::{Page, PageModel},
@@ -13,7 +14,7 @@ use crate::{
 };
 use eframe::egui::{
     self, Align, Align2, Color32, CursorIcon, FontId, Modifiers, PointerButton, Pos2, Rect, Sense, Stroke, StrokeKind,
-    Ui, pos2, vec2,
+    Ui, Vec2, pos2, vec2,
 };
 use std::{collections::BTreeSet, ops::Range};
 
@@ -51,6 +52,40 @@ pub struct Thumbs {
     /// Поточна сторінка попереднього кадру: панель гортається лише за її зміною.
     current: Option<usize>,
     reveal: Option<usize>,
+}
+
+/// Чи є що скасувати й чи є що повернути.
+pub fn history(model: &PageModel) -> (bool, bool) {
+    (model.can_undo(), model.can_redo())
+}
+
+/// Кнопки дій зі сторінками: над мініатюрами або, коли їх сховано, над документом.
+pub fn tools(ui: &mut Ui, (undo, redo): (bool, bool), editable: bool) -> Option<PageAction> {
+    let mut action = None;
+    let all = [
+        (icons::UNDO, "Скасувати (Ctrl+Z)", undo, PageAction::Undo),
+        (icons::REDO, "Повернути (Ctrl+Y)", redo, PageAction::Redo),
+        (icons::LEFT_TURN, "Повернути ліворуч на 90°", true, PageAction::Rotate(3)),
+        (icons::RIGHT_TURN, "Повернути праворуч на 90°", true, PageAction::Rotate(1)),
+        (icons::TRASH, "Видалити сторінки (Delete)", true, PageAction::Delete),
+        (icons::EXPORT, "Зберегти вибрані сторінки в окремий PDF", true, PageAction::Extract),
+        (icons::PLUS, "Додати файли після вибраної сторінки", true, PageAction::AddFiles),
+    ];
+    // Вимкнена кнопка - це окремий блок, а він сам на новий рядок не переходить.
+    let columns = ((ui.available_width() / look::TOOL) as usize).max(1);
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::ZERO;
+        for row in all.chunks(columns) {
+            ui.horizontal(|ui| {
+                for (icon, hint, enabled, this) in row {
+                    if ui.add_enabled_ui(*enabled && editable, |ui| look::tool(ui, icon, None, hint)).inner.clicked() {
+                        action = Some(*this);
+                    }
+                }
+            });
+        }
+    });
+    action
 }
 
 /// Вертикальне розташування мініатюр.
@@ -136,8 +171,8 @@ impl Thumbs {
         wanted: &mut Vec<RenderRequest>,
     ) -> Vec<PageAction> {
         let mut actions = Vec::new();
-        self.toolbar(ui, model, editable, &mut actions);
-        ui.separator();
+        actions.extend(tools(ui, history(model), editable));
+        ui.add_space(4.0);
         if self.current.replace(current) != Some(current) {
             self.reveal.get_or_insert(current);
         }
@@ -208,26 +243,6 @@ impl Thumbs {
         actions
     }
 
-    fn toolbar(&self, ui: &mut Ui, model: &PageModel, editable: bool, actions: &mut Vec<PageAction>) {
-        ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(2.0, 2.0);
-            let mut button = |icon: &str, hint: &str, enabled: bool, action| {
-                let button = egui::Button::new(egui::RichText::new(icon).size(15.0)).min_size(vec2(24.0, 24.0));
-                if ui.add_enabled(enabled && editable, button).on_hover_text(hint).clicked() {
-                    actions.push(action);
-                }
-            };
-            button("↶", "Скасувати (Ctrl+Z)", model.can_undo(), PageAction::Undo);
-            button("↷", "Повернути (Ctrl+Y)", model.can_redo(), PageAction::Redo);
-            button("⟲", "Повернути ліворуч на 90°", true, PageAction::Rotate(3));
-            button("⟳", "Повернути праворуч на 90°", true, PageAction::Rotate(1));
-            button("🗑", "Видалити сторінки (Delete)", true, PageAction::Delete);
-            button("📤", "Зберегти вибрані сторінки в окремий PDF", true, PageAction::Extract);
-            button("➕", "Додати файли після вибраної сторінки", true, PageAction::AddFiles);
-        });
-    }
-
     #[expect(clippy::too_many_arguments)]
     fn cell(
         &mut self,
@@ -262,9 +277,9 @@ impl Thumbs {
         let selected = self.selected.contains(&i);
         let painter = ui.painter();
         if selected {
-            painter.rect_filled(whole, 5.0, ACCENT.gamma_multiply(if self.dragging { 0.15 } else { 0.28 }));
+            painter.rect_filled(whole, 8.0, ACCENT.gamma_multiply(if self.dragging { 0.12 } else { 0.22 }));
         } else if response.hovered() {
-            painter.rect_filled(whole, 5.0, ACCENT.gamma_multiply(0.08));
+            painter.rect_filled(whole, 8.0, ACCENT.gamma_multiply(0.08));
         }
         painter.rect_filled(sheet, 0.0, Color32::WHITE);
         let ppp = ui.ctx().pixels_per_point();
@@ -277,10 +292,10 @@ impl Thumbs {
         if texture.is_none_or(|(_, size)| size != full) {
             wanted.push(request);
         }
-        let border = if i == current { Stroke::new(2.0, ACCENT) } else { Stroke::new(1.0, Color32::from_gray(130)) };
+        let border = if i == current { Stroke::new(2.0, ACCENT) } else { Stroke::new(1.0, look::colors(ui).line) };
         painter.rect_stroke(sheet, 0.0, border, StrokeKind::Outside);
         let number = pos2(sheet.center().x, sheet.max.y + LABEL / 2.0);
-        painter.text(number, Align2::CENTER_CENTER, i + 1, FontId::proportional(13.0), ui.visuals().text_color());
+        painter.text(number, Align2::CENTER_CENTER, i + 1, FontId::proportional(13.0), look::colors(ui).weak);
 
         if !editable {
             return;
@@ -294,7 +309,7 @@ impl Thumbs {
             let button = ui.interact(bin, id.with("bin"), Sense::click()).on_hover_text(hint);
             let color = if button.hovered() { Color32::from_rgb(200, 40, 40) } else { Color32::from_gray(90) };
             ui.painter().rect_filled(bin, 4.0, color);
-            ui.painter().text(bin.center(), Align2::CENTER_CENTER, "🗑", FontId::proportional(14.0), Color32::WHITE);
+            look::icon(ui.painter(), bin.center(), 16.0, icons::TRASH, Color32::WHITE);
             if button.clicked() {
                 if !selected {
                     self.click(i, Modifiers::NONE);
@@ -323,7 +338,7 @@ impl Thumbs {
 /// Запит підтвердження посередині вікна. Повертає номер натиснутої кнопки; `Esc` - остання.
 pub fn ask(ctx: &egui::Context, title: &str, text: &str, buttons: &[&str]) -> Option<usize> {
     let mut answer = None;
-    let modal = egui::Modal::new(egui::Id::unique("question")).show(ctx, |ui| {
+    let modal = egui::Modal::new(egui::Id::unique("question")).frame(look::modal(ctx)).show(ctx, |ui| {
         ui.set_max_width(440.0);
         ui.heading(title);
         ui.add_space(6.0);
@@ -331,7 +346,8 @@ pub fn ask(ctx: &egui::Context, title: &str, text: &str, buttons: &[&str]) -> Op
         ui.add_space(12.0);
         ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
             for (i, button) in buttons.iter().enumerate() {
-                if ui.button(*button).clicked() {
+                let pressed = if i == 0 { let main = look::primary(ui, *button); ui.add(main) } else { ui.button(*button) };
+                if pressed.clicked() {
                     answer = Some(i);
                 }
             }
@@ -375,7 +391,7 @@ mod tests {
 
         fn step(&mut self, events: Vec<Event>) -> Vec<PageAction> {
             let input = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(200.0, 900.0))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(200.0, 1000.0))),
                 events,
                 ..Default::default()
             };
@@ -399,14 +415,14 @@ mod tests {
         }
 
         fn measure_top(&self) -> f32 {
-            let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(200.0, 900.0)));
+            let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(200.0, 1000.0)));
             let mut top = 0.0;
             // Перший кадр egui ще не знає розмірів шрифту.
             for _ in 0..2 {
                 let input = egui::RawInput { screen_rect, ..Default::default() };
                 let mut output = self.ctx.run_ui(input, |ui| {
-                    Thumbs::default().toolbar(ui, &self.model, true, &mut Vec::new());
-                    ui.separator();
+                    tools(ui, history(&self.model), true);
+                    ui.add_space(4.0);
                     top = ui.available_rect_before_wrap().min.y;
                 });
                 output.textures_delta.clear();
@@ -454,6 +470,7 @@ mod tests {
         assert_eq!(p.thumbs.gap, Some(3));
         assert_eq!(p.button(to, false, Modifiers::NONE), [PageAction::MoveTo(3)]);
         assert_eq!(p.model.move_to(&p.thumbs.selected, 3), 1..3);
+        assert!(p.measure_top() > 2.0 * look::TOOL, "у вузькій панелі кнопки мають бути у два рядки");
         // Без кнопки миші й файлів лінії немає.
         p.step(vec![Event::PointerMoved(from)]);
         assert_eq!(p.thumbs.gap, None);

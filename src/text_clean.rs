@@ -57,7 +57,7 @@ fn collapse_spaces(line: &str) -> String {
 }
 
 /// Модель `ukr` не має знака `№` і стабільно читає його одним із цих способів.
-fn fix_number_sign(line: &str) -> String {
+pub fn fix_number_sign(line: &str) -> String {
     const MISREAD: [&str; 10] = ["М»", "Ле", "Ме", "Мо", "Л»", "N9", "Nо", "No", "Ne", "Nе"];
     let words: Vec<&str> = line.split(' ').collect();
     let fixed: Vec<&str> = words

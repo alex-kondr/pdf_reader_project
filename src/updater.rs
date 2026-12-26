@@ -30,7 +30,7 @@ const PERIOD: Duration = Duration::from_secs(6 * 3600);
 /// Коли завантаженням зайнятий інший процес програми.
 const BUSY: Duration = Duration::from_secs(60);
 
-const PROGRAM: &str = "pdf_maisternia.exe";
+const PROGRAM: &str = "pdf_workstation.exe";
 const MARKER: &str = "ready.json";
 const SESSION: &str = "restore_session.json";
 const OLD: &str = ".update-old";
@@ -282,7 +282,7 @@ fn fetch(source: &Source, updates: &Path, program: &Path, progress: impl Fn(&str
         let url = release.assets.iter().find(|a| a.name == name).map(|a| a.browser_download_url.as_str());
         url.filter(|u| u.starts_with(&source.files)).ok_or_else(|| format!("у релізі немає файлу {name}"))
     };
-    let name = format!("pdf_maisternia-v{version}-windows-x64.zip");
+    let name = format!("pdf_workstation-v{version}-windows-x64.zip");
     let (archive_url, sums_url) = (asset(&name)?, asset("SHA256SUMS.txt")?);
 
     fs::create_dir_all(updates).map_err(|e| e.to_string())?;
@@ -300,7 +300,7 @@ fn fetch(source: &Source, updates: &Path, program: &Path, progress: impl Fn(&str
         fs::create_dir_all(&files).map_err(|e| e.to_string())?;
         let archive = staging.join(&name);
         let mut shown = u64::MAX;
-        download::file(archive_url, &archive, sum, &AtomicBool::new(false), |done, total| {
+        download::file(archive_url, &archive, Some(sum), &AtomicBool::new(false), |done, total| {
             let percent = (done * 100).checked_div(total).unwrap_or(0);
             if percent != shown {
                 shown = percent;

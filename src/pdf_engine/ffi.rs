@@ -262,6 +262,8 @@ pdfium_api! {
     fn FPDFFormObj_GetObject(PageObject, c_ulong) -> PageObject;
     fn FPDFImageObj_GetBitmap(PageObject) -> Bitmap;
     fn FPDFImageObj_GetImageDataRaw(PageObject, *mut c_void, c_ulong) -> c_ulong;
+    fn FPDFImageObj_GetImageFilterCount(PageObject) -> c_int;
+    fn FPDFImageObj_GetImageFilter(PageObject, c_int, *mut c_void, c_ulong) -> c_ulong;
     fn FPDFImageObj_GetImageMetadata(PageObject, Page, *mut ImageMetadata) -> c_int;
     fn FPDFImageObj_GetImagePixelSize(PageObject, *mut c_uint, *mut c_uint) -> c_int;
     fn FPDFBitmap_GetFormat(Bitmap) -> c_int;

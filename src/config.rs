@@ -31,6 +31,26 @@ pub enum DropMode {
     Open,
 }
 
+/// Кольори вікон програми.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Theme {
+    /// Як у Windows.
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl From<Theme> for eframe::egui::ThemePreference {
+    fn from(theme: Theme) -> Self {
+        match theme {
+            Theme::System => Self::System,
+            Theme::Light => Self::Light,
+            Theme::Dark => Self::Dark,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WindowGeometry {
     pub width: f32,
@@ -41,6 +61,7 @@ pub struct WindowGeometry {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub theme: Theme,
     pub window_mode: WindowMode,
     pub pipe_name: String,
     pub texture_cache_mb: usize,
@@ -67,6 +88,8 @@ pub struct Settings {
     pub scan: ScanSettings,
     /// Завантажувати нові версії у фоні.
     pub auto_update: bool,
+    /// Показувати останні документи на початковому екрані.
+    pub remember_recent: bool,
 }
 
 /// Куди дівається документ, дістаний із підписаного файлу.
@@ -143,6 +166,7 @@ impl Default for StampSettings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            theme: Theme::System,
             window_mode: WindowMode::Tabs,
             pipe_name: branding::DEFAULT_PIPE_NAME.into(),
             texture_cache_mb: 256,
@@ -162,6 +186,7 @@ impl Default for Settings {
             kep: KepSettings::default(),
             scan: ScanSettings::default(),
             auto_update: true,
+            remember_recent: true,
         }
     }
 }

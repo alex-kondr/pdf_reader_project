@@ -11,14 +11,19 @@ mod download;
 mod file_types;
 mod ipc_server;
 mod kep_crypto;
+mod look;
+mod modules;
 mod ocr_lasso;
 mod page_editor;
 mod pdf_engine;
 mod pdf_writer;
 mod printing;
+mod recent;
 mod scanner;
+mod search;
 mod selection;
 mod stamps;
+mod start;
 mod text_clean;
 mod updater;
 mod viewer;
@@ -125,6 +130,9 @@ fn main() {
     let own: Vec<_> = std::env::args_os().skip(1).collect();
     if own.first().is_some_and(|a| a == scanner::wia::FLAG) {
         return scanner::wia::work(&own[1..]);
+    }
+    if let Some(code) = modules::command(&own) {
+        std::process::exit(code);
     }
     let presence = updater::Presence::announce();
     let settings = Settings::load();

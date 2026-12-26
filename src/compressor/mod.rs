@@ -92,8 +92,8 @@ fn jpeg(image: &Raster, quality: u8) -> Option<Layer> {
     Some(Layer { width: image.width, height: image.height, kind, data })
 }
 
-/// Кодує зображення для кожного рівня, починаючи з `from`. `None` - рівень пропущено або не вдався.
-pub fn encode(picture: Picture, whiten: bool, levels: &[Level], from: usize) -> Vec<Option<Arc<Encoded>>> {
+/// Кодує зображення для рівнів `wanted`. `None` - рівень пропущено або не вдався.
+pub fn encode(picture: Picture, whiten: bool, levels: &[Level], wanted: std::ops::RangeInclusive<usize>) -> Vec<Option<Arc<Encoded>>> {
     const MAX_DPI: f32 = 300.0;
     let Picture { mut raster, mut dpi } = picture;
     if dpi > MAX_DPI * 1.05 {
@@ -111,7 +111,7 @@ pub fn encode(picture: Picture, whiten: bool, levels: &[Level], from: usize) -> 
     let mut sizes: HashMap<u32, Raster> = HashMap::new();
     let mut out: Vec<Option<Arc<Encoded>>> = Vec::with_capacity(levels.len());
     for (i, level) in levels.iter().enumerate() {
-        if i < from {
+        if !wanted.contains(&i) {
             out.push(None);
             continue;
         }
@@ -202,14 +202,41 @@ pub fn to_pdf(images: &[Arc<Encoded>]) -> Vec<u8> {
 
 pub const PAGE_SIDE: u32 = 1000;
 
+/// Що треба стиснути.
+pub enum Work {
+    Picture(Picture),
+    /// JPEG просто з документа: розпакування займає більшість часу, тому теж іде на всі ядра.
+    Jpeg { data: Vec<u8>, size: [usize; 2], dpi: f32 },
+}
+
+/// `None` - файл незвичний або пошкоджений: нехай розбирається PDFium.
+pub fn decode_jpeg(data: &[u8], [width, height]: [usize; 2]) -> Option<Raster> {
+    use zune_jpeg::{JpegDecoder, zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions}};
+    let options = DecoderOptions::default().set_strict_mode(true).set_max_width(20_000).set_max_height(20_000);
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(data), options);
+    decoder.decode_headers().ok()?;
+    let channels = match decoder.info()?.components {
+        1 => 1,
+        3 => 3,
+        _ => return None,
+    };
+    decoder.set_options(options.jpeg_set_out_colorspace(if channels == 1 { ColorSpace::Luma } else { ColorSpace::RGB }));
+    let data = decoder.decode().ok()?;
+    (decoder.dimensions() == Some((width, height)) && data.len() == width * height * channels)
+        .then_some(Raster { width, height, channels, data })
+}
+
 struct Task {
     index: usize,
-    picture: Picture,
+    work: Work,
 }
 
 pub struct Ready {
     pub index: usize,
-    pub levels: Vec<Option<Arc<Encoded>>>,
+    /// `None` - JPEG не розпакувався.
+    pub levels: Option<Vec<Option<Arc<Encoded>>>>,
+    /// Найнижчий рівень, до якого рахували.
+    pub last: usize,
 }
 
 /// Кодує зображення на всіх ядрах, лишаючи одне для інтерфейсу.
@@ -218,6 +245,7 @@ pub struct Pool {
     tasks: Option<Sender<Task>>,
     ready: Receiver<Ready>,
     first_level: Arc<AtomicUsize>,
+    last_level: Arc<AtomicUsize>,
     waiting: usize,
     limit: usize,
 }
@@ -229,27 +257,35 @@ impl Pool {
         let (done, ready) = channel();
         let queue = Arc::new(Mutex::new(queue));
         let first_level = Arc::new(AtomicUsize::new(0));
+        let last_level = Arc::new(AtomicUsize::new(usize::MAX));
         for _ in 0..threads {
-            let (queue, done, levels, first) = (queue.clone(), done.clone(), levels.clone(), first_level.clone());
+            let (queue, done, levels) = (queue.clone(), done.clone(), levels.clone());
+            let (first, last) = (first_level.clone(), last_level.clone());
             thread::spawn(move || {
                 loop {
-                    let Ok(Task { index, picture }) = queue.lock().unwrap().recv() else { return };
-                    let from = first.load(Ordering::Relaxed);
+                    let Ok(Task { index, work }) = queue.lock().unwrap().recv() else { return };
+                    let wanted = first.load(Ordering::Relaxed)..=last.load(Ordering::Relaxed);
                     // Збій на одному зображенні означає лише, що воно лишиться без змін.
-                    let work = std::panic::AssertUnwindSafe(|| encode(picture, whiten, &levels, from));
-                    let levels = std::panic::catch_unwind(work).unwrap_or_else(|_| vec![None; levels.len()]);
-                    if done.send(Ready { index, levels }).is_err() {
+                    let work = std::panic::AssertUnwindSafe(|| {
+                        let picture = match work {
+                            Work::Picture(picture) => picture,
+                            Work::Jpeg { data, size, dpi } => Picture { raster: decode_jpeg(&data, size)?, dpi },
+                        };
+                        Some(encode(picture, whiten, &levels, wanted.clone()))
+                    });
+                    let levels = std::panic::catch_unwind(work).unwrap_or_else(|_| Some(vec![None; levels.len()]));
+                    if done.send(Ready { index, levels, last: *wanted.end() }).is_err() {
                         return;
                     }
                 }
             });
         }
         // Кольоровий аркуш А4 300 DPI займає 26 МБ, тому черга коротка.
-        Self { tasks: Some(tasks), ready, first_level, waiting: 0, limit: threads + 2 }
+        Self { tasks: Some(tasks), ready, first_level, last_level, waiting: 0, limit: threads + 2 }
     }
 
-    pub fn submit(&mut self, index: usize, picture: Picture) {
-        if self.tasks.as_ref().is_some_and(|t| t.send(Task { index, picture }).is_ok()) {
+    pub fn submit(&mut self, index: usize, work: Work) {
+        if self.tasks.as_ref().is_some_and(|t| t.send(Task { index, work }).is_ok()) {
             self.waiting += 1;
         }
     }
@@ -258,11 +294,31 @@ impl Pool {
         self.waiting >= self.limit
     }
 
+    pub fn waiting(&self) -> usize {
+        self.waiting
+    }
+
     pub fn is_idle(&self) -> bool {
         self.waiting == 0
     }
 
-    /// Рівні, вищі за цей, уже точно не вмістяться в ліміт.
+    /// Найкращий рівень, який ще може вміститися в ліміт.
+    pub fn first_level(&self) -> usize {
+        self.first_level.load(Ordering::Relaxed)
+    }
+
+    /// Рівні, нижчі за цей, поки що не потрібні.
+    pub fn stop_at(&self, level: usize) {
+        self.last_level.store(level, Ordering::Relaxed);
+    }
+
+    /// Знову рахувати всі рівні.
+    pub fn all_levels(&self) {
+        self.first_level.store(0, Ordering::Relaxed);
+        self.last_level.store(usize::MAX, Ordering::Relaxed);
+    }
+
+    /// Рівні, вищі за цей, не вмістяться в ліміт.
     pub fn skip_to(&self, level: usize) {
         self.first_level.fetch_max(level, Ordering::Relaxed);
     }
@@ -276,6 +332,59 @@ impl Pool {
             Err(RecvTimeoutError::Timeout) => Ok(None),
             // Усі потоки впали.
             Err(RecvTimeoutError::Disconnected) => Err(()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod timing {
+    use super::*;
+    use std::time::Instant;
+
+    /// Замір кроків для одного JPEG: `PDFWS_JPEG=файл`.
+    #[test]
+    #[ignore = "замір швидкості на власному файлі"]
+    fn steps() {
+        let data = std::fs::read(std::env::var("PDFWS_JPEG").unwrap()).unwrap();
+        let clock = |name: &str, start: Instant| println!("{name}: {:.1} мс", start.elapsed().as_secs_f64() * 1000.0);
+        for _ in 0..2 {
+            let t = Instant::now();
+            let mut raster = decode_jpeg(&data, [2480, 3508]).unwrap();
+            clock("decode", t);
+            let t = Instant::now();
+            raster.whiten();
+            clock("whiten", t);
+            let t = Instant::now();
+            let gray = raster.gray();
+            clock("gray", t);
+            let t = Instant::now();
+            let map = Map::new(&raster, &gray, 300.0);
+            clock("map", t);
+            for level in [HIGH, MEDIUM] {
+                let t = Instant::now();
+                let small = raster.at_dpi(300.0, level.dpi);
+                clock("  resize", t);
+                let t = Instant::now();
+                jpeg(&small, level.quality);
+                clock("  jpeg", t);
+            }
+            let t = Instant::now();
+            let letters = map.text_only(&raster, &gray);
+            clock("letters", t);
+            let t = Instant::now();
+            let back = raster::back(&raster, &letters, 300.0, BACK_DPI);
+            clock("back", t);
+            let t = Instant::now();
+            back.and_then(|b| jpeg(&b, BACK_QUALITY));
+            clock("back jpeg", t);
+            for dpi in [300.0, 240.0] {
+                let t = Instant::now();
+                let (ink, width) = raster::ink(&letters, 300.0, dpi);
+                clock("  ink", t);
+                let t = Instant::now();
+                jbig2::encode(&ink, width);
+                clock("  jbig2", t);
+            }
         }
     }
 }

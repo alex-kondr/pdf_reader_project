@@ -13,7 +13,7 @@ pub struct RawChar {
     pub rect: PtRect,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct PageText {
     chars: Vec<char>,
     rects: Vec<PtRect>,
@@ -38,6 +38,63 @@ impl PageText {
             text.hidden.push(c.hidden);
         }
         text
+    }
+
+    /// Розпізнаний текст: рядки зі слів. Ширина слова ділиться між його літерами порівну.
+    pub fn from_words(lines: &[Vec<(String, PtRect)>]) -> Self {
+        let mut text = Self::default();
+        for line in lines {
+            for (i, (word, r)) in line.iter().enumerate() {
+                if i > 0 {
+                    text.push(' ', [line[i - 1].1[2], r[1], r[0], r[3]]);
+                }
+                let step = (r[2] - r[0]) / word.chars().count().max(1) as f32;
+                for (n, c) in word.chars().enumerate() {
+                    let x = r[0] + step * n as f32;
+                    text.push(c, [x, r[1], x + step, r[3]]);
+                }
+            }
+            text.push('\n', [0.0; 4]);
+        }
+        text
+    }
+
+    fn push(&mut self, char: char, rect: PtRect) {
+        self.chars.push(char);
+        self.rects.push(rect);
+        self.broken.push(false);
+        self.hidden.push(false);
+    }
+
+    /// Розпізнаний текст сторінки разом із її власним: власний точніший, тому там, де він є, лишається він.
+    pub fn over(&self, recognized: &Self) -> Self {
+        if self.is_broken(0..usize::MAX) {
+            return recognized.clone();
+        }
+        let own = self.rects(0..usize::MAX);
+        let covered = |r: &PtRect| {
+            let (x, y) = (f32::midpoint(r[0], r[2]), f32::midpoint(r[1], r[3]));
+            own.iter().any(|o| (o[0]..=o[2]).contains(&x) && (o[1]..=o[3]).contains(&y))
+        };
+        let mut text = Self::default();
+        for i in (0..recognized.chars.len()).filter(|i| !recognized.visible(*i) || !covered(&recognized.rects[*i])) {
+            text.push(recognized.chars[i], recognized.rects[i]);
+        }
+        text.chars.extend(&self.chars);
+        text.rects.extend(&self.rects);
+        text.broken.extend(&self.broken);
+        text.hidden.extend(&self.hidden);
+        text
+    }
+
+    /// Скільки на сторінці видимих літер і скільки невидимих.
+    pub fn letters(&self) -> (usize, usize) {
+        let all = self.chars.iter().zip(&self.hidden).filter(|(c, _)| !c.is_whitespace());
+        all.fold((0, 0), |(visible, hidden), (_, h)| if *h { (visible, hidden + 1) } else { (visible + 1, hidden) })
+    }
+
+    pub fn chars(&self) -> &[char] {
+        &self.chars
     }
 
     pub fn is_empty(&self) -> bool {

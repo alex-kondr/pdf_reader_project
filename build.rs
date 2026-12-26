@@ -71,7 +71,8 @@ fn build_kep_helper(out: &Path, profile_dir: &Path) {
         .arg(&dir)
         // Прапорці зовнішньої збірки призначені для 64-бітної цілі.
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
-        .env_remove("RUSTFLAGS")
+        // Поруч лежать 64-бітні DLL середовища Visual C++, тож 32-бітний помічник має обходитися без них.
+        .env("RUSTFLAGS", "-C target-feature=+crt-static")
         .status()
         .expect("не вдалося запустити Cargo для kep_helper");
     assert!(status.success(), "не вдалося зібрати kep_helper; виконайте: rustup target add {TARGET}");

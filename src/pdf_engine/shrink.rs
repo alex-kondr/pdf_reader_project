@@ -8,12 +8,13 @@ use super::{
     page_model::{Pages, main_pages},
     save::{self, Draft},
 };
-use crate::compressor::{self, Encoded, HIGH, LIMIT_LEVELS, Level, MEDIUM, PARTS_LEVEL, Picture, Pool, Raster, SMALL};
+use crate::compressor::{self, Encoded, HIGH, LIMIT_LEVELS, Level, MEDIUM, PARTS_LEVEL, Picture, Pool, Raster, SMALL, Work};
 use std::{
     collections::HashMap,
     ffi::{c_int, c_ulong},
     fs,
     hash::{DefaultHasher, Hash, Hasher},
+    os::windows::fs::FileExt,
     path::{Path, PathBuf},
     ptr,
     sync::{
@@ -69,6 +70,29 @@ pub enum Outcome {
 /// Дрібніші зображення майже нічого не дають, а перекодування їх псує.
 const MIN_RAW: u64 = 15_000;
 const SAMPLES: usize = 6;
+/// Для прогнозу досить оглянути стільки сторінок, решта схожі.
+const SAMPLE_PAGES: usize = 40;
+
+/// Що саме зараз робиться.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    /// Шукаємо зображення; лік у сторінках.
+    Search,
+    /// Стискаємо; лік у зображеннях.
+    Encode,
+    /// Пишемо файл; лік у частинах, `total` = 0 - один файл.
+    Write,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Progress {
+    pub stage: Stage,
+    pub done: usize,
+    pub total: usize,
+    /// Байти вже оброблених зображень до і після стиснення.
+    pub before: u64,
+    pub after: u64,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Target {
@@ -95,6 +119,12 @@ struct Source {
     area: f32,
     dpi: f32,
     levels: Option<Vec<Option<Arc<Encoded>>>>,
+    /// Рівні нижче за цей не рахували.
+    last: usize,
+    /// JPEG, який ми самі не розпакували.
+    unusual: bool,
+    /// На скількох місцях стоїть.
+    seen: usize,
 }
 
 impl Source {
@@ -120,8 +150,16 @@ pub(super) struct Shrink {
     request: Request,
     levels: Vec<Level>,
     pool: Pool,
-    /// Наступна сторінка для пошуку зображень.
+    /// Сторінки, на яких шукаємо зображення, і наступна з них.
+    look: Vec<usize>,
     next_page: usize,
+    /// Чи однаково розпаковують JPEG PDFium і ми: джерело, колірний простір, біти.
+    trusted: HashMap<(u32, c_int, u32), bool>,
+    writing: bool,
+    /// Найнижчий рівень, який зараз рахуємо; `None` - пробу ще не оцінено.
+    lowest: Option<usize>,
+    /// Перший рівень за оцінкою проби й у скільки разів важчий за нього попередній.
+    skipped: Option<(usize, f64)>,
     sources: Vec<Source>,
     known: HashMap<(u64, u64), usize>,
     spots: Vec<Spot>,
@@ -131,8 +169,7 @@ pub(super) struct Shrink {
 }
 
 pub(super) enum Step {
-    /// `done` і `total` зображень; `total` = 0, доки їх шукають.
-    Continue { done: usize, total: usize },
+    Continue(Progress),
     Finished(Outcome),
 }
 
@@ -145,13 +182,24 @@ impl Shrink {
             Goal::Forecast => vec![HIGH, MEDIUM, SMALL, LIMIT_LEVELS[LIMIT_LEVELS.len() - 1], PARTS_LEVEL],
         };
         let pool = Pool::new(levels.clone(), request.whiten);
+        let pages = request.pages.len();
+        let look = if request.goal == Goal::Forecast && pages > SAMPLE_PAGES {
+            (0..SAMPLE_PAGES).map(|i| (2 * i + 1) * pages / (2 * SAMPLE_PAGES)).collect()
+        } else {
+            (0..pages).collect()
+        };
         Self {
             doc,
             token,
             request,
             levels,
             pool,
+            look,
             next_page: 0,
+            trusted: HashMap::new(),
+            writing: false,
+            lowest: None,
+            skipped: None,
             sources: Vec::new(),
             known: HashMap::new(),
             spots: Vec::new(),
@@ -160,8 +208,14 @@ impl Shrink {
         }
     }
 
-    /// Виконує невелику частину роботи.
-    pub fn step(&mut self, api: &Pdfium, doc: &mut SourceSet) -> Step {
+    fn progress(&self, stage: Stage, done: usize, total: usize) -> Progress {
+        let level = self.pool.first_level().min(self.levels.len() - 1);
+        let ready = || self.sources.iter().filter(|s| s.levels.is_some());
+        Progress { stage, done, total, before: ready().map(|s| s.raw).sum(), after: ready().map(|s| s.size(level)).sum() }
+    }
+
+    /// Виконує невелику частину роботи. `report` - хід запису, який іде одним кроком.
+    pub fn step(&mut self, api: &Pdfium, doc: &mut SourceSet, report: &dyn Fn(Progress)) -> Step {
         if self.request.cancel.load(Ordering::Relaxed) {
             return Step::Finished(Outcome::Cancelled);
         }
@@ -172,21 +226,36 @@ impl Shrink {
             return Step::Finished(outcome);
         }
         let started = Instant::now();
-        while self.next_page < self.request.pages.len() {
-            self.find(api, doc, self.next_page);
+        while self.next_page < self.look.len() {
+            self.find(api, doc, self.look[self.next_page]);
             self.next_page += 1;
             if started.elapsed() > Duration::from_millis(30) {
-                return Step::Continue { done: 0, total: 0 };
+                return Step::Continue(self.progress(Stage::Search, self.next_page, self.look.len()));
             }
         }
+        if self.writing {
+            let outcome = self.finish(api, doc, report).unwrap_or_else(Outcome::Failed);
+            if matches!(outcome, Outcome::TooLarge { .. }) && self.lowest() < self.levels.len() - 1 {
+                self.writing = false;
+                self.todo = Some(self.widen());
+                return Step::Continue(self.progress(Stage::Encode, self.done, self.sources.len()));
+            }
+            return Step::Finished(outcome);
+        }
         let mut todo = self.todo.take().unwrap_or_else(|| self.choose());
-        let total = self.done + usize::from(!self.pool.is_idle()) + todo.len();
-        if !self.pool.is_full()
+        while !self.pool.is_full()
             && let Some(index) = todo.pop()
         {
-            match self.picture(api, doc, index) {
-                Some(picture) => self.pool.submit(index, picture),
-                None => self.sources[index].levels = Some(vec![None; self.levels.len()]),
+            match self.work(api, doc, index) {
+                Some(work) => self.pool.submit(index, work),
+                None => {
+                    self.sources[index].levels = Some(vec![None; self.levels.len()]);
+                    self.sources[index].last = usize::MAX;
+                    self.done += 1;
+                }
+            }
+            if started.elapsed() > Duration::from_millis(30) {
+                break;
             }
         }
         // Коли лишилося тільки чекати на кодування, не крутимо цикл даремно.
@@ -194,26 +263,46 @@ impl Shrink {
         while !self.pool.is_idle() {
             match self.pool.take(Duration::from_millis(wait)) {
                 Ok(Some(ready)) => {
-                    self.sources[ready.index].levels = Some(ready.levels);
-                    self.done += 1;
+                    let lowest = self.lowest();
+                    let source = &mut self.sources[ready.index];
+                    source.unusual |= ready.levels.is_none();
+                    if ready.levels.is_none() || ready.last < lowest {
+                        // Поки це зображення кодувалося, знадобилися ще й нижчі рівні.
+                        todo.push(ready.index);
+                    } else {
+                        (source.levels, source.last) = (ready.levels, ready.last);
+                        self.done += 1;
+                    }
                 }
                 Ok(None) => break,
                 Err(()) => return Step::Finished(Outcome::Failed("Не вдалося обробити зображення.".into())),
             }
         }
         if let Goal::Limit(limit) = self.request.goal
-            && let Some(outcome) = self.prune(limit)
+            && let Some(outcome) = self.prune(doc, limit, &mut todo)
         {
             return Step::Finished(outcome);
         }
         if !todo.is_empty() || !self.pool.is_idle() {
+            let total = self.done + self.pool.waiting() + todo.len();
             self.todo = Some(todo);
-            return Step::Continue { done: self.done, total };
+            return Step::Continue(self.progress(Stage::Encode, self.done, total));
         }
-        Step::Finished(match self.request.goal {
-            Goal::Forecast => Outcome::Forecast(self.forecast(doc)),
-            _ => self.finish(api, doc).unwrap_or_else(Outcome::Failed),
-        })
+        if self.request.goal == Goal::Forecast {
+            return Step::Finished(Outcome::Forecast(self.forecast(doc)));
+        }
+        if let Goal::Limit(limit) = self.request.goal
+            && self.is_too_modest(limit)
+        {
+            self.pool.all_levels();
+            (self.skipped, self.lowest, self.done) = (None, Some(self.levels.len() - 1), 0);
+            self.sources.iter_mut().for_each(|s| s.levels = None);
+            self.todo = Some((0..self.sources.len()).collect());
+            return Step::Continue(self.progress(Stage::Encode, 0, self.sources.len()));
+        }
+        // Окремий крок, щоб про запис устигли сказати користувачу.
+        self.writing = true;
+        Step::Continue(self.progress(Stage::Write, 0, 0))
     }
 
     /// Файл уже в межах ліміту: якість не чіпаємо.
@@ -240,8 +329,9 @@ impl Shrink {
             let next = self.sources.len();
             let source = *self.known.entry(key).or_insert(next);
             if source == next {
-                self.sources.push(Source { page: at, target, raw, area, dpi, levels: None });
+                self.sources.push(Source { page: at, target, raw, area, dpi, levels: None, last: 0, unusual: false, seen: 0 });
             }
+            self.sources[source].seen += 1;
             self.spots.push(Spot { page: at, target, source });
         }
     }
@@ -251,24 +341,85 @@ impl Shrink {
         if self.request.goal == Goal::Forecast && all > SAMPLES {
             return (0..SAMPLES).map(|i| (2 * i + 1) * all / (2 * SAMPLES)).collect();
         }
-        (0..all).rev().collect()
+        let mut order: Vec<usize> = (0..all).rev().collect();
+        if matches!(self.request.goal, Goal::Limit(_)) {
+            // Спершу проба з усього документа: за нею видно, який рівень якості підійде.
+            (0..SAMPLES.min(all)).for_each(|i| order.swap(all - 1 - i, all - 1 - (2 * i + 1) * all / (2 * SAMPLES.min(all))));
+        }
+        order
     }
 
-    fn picture(&self, api: &Pdfium, doc: &mut SourceSet, index: usize) -> Option<Picture> {
+    fn work(&mut self, api: &Pdfium, doc: &mut SourceSet, index: usize) -> Option<Work> {
         let source = &self.sources[index];
         let page = self.request.pages[source.page];
         let from = doc.source(page)?;
+        if let Target::Image(object) = source.target
+            && !source.unusual
+            && let Some((data, size, [space, bits])) = from.jpeg(api, page.index as usize, object)
+        {
+            // Перший JPEG кожного виду звіряємо з PDFium: у документі буває власний колірний профіль.
+            let trusted = *self.trusted.entry((page.source, space, bits as u32)).or_insert_with(|| {
+                !from.inverts_images()
+                    && compressor::decode_jpeg(&data, size)
+                        .zip(from.image(api, page.index as usize, object))
+                        .is_some_and(|(ours, theirs)| ours.is_close_to(&theirs))
+            });
+            if trusted {
+                return Some(Work::Jpeg { data, size, dpi: source.dpi });
+            }
+        }
         let raster = match source.target {
             Target::Image(object) => from.image(api, page.index as usize, object)?,
             Target::Page => from.whole_page(api, page.index as usize, source.dpi)?,
         };
-        Some(Picture { raster, dpi: source.dpi })
+        Some(Work::Picture(Picture { raster, dpi: source.dpi }))
     }
 
     /// Сума за готовими зображеннями лише росте: рівні, що вже перевищили ліміт, далі не рахуємо.
-    fn prune(&self, limit: u64) -> Option<Outcome> {
-        let ready = || self.sources.iter().filter(|s| s.levels.is_some());
+    /// Найнижчий рівень, який зараз рахуємо.
+    fn lowest(&self) -> usize {
+        self.lowest.unwrap_or(self.levels.len() - 1)
+    }
+
+    /// Проба помилилася: потрібні й нижчі рівні. Повертає зображення, які треба порахувати знову.
+    fn widen(&mut self) -> Vec<usize> {
         let last = self.levels.len() - 1;
+        self.pool.stop_at(usize::MAX);
+        self.lowest = Some(last);
+        let again: Vec<usize> =
+            (0..self.sources.len()).filter(|i| self.sources[*i].levels.is_some() && self.sources[*i].last < last).collect();
+        again.iter().for_each(|i| self.sources[*i].levels = None);
+        self.done -= again.len();
+        again
+    }
+
+    /// Чи вмістився б і кращий рівень, який проба порадила пропустити.
+    fn is_too_modest(&self, limit: u64) -> bool {
+        self.skipped.is_some_and(|(first, times)| {
+            let total: u64 = self.sources.iter().map(|s| s.size(first)).sum();
+            total as f64 * times + self.rest_guess() as f64 <= limit as f64
+        })
+    }
+
+    fn prune(&mut self, doc: &SourceSet, limit: u64, todo: &mut Vec<usize>) -> Option<Outcome> {
+        let last = self.levels.len() - 1;
+        if self.lowest.is_none() && self.done >= SAMPLES && !todo.is_empty() {
+            let forecast = self.by_area(last);
+            // Запас на різні сторінки: нижчий рівень рахуємо, лише якщо він може знадобитися.
+            let room = limit.saturating_sub(self.rest(doc)) as f64;
+            let first = (0..=last).find(|l| forecast[*l] <= room * 1.15).unwrap_or(last);
+            let lowest = (first..=last).find(|l| forecast[*l] <= room * 0.85).unwrap_or(last);
+            self.pool.skip_to(first);
+            self.pool.stop_at(lowest);
+            self.lowest = Some(lowest);
+            self.skipped = first.checked_sub(1).map(|better| (first, forecast[better] / forecast[first].max(1.0)));
+        }
+        let ready = || self.sources.iter().filter(|s| s.levels.is_some());
+        let lowest = self.lowest();
+        if lowest < last && ready().map(|s| s.size(lowest)).sum::<u64>() > limit {
+            todo.extend(self.widen());
+            return None;
+        }
         let first = (0..=last).find(|l| ready().map(|s| s.size(*l)).sum::<u64>() <= limit);
         if let Some(first) = first {
             self.pool.skip_to(first);
@@ -281,6 +432,14 @@ impl Shrink {
         Some(Outcome::TooLarge { parts: ((total / limit as f64).ceil() as usize).clamp(2, self.request.pages.len().max(2)) })
     }
 
+    /// Очікуваний розмір усіх зображень для кожного рівня: за площею вже готових.
+    fn by_area(&self, last: usize) -> Vec<f64> {
+        let ready = || self.sources.iter().filter(|s| s.levels.is_some());
+        let area = ready().map(|s| f64::from(s.area)).sum::<f64>().max(1.0);
+        let all = self.sources.iter().map(|s| f64::from(s.area)).sum::<f64>();
+        (0..=last).map(|l| ready().map(|s| s.size(l)).sum::<u64>() as f64 * all / area).collect()
+    }
+
     /// Усе, крім зображень, які замінюємо: оцінка за розміром файлів.
     fn rest(&self, doc: &SourceSet) -> u64 {
         let files: u64 = doc.sources.values().map(|d| d.file_size).sum();
@@ -288,23 +447,27 @@ impl Shrink {
     }
 
     fn forecast(&self, doc: &SourceSet) -> Forecast {
-        let rest = self.rest(doc);
+        // Оглянуто не всі сторінки: решта важить так само, крім спільного для багатьох сторінок.
+        let times = self.request.pages.len() as f64 / self.look.len().max(1) as f64;
+        let whole = |s: &Source, bytes: u64| if s.seen > 1 { bytes as f64 } else { bytes as f64 * times };
+        let files: u64 = doc.sources.values().map(|d| d.file_size).sum();
+        let rest = files.saturating_sub(self.sources.iter().map(|s| whole(s, s.raw)).sum::<f64>() as u64);
         let samples = || self.sources.iter().filter(|s| s.levels.is_some());
         let sampled: f32 = samples().map(|s| s.area).sum();
         let size = |level: usize| {
             let per_area = samples().map(|s| s.size(level)).sum::<u64>() as f32 / sampled.max(1.0);
-            rest + self.sources.iter().map(|s| s.raw.min((s.area * per_area) as u64)).sum::<u64>()
+            rest + self.sources.iter().map(|s| whole(s, s.raw.min((s.area * per_area) as u64))).sum::<f64>() as u64
         };
         Forecast { high: size(0), medium: size(1), small: size(2), smallest: size(3), parts: size(4) }
     }
 
-    fn finish(&self, api: &Pdfium, doc: &mut SourceSet) -> Result<Outcome, String> {
+    fn finish(&self, api: &Pdfium, doc: &mut SourceSet, report: &dyn Fn(Progress)) -> Result<Outcome, String> {
         let target = &self.request.target;
         if doc.path.as_deref().is_some_and(|p| save::same_path(p, target)) {
             return Err("Цей файл зараз відкрито. Оберіть іншу назву.".into());
         }
         if let Goal::Parts(limit) = self.request.goal {
-            return self.split(api, doc, limit);
+            return self.split(api, doc, limit, report);
         }
         let temporary = save::temporary(target);
         let all = 0..self.request.pages.len();
@@ -312,7 +475,7 @@ impl Shrink {
         let result = match self.request.goal {
             Goal::Limit(limit) => {
                 let total = |level: usize| self.sources.iter().map(|s| s.size(level)).sum::<u64>();
-                let last = self.levels.len() - 1;
+                let last = self.lowest();
                 let pick = |rest: u64| (0..=last).find(|l| rest + total(*l) <= limit);
                 let guess = pick(self.rest_guess()).unwrap_or(last);
                 attempt(guess).and_then(|size| {
@@ -351,7 +514,7 @@ impl Shrink {
     }
 
     /// Жадібно набирає сторінки в кожен том. Розмір кожного перевіряється за справжнім файлом.
-    fn split(&self, api: &Pdfium, doc: &mut SourceSet, limit: u64) -> Result<Outcome, String> {
+    fn split(&self, api: &Pdfium, doc: &mut SourceSet, limit: u64, report: &dyn Fn(Progress)) -> Result<Outcome, String> {
         let count = self.request.pages.len();
         let mut weights = vec![(self.rest(doc) / count as u64).clamp(1000, 20_000); count];
         self.spots.iter().for_each(|s| weights[s.page] += self.sources[s.source].size(0));
@@ -360,7 +523,13 @@ impl Shrink {
         let mut files: Vec<(PathBuf, u64)> = Vec::new();
         let mut oversized = 0;
         let mut from = 0;
+        let expected = (weights.iter().sum::<u64>() / limit.max(1) + 1) as usize;
         while from < count {
+            if self.request.cancel.load(Ordering::Relaxed) {
+                files.iter().for_each(|(f, _)| drop(fs::remove_file(f)));
+                return Ok(Outcome::Cancelled);
+            }
+            report(self.progress(Stage::Write, files.len(), expected.max(files.len() + 1)));
             let mut sum = 0;
             let fits = weights[from..].iter().take_while(|w| { sum += **w; sum <= limit }).count().max(1);
             let mut to = from + fits;
@@ -562,6 +731,58 @@ unsafe fn is_clipped(api: &Pdfium, object: PageObject, [left, bottom, right, top
     }
 }
 
+/// Назва фільтра, якщо він один.
+///
+/// SAFETY: об'єкт-зображення має належати відкритій сторінці.
+unsafe fn single_filter(api: &Pdfium, object: PageObject) -> Option<String> {
+    let mut name = [0u8; 24];
+    let length = unsafe {
+        if (api.FPDFImageObj_GetImageFilterCount)(object) != 1 {
+            return None;
+        }
+        (api.FPDFImageObj_GetImageFilter)(object, 0, name.as_mut_ptr().cast(), name.len() as c_ulong) as usize
+    };
+    Some(String::from_utf8_lossy(name.get(..length.checked_sub(1)?)?).into_owned())
+}
+
+/// Шукає `/Decode` з масивом, відмінним від звичайного `[0 1 0 1 0 1]`.
+fn has_custom_decode(read: impl Fn(u64, &mut [u8]) -> usize) -> bool {
+    const KEY: &[u8] = b"/Decode";
+    /// Масив може перетнути межу блоку.
+    const TAIL: usize = 128;
+    let mut block = vec![0u8; 4 << 20];
+    let mut at = 0;
+    loop {
+        let mut filled = 0;
+        while filled < block.len() {
+            match read(at + filled as u64, &mut block[filled..]) {
+                0 => break,
+                n => filled += n,
+            }
+        }
+        let data = &block[..filled];
+        let custom = memchr::memmem::find_iter(data, KEY).any(|i| {
+            let rest = data[i + KEY.len()..].trim_ascii_start();
+            match rest.first() {
+                Some(b'[') => {
+                    let end = rest.iter().take(TAIL).position(|b| *b == b']').unwrap_or(1);
+                    let numbers = String::from_utf8_lossy(&rest[1..end.max(1)]);
+                    let mut numbers = numbers.split_ascii_whitespace().map(str::parse::<f32>);
+                    // Ключ на краю блоку побачимо цілим у наступному.
+                    end > 1 && !(0..).zip(&mut numbers).all(|(n, v)| v == Ok((n % 2) as f32))
+                }
+                // Посилання на масив деінде.
+                Some(b'0'..=b'9') => data.get(i + KEY.len()).is_some_and(u8::is_ascii_whitespace),
+                _ => false,
+            }
+        });
+        if custom || filled < block.len() {
+            return custom;
+        }
+        at += (filled - TAIL) as u64;
+    }
+}
+
 /// Байти, площа й роздільність усіх зображень об'єкта, разом із вкладеними.
 ///
 /// SAFETY: об'єкт має належати відкритій сторінці.
@@ -609,11 +830,20 @@ impl OpenDocument {
                     continue;
                 }
                 let mut data = ffi::ImageMetadata::default();
+                // Метадані JPEG 2000 PDFium дістає повним розпакуванням, а це буває секунда на сторінку.
+                let jpx = kind == ffi::OBJECT_IMAGE && single_filter(api, object).as_deref() == Some("JPXDecode");
+                let known = |data: &mut ffi::ImageMetadata| {
+                    if jpx {
+                        (api.FPDFImageObj_GetImagePixelSize)(object, &mut data.width, &mut data.height) != 0
+                    } else {
+                        (api.FPDFImageObj_GetImageMetadata)(object, page, data) != 0
+                            && !(data.bits_per_pixel == 1 && data.colorspace == 0)
+                    }
+                };
                 let plain = kind == ffi::OBJECT_IMAGE
                     && raw >= MIN_RAW
                     && (api.FPDFPageObj_HasTransparency)(object) == 0
-                    && (api.FPDFImageObj_GetImageMetadata)(object, page, &mut data) != 0
-                    && !(data.bits_per_pixel == 1 && data.colorspace == 0)
+                    && known(&mut data)
                     && !is_clipped(api, object, [left, bottom, right, top]);
                 if plain {
                     let mut hasher = DefaultHasher::new();
@@ -640,6 +870,37 @@ impl OpenDocument {
             return vec![Found { target: Target::Page, key: (0, 0), raw, area: w * h, dpi }];
         }
         found
+    }
+
+    /// Байти звичайного JPEG, його розміри, колірний простір і біти на піксель.
+    #[allow(clippy::type_complexity)]
+    fn jpeg(&mut self, api: &Pdfium, index: usize, object: c_int) -> Option<(Vec<u8>, [usize; 2], [c_int; 2])> {
+        const GRAY: c_int = 1;
+        const RGB: c_int = 2;
+        const ICC: c_int = 7;
+        let page = self.page(api, index)?;
+        // SAFETY: сторінка відкрита, розмір буфера - той, який назвав PDFium.
+        unsafe {
+            let object = (api.FPDFPage_GetObject)(page, object);
+            if single_filter(api, object)? != "DCTDecode" {
+                return None;
+            }
+            let mut about = ffi::ImageMetadata::default();
+            if (api.FPDFImageObj_GetImageMetadata)(object, page, &mut about) == 0 || ![GRAY, RGB, ICC].contains(&about.colorspace) {
+                return None;
+            }
+            let mut data = vec![0u8; (api.FPDFImageObj_GetImageDataRaw)(object, ptr::null_mut(), 0) as usize];
+            (api.FPDFImageObj_GetImageDataRaw)(object, data.as_mut_ptr().cast(), data.len() as c_ulong);
+            Some((data, [about.width as usize, about.height as usize], [about.colorspace, about.bits_per_pixel as c_int]))
+        }
+    }
+
+    /// Чи є у файлі зображення з незвичним `/Decode`, наприклад негатив. API PDFium про це не каже,
+    /// а словники зображень завжди лежать у файлі незапакованими.
+    fn inverts_images(&self) -> bool {
+        // SAFETY: читач живе, доки відкрито документ, і поза цим потоком не використовується.
+        let file = unsafe { &(*self.reader).file };
+        has_custom_decode(|at, buffer| file.seek_read(buffer, at).unwrap_or(0))
     }
 
     fn image(&mut self, api: &Pdfium, index: usize, object: c_int) -> Option<Raster> {
@@ -797,7 +1058,7 @@ mod tests {
         let request = Request { pages, goal, whiten: true, target: target.into(), cancel: Arc::default() };
         let mut shrink = Shrink::new("d".into(), 1, request);
         loop {
-            if let Step::Finished(outcome) = shrink.step(api, doc) {
+            if let Step::Finished(outcome) = shrink.step(api, doc, &|_| {}) {
                 return outcome;
             }
         }
@@ -994,10 +1255,122 @@ mod tests {
         assert!(matches!(run(&api, &mut doc, pages.clone(), Goal::Level(SMALL), &own), Outcome::Failed(_)));
         let cancel = Arc::new(AtomicBool::new(true));
         let request = Request { pages, goal: Goal::Level(SMALL), whiten: true, target: dir.0.join("no.pdf"), cancel };
-        let step = Shrink::new("d".into(), 1, request).step(&api, &mut doc);
+        let step = Shrink::new("d".into(), 1, request).step(&api, &mut doc, &|_| {});
         assert!(matches!(step, Step::Finished(Outcome::Cancelled)));
         doc.close(&api);
         assert!(dir.names().iter().all(|n| !n.contains(".tmp") && n != "no.pdf"), "{:?}", dir.names());
+    }
+
+    /// Перші переглянуті аркуші не схожі на решту: вибір якості однаково той самий, що й за повного перебору.
+    #[test]
+    fn misleading_samples_do_not_change_the_choice() {
+        let _guard = PDFIUM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let (api, dir) = (api(), Dir::new("samples"));
+        let mut seed = 7;
+        let (width, height) = (420, 594);
+        // Різні аркуші, щоб кожен був окремим зображенням.
+        let mut sheet = |strength: i32| {
+            let data = (0..width * height).flat_map(|i| [(120 + (i / 9 % 60) as i32 + noise(&mut seed) * strength / 8).clamp(0, 255) as u8; 3]);
+            jpeg(&Raster { width, height, channels: 3, data: data.collect() })
+        };
+        const COUNT: usize = 20;
+        let sampled: Vec<usize> = (0..SAMPLES).map(|i| (2 * i + 1) * COUNT / (2 * SAMPLES)).collect();
+        for (name, inside, outside) in [("light", 1, 12), ("heavy", 12, 1)] {
+            let images: Vec<_> = (0..COUNT).map(|i| sheet(if sampled.contains(&i) { inside } else { outside })).collect();
+            let contents: Vec<String> = (0..COUNT).map(|i| format!("{FULL} /I{i} Do Q")).collect();
+            let pages: Vec<_> = contents.iter().map(|c| (c.as_str(), "")).collect();
+            let mut doc = open(&api, &dir.write(&format!("{name}.pdf"), document(&pages, &images)));
+            let size = doc.info().file_size;
+            let mut go = |limit: u64, full: bool| {
+                let target = dir.0.join("out.pdf");
+                let request =
+                    Request { pages: main_pages(COUNT), goal: Goal::Limit(limit), whiten: false, target, cancel: Arc::default() };
+                let mut shrink = Shrink::new("d".into(), 1, request);
+                shrink.lowest = full.then(|| shrink.levels.len() - 1);
+                loop {
+                    if let Step::Finished(outcome) = shrink.step(&api, &mut doc, &|_| {}) {
+                        break outcome;
+                    }
+                }
+            };
+            for part in [2, 4, 6, 9] {
+                let (quick, full) = (go(size * part / 10, false), go(size * part / 10, true));
+                assert_eq!(format!("{quick:?}"), format!("{full:?}"), "{name} {part}");
+            }
+            doc.close(&api);
+        }
+    }
+
+    /// Замір: `PDFWS_BENCH=файл.pdf cargo test --release -- --ignored speed --nocapture`.
+    #[test]
+    #[ignore = "замір швидкості на власному файлі"]
+    fn speed() {
+        let _guard = PDFIUM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let (api, dir) = (api(), Dir::new("speed"));
+        let path = PathBuf::from(std::env::var("PDFWS_BENCH").unwrap());
+        for goal in [Goal::Forecast, Goal::Level(MEDIUM), Goal::Level(SMALL), Goal::Parts(3 << 20), Goal::Limit(60 << 20)] {
+            let mut doc = open(&api, &path);
+            let pages = main_pages(doc.info().sizes.len());
+            let request = Request { pages, goal, whiten: true, target: dir.0.join("out.pdf"), cancel: Arc::default() };
+            let mut shrink = Shrink::new("d".into(), 1, request);
+            let start = Instant::now();
+            let (mut found, mut encoded) = (None, None);
+            let outcome = loop {
+                match shrink.step(&api, &mut doc, &|_| {}) {
+                    Step::Continue(p) if p.stage == Stage::Encode => drop(found.get_or_insert(start.elapsed())),
+                    Step::Continue(p) if p.stage == Stage::Write => drop(encoded.get_or_insert(start.elapsed())),
+                    Step::Continue(_) => {}
+                    Step::Finished(outcome) => break outcome,
+                }
+            };
+            let text = format!("{outcome:?}");
+            println!("{goal:?}: пошук {found:?}, кодування до {encoded:?}, разом {:?}; {}", start.elapsed(), &text[..text.floor_char_boundary(120)]);
+            doc.close(&api);
+        }
+    }
+
+    #[test]
+    fn unusual_decode_arrays_are_noticed() {
+        let custom = |text: &str, gap: usize| {
+            let data = [vec![b' '; gap], text.as_bytes().to_vec(), vec![b' '; 300]].concat();
+            has_custom_decode(|at, buffer| {
+                let from = data.len().min(at as usize);
+                let n = buffer.len().min(data.len() - from);
+                buffer[..n].copy_from_slice(&data[from..from + n]);
+                n
+            })
+        };
+        for gap in [0, (4 << 20) - 140, (4 << 20) - 9, (4 << 20) + 5] {
+            assert!(custom("<</Decode[1 0]>>", gap) && custom("<</Decode [ 0 1 1 0 0 1 ]>>", gap) && custom("/Decode 12 0 R", gap));
+            assert!(!custom("<</Decode[0 1]/DecodeParms[<<>>]>>", gap) && !custom("/Decode [0 1.0 0 1 0 1]", gap));
+            assert!(!custom("/DecodeParms<</K -1>>", gap));
+        }
+    }
+
+    /// Негатив розпаковує PDFium, решту - ми самі; вигляд сторінок однаковий.
+    #[test]
+    fn inverted_jpeg_keeps_its_look() {
+        let _guard = PDFIUM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let (api, dir) = (api(), Dir::new("inverted"));
+        let page = scan(&api, &dir, 3);
+        let negative = Raster { data: page.data.iter().map(|v| 255 - v).collect(), ..page.clone() };
+        let mut inverted = jpeg(&negative);
+        inverted.splice(2..2, b"/Decode[1 0 1 0 1 0]".iter().copied());
+        let content = |i: usize| format!("q 300 0 0 420 0 0 cm /I{i} Do Q");
+        let (a, b) = (content(0), content(1));
+        let path = dir.write("a.pdf", document(&[(&a, ""), (&b, "")], &[jpeg(&page), inverted]));
+        let mut doc = open(&api, &path);
+        let target = dir.0.join("b.pdf");
+        let outcome = run(&api, &mut doc, main_pages(2), Goal::Level(MEDIUM), &target);
+        assert!(matches!(outcome, Outcome::Saved { oversized: 0, .. }), "{outcome:?}");
+        let mut small = open(&api, &target);
+        for index in 0..2 {
+            let (was, now) = (dark(&view(&api, &mut doc, index), 90), dark(&view(&api, &mut small, index), 160));
+            let kept = share(was.iter().zip(&now).filter(|(w, _)| **w).map(|(_, n)| *n));
+            assert!(kept > 0.95 && share(now) < share(was) * 2.5, "сторінка {index}: лишилося {kept}");
+        }
+        small.close(&api);
+        doc.close(&api);
     }
 
     #[test]

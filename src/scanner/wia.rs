@@ -1,5 +1,5 @@
 //! Запасний шлях без NAPS2: сканування через WIA самої Windows. Працює в окремому процесі
-//! (`pdf_maisternia.exe --wia ...`), бо драйвер може зависнути й не відповідати на скасування.
+//! (`pdf_workstation.exe --wia ...`), бо драйвер може зависнути й не відповідати на скасування.
 
 use super::{Profile, Shades, Source};
 use crate::com::{ComError, Object, object, text};

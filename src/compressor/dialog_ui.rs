@@ -3,16 +3,20 @@
 use super::{HIGH, MEDIUM, SMALL};
 use crate::{
     app::size_text,
+    look,
     pdf_engine::{
         DocId,
         page_model::Pages,
-        shrink::{Forecast, Goal},
+        shrink::{Forecast, Goal, Progress, Stage},
     },
 };
 use eframe::egui::{self, Key, Modifiers, RichText, Ui};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -27,8 +31,8 @@ enum Preset {
 struct Task {
     token: u64,
     cancel: Arc<AtomicBool>,
-    done: usize,
-    total: usize,
+    started: Instant,
+    progress: Option<Progress>,
 }
 
 pub struct Dialog {
@@ -84,6 +88,16 @@ impl Dialog {
         }
     }
 
+    /// У документ додано протокол підпису: прогноз рахується заново. Розпочатого збереження це не змінює.
+    pub fn set_pages(&mut self, pages: Pages) {
+        if self.saving.is_none() {
+            if let Some(old) = self.forecasting.take() {
+                old.cancel.store(true, Ordering::Relaxed);
+            }
+            (self.pages, self.forecast) = (pages, None);
+        }
+    }
+
     fn limit(&self) -> u64 {
         (self.limit_mb * MB) as u64
     }
@@ -91,7 +105,7 @@ impl Dialog {
     /// Рушій узяв завдання з цим номером; повертає прапорець скасування для запиту.
     pub fn started(&mut self, token: u64, goal: Goal) -> Arc<AtomicBool> {
         let cancel = Arc::new(AtomicBool::new(false));
-        let task = Some(Task { token, cancel: cancel.clone(), done: 0, total: 0 });
+        let task = Some(Task { token, cancel: cancel.clone(), started: Instant::now(), progress: None });
         if let Some(old) = self.forecasting.take() {
             old.cancel.store(true, Ordering::Relaxed);
         }
@@ -103,9 +117,9 @@ impl Dialog {
         cancel
     }
 
-    pub fn progress(&mut self, token: u64, done: usize, total: usize) {
-        if let Some(task) = self.saving.as_mut().filter(|t| t.token == token) {
-            (task.done, task.total) = (done, total);
+    pub fn progress(&mut self, token: u64, progress: Progress) {
+        for task in [&mut self.saving, &mut self.forecasting].into_iter().flatten().filter(|t| t.token == token) {
+            task.progress = Some(progress);
         }
     }
 
@@ -129,7 +143,7 @@ impl Dialog {
 
     pub fn show(&mut self, ctx: &egui::Context) -> Option<Answer> {
         let mut answer = None;
-        egui::Modal::new(egui::Id::unique("shrink")).show(ctx, |ui| {
+        egui::Modal::new(egui::Id::unique("shrink")).frame(look::modal(ctx)).show(ctx, |ui| {
             ui.set_width(460.0);
             ui.heading("Зберегти зі зменшеним розміром");
             ui.label(RichText::new(format!("Зараз: {}, сторінок: {}", size_text(self.size), self.pages.len())).weak());
@@ -154,13 +168,29 @@ impl Dialog {
 
     fn progress_view(&mut self, ui: &mut Ui) -> Option<Answer> {
         let task = self.saving.as_ref()?;
-        let (text, share) = match task.total {
-            0 => ("Пошук зображень...".into(), 0.0),
-            total if task.done >= total => ("Запис файлу...".into(), 1.0),
-            total => (format!("Стиснення: {} з {total}", task.done), task.done as f32 / total as f32),
+        // Частки взято із замірів: майже весь час займає саме стиснення.
+        let part = |p: &Progress| p.done as f32 / p.total.max(1) as f32;
+        let (step, text, share) = match &task.progress {
+            None => (1, "Підготовка...".into(), 0.0),
+            Some(p) => match p.stage {
+                Stage::Search => (1, format!("Пошук зображень: сторінка {} з {}", p.done, p.total), part(p) * 0.08),
+                Stage::Encode => (2, format!("Стиснення зображень: {} з {}", p.done, p.total), 0.08 + part(p) * 0.82),
+                Stage::Write if p.total > 0 => (3, format!("Запис частини {}, усього приблизно {}", p.done + 1, p.total), 0.9 + part(p) * 0.1),
+                Stage::Write => (3, "Запис і перевірка файлу...".into(), 0.95),
+            },
         };
-        ui.label(text);
-        ui.add(egui::ProgressBar::new(share).show_percentage());
+        ui.label(RichText::new(format!("Крок {step} з 3. {text}")).strong());
+        ui.add(egui::ProgressBar::new(share).show_percentage().animate(true));
+        if let Some(p) = task.progress.filter(|p| p.before > 0) {
+            ui.label(format!("Уже оброблено: {} стало {}", size_text(p.before), size_text(p.after)));
+        }
+        let spent = task.started.elapsed();
+        let mut time = format!("Минуло {}", time_text(spent));
+        if share > 0.15 && spent > Duration::from_secs(2) {
+            time += &format!(", залишилося приблизно {}", time_text(spent.mul_f32((1.0 - share) / share)));
+        }
+        ui.label(RichText::new(time).weak());
+        ui.ctx().request_repaint_after(Duration::from_millis(200));
         ui.add_space(12.0);
         ui.button("Скасувати").clicked().then_some(Answer::Close)
     }
@@ -176,7 +206,7 @@ impl Dialog {
         ui.add_space(12.0);
         let mut answer = None;
         ui.horizontal(|ui| {
-            if ui.button(RichText::new("Зберегти частинами...").strong()).clicked() {
+            if { let main = look::primary(ui, "Зберегти частинами..."); ui.add(main) }.clicked() {
                 answer = Some(Answer::Save { goal: Goal::Parts(self.limit()), whiten: self.whiten });
             }
             if ui.button("Назад").clicked() {
@@ -222,6 +252,14 @@ impl Dialog {
                 ui.end_row();
             }
         });
+        if let Some(task) = &self.forecasting {
+            let (text, share) = match &task.progress {
+                Some(p) if p.stage == Stage::Search => (format!("Оцінюю розмір: переглядаю сторінки, {} з {}", p.done, p.total), 0.4 * p.done as f32 / p.total.max(1) as f32),
+                Some(p) => (format!("Оцінюю розмір: пробне стиснення, {} з {}", p.done, p.total), 0.4 + 0.6 * p.done as f32 / p.total.max(1) as f32),
+                None => ("Оцінюю розмір...".into(), 0.0),
+            };
+            ui.add(egui::ProgressBar::new(share).text(text));
+        }
         ui.add_space(6.0);
         let hint = "Сірий чи жовтуватий папір стає білим: файл менший, текст чіткіший. Фотографії не змінюються.";
         ui.checkbox(&mut self.whiten, "Відбілювати фон скану").on_hover_text(hint);
@@ -235,7 +273,7 @@ impl Dialog {
         ui.add_space(12.0);
         let mut answer = None;
         ui.horizontal(|ui| {
-            if ui.button(RichText::new("Зберегти...").strong()).clicked() {
+            if { let main = look::primary(ui, "Зберегти..."); ui.add(main) }.clicked() {
                 let goal = match self.preset {
                     Preset::Mail => Goal::Limit(limit),
                     Preset::High => Goal::Level(HIGH),
@@ -249,5 +287,12 @@ impl Dialog {
             }
         });
         answer
+    }
+}
+
+fn time_text(time: Duration) -> String {
+    match time.as_secs() {
+        s @ 0..60 => format!("{} с", s.max(1)),
+        s => format!("{} хв {} с", s / 60, s % 60),
     }
 }

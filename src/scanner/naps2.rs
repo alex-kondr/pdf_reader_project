@@ -44,22 +44,36 @@ pub fn install(cancel: &AtomicBool, progress: impl FnMut(u64, u64)) -> Result<()
     install_from(URL, SHA256, &folder(&config::user_dir()), cancel, progress)
 }
 
+/// Встановлює модуль з уже завантаженого архіву.
+pub fn install_archive(archive: &Path) -> Result<(), String> {
+    if !download::matches(archive, SHA256).map_err(fail)? {
+        return Err(fail("контрольна сума архіву не збігається".into()));
+    }
+    unpack(archive, &folder(&config::user_dir())).map_err(fail)
+}
+
+fn fail(e: String) -> String {
+    format!("Не вдалося встановити модуль сканування: {e}.")
+}
+
 fn install_from(url: &str, sha256: &str, target: &Path, cancel: &AtomicBool, progress: impl FnMut(u64, u64)) -> Result<(), String> {
-    let fail = |e: String| format!("Не вдалося встановити модуль сканування: {e}.");
     let parent = target.parent().ok_or("неправильна папка")?;
     fs::create_dir_all(parent).map_err(|e| fail(e.to_string()))?;
-    let unique = std::process::id();
-    let (archive, staging) = (parent.join(format!("{unique}.zip.tmp")), parent.join(format!("{unique}.tmp")));
-    let done = download::file(url, &archive, sha256, cancel, progress)
-        .and_then(|()| download::unzip(&archive, &staging, |name| name.starts_with("App")))
-        .and_then(|()| {
-            // Недокачана чи пошкоджена копія ніколи не опиняється на робочому місці.
-            let _ = fs::remove_dir_all(target);
-            fs::rename(&staging, target).map_err(|e| e.to_string())
-        });
+    let archive = parent.join(format!("{}.zip.tmp", std::process::id()));
+    let done = download::file(url, &archive, Some(sha256), cancel, progress).and_then(|()| unpack(&archive, target));
     let _ = fs::remove_file(archive);
-    let _ = fs::remove_dir_all(staging);
     done.map_err(fail)
+}
+
+fn unpack(archive: &Path, target: &Path) -> Result<(), String> {
+    let staging = target.with_file_name(format!("{}.tmp", std::process::id()));
+    let done = download::unzip(archive, &staging, |name| name.starts_with("App")).and_then(|()| {
+        // Недокачана чи пошкоджена копія ніколи не опиняється на робочому місці.
+        let _ = fs::remove_dir_all(target);
+        fs::rename(&staging, target).map_err(|e| e.to_string())
+    });
+    let _ = fs::remove_dir_all(staging);
+    done
 }
 
 fn driver(driver: Driver) -> &'static str {

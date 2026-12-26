@@ -771,6 +771,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "fast_image_resize"
+version = "5.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fbc7fe45cf92b43817ff62a3723e862b85bd1d06288f63007f7645d1d2f7a060"
+dependencies = [
+ "cfg-if",
+ "document-features",
+ "num-traits",
+ "thiserror 2.0.24",
+]
+
+[[package]]
 name = "fax"
 version = "0.2.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1824,16 +1836,18 @@ dependencies = [
 ]
 
 [[package]]
-name = "pdf_maisternia"
+name = "pdf_workstation"
 version = "0.1.0"
 dependencies = [
  "arboard",
  "eframe",
+ "fast_image_resize",
  "flate2",
  "jpeg-encoder",
  "kep_helper",
  "libloading",
  "lopdf",
+ "memchr",
  "raw-window-handle",
  "rfd",
  "serde",
@@ -1846,6 +1860,7 @@ dependencies = [
  "winresource",
  "zeroize",
  "zip",
+ "zune-jpeg",
 ]
 
 [[package]]

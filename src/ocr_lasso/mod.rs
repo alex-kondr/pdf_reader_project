@@ -1,6 +1,7 @@
 //! Розпізнавання фрагментів сторінки у фоновому потоці.
 
 mod gemini;
+pub mod pages;
 mod table;
 mod tesseract;
 
@@ -17,7 +18,7 @@ use std::{
     },
     thread,
 };
-use tesseract::Tesseract;
+use tesseract::{Tesseract, WORKERS};
 
 /// Сірий фрагмент, готовий до розпізнавання.
 struct Gray {
@@ -108,7 +109,7 @@ impl Service {
                 for job in queue {
                     let mut error = None;
                     if engine.is_none() {
-                        match Tesseract::load(&dir) {
+                        match Tesseract::load(&dir, WORKERS) {
                             Ok(e) => engine = Some(e),
                             Err(e) => error = Some(e),
                         }
@@ -303,7 +304,7 @@ mod tests {
         let size = [2480, pixels.len() as u32 / 2480];
         let rgba = pixels.iter().flat_map(|v| [*v, *v, *v, 255]).collect();
         let image = Snapshot { size, rgba, dpi: 300, chars: Vec::new() };
-        let mut engine = Tesseract::load(&libs).unwrap();
+        let mut engine = Tesseract::load(&libs, WORKERS).unwrap();
         let start = std::time::Instant::now();
         let copied = recognize(&mut engine, vec![Part::Image(image)], Mode::Auto).unwrap();
         println!("{} мс\n{}", start.elapsed().as_millis(), copied.text);

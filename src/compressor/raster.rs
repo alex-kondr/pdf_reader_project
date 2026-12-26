@@ -26,11 +26,15 @@ fn percentile(histogram: &[u32; 256], share: f32) -> u8 {
 
 impl Raster {
     fn histogram(&self, channel: Option<usize>, keep: impl Fn(u8) -> bool) -> [u32; 256] {
+        // Для статистики досить кожного четвертого рядка.
+        let step = if self.height > 1000 { 4 } else { 1 };
         let mut out = [0; 256];
-        for p in self.data.chunks_exact(self.channels) {
-            let l = luma(p);
-            if keep(l) {
-                out[channel.map_or(l, |c| p[c]) as usize] += 1;
+        for row in self.data.chunks_exact(self.width * self.channels).step_by(step) {
+            for p in row.chunks_exact(self.channels) {
+                let l = luma(p);
+                if keep(l) {
+                    out[channel.map_or(l, |c| p[c]) as usize] += 1;
+                }
             }
         }
         out
@@ -70,41 +74,41 @@ impl Raster {
                 std::array::from_fn(|v| ((v as f32 - BLACK) * 255.0 / (white - BLACK)).clamp(0.0, 255.0) as u8)
             })
             .collect();
-        for pixel in self.data.chunks_exact_mut(tables.len()) {
-            pixel.iter_mut().zip(&tables).for_each(|(v, table)| *v = table[*v as usize]);
+        match &tables[..] {
+            [r, g, b] => self.data.as_chunks_mut::<3>().0.iter_mut().for_each(|p| {
+                *p = [r[p[0] as usize], g[p[1] as usize], b[p[2] as usize]];
+            }),
+            _ => self.data.iter_mut().for_each(|v| *v = tables[0][*v as usize]),
         }
     }
 
+    /// Те саме зображення з точністю до заокруглень різних розпакувальників.
+    pub fn is_close_to(&self, other: &Self) -> bool {
+        let shape = |r: &Self| (r.width, r.height, r.channels);
+        let step = self.channels * 7;
+        let pairs = || self.data.iter().zip(&other.data).step_by(step).chain(self.data.iter().zip(&other.data).skip(step - 1).step_by(step));
+        shape(self) == shape(other) && pairs().map(|(a, b)| u64::from(a.abs_diff(*b))).sum::<u64>() <= 3 * pairs().count() as u64
+    }
+
     pub fn gray(&self) -> Self {
-        let data = self.data.chunks_exact(self.channels).map(luma).collect();
+        let data = match self.channels {
+            3 => self.data.as_chunks::<3>().0.iter().map(|p| luma(p)).collect(),
+            _ => self.data.clone(),
+        };
         Self { channels: 1, data, ..*self }
     }
 
     /// Зменшення фільтром Катмулла-Рома: літери лишаються різкими.
     pub fn resize(&self, width: usize, height: usize) -> Self {
-        let (c, row) = (self.channels, self.width * self.channels);
-        let mut tall = Vec::with_capacity(height * row);
-        let mut sums = vec![0i32; row];
-        for taps in weights(self.height, height) {
-            sums.fill(HALF);
-            for (y, w) in taps {
-                for (sum, v) in sums.iter_mut().zip(&self.data[y * row..(y + 1) * row]) {
-                    *sum += i32::from(*v) * w;
-                }
-            }
-            tall.extend(sums.iter().map(|v| (v >> SHIFT).clamp(0, 255) as u8));
-        }
-        let columns: Vec<Vec<(usize, i32)>> = weights(self.width, width).collect();
-        let mut data = Vec::with_capacity(height * width * c);
-        for line in tall.chunks_exact(row) {
-            for taps in &columns {
-                for channel in 0..c {
-                    let sum: i32 = taps.iter().map(|(x, w)| i32::from(line[x * c + channel]) * w).sum();
-                    data.push(((sum + HALF) >> SHIFT).clamp(0, 255) as u8);
-                }
-            }
-        }
-        Self { width, height, channels: c, data }
+        use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer, images::{Image, ImageRef}};
+        let kind = if self.channels == 1 { PixelType::U8 } else { PixelType::U8x3 };
+        let mut out = Image::new(width as u32, height as u32, kind);
+        let options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::CatmullRom));
+        ImageRef::new(self.width as u32, self.height as u32, &self.data, kind)
+            .ok()
+            .and_then(|image| Resizer::new().resize(&image, &mut out, &options).ok())
+            .expect("розміри растра відповідають його даним");
+        Self { width, height, channels: self.channels, data: out.into_vec() }
     }
 
     /// Середнє за квадратом 5x5; лише для сірого.
@@ -125,9 +129,20 @@ impl Raster {
                 add(&mut columns, y - R - 1, u32::MAX);
             }
             let rows = ((y + R + 1).min(h) - y.saturating_sub(R)) as u32;
-            for x in 0..w {
+            let mut edge = |x: usize| {
                 let near = &columns[x.saturating_sub(R)..(x + R + 1).min(w)];
                 out.push((near.iter().sum::<u32>() / (rows * near.len() as u32)) as u8);
+            };
+            if rows as usize == 2 * R + 1 && w > 2 * R {
+                (0..R).for_each(&mut edge);
+                // Те саме ділення на 25, але множенням: так рядок рахується векторно.
+                out.extend(columns.windows(2 * R + 1).map(|n| ((n[0] + n[1] + n[2] + n[3] + n[4]) * 5243 >> 17) as u8));
+                (w - R..w).for_each(|x| {
+                    let near = &columns[x - R..w];
+                    out.push((near.iter().sum::<u32>() / (rows * near.len() as u32)) as u8);
+                });
+            } else {
+                (0..w).for_each(edge);
             }
         }
         out
@@ -141,28 +156,6 @@ impl Raster {
         let side = |v: usize| ((v as f32 * to / from).round() as usize).max(1);
         self.resize(side(self.width), side(self.height))
     }
-}
-
-const SHIFT: u32 = 14;
-const HALF: i32 = 1 << (SHIFT - 1);
-
-/// Для кожної точки результату - номери вхідних точок та їхня вага.
-fn weights(from: usize, to: usize) -> impl Iterator<Item = Vec<(usize, i32)>> {
-    let scale = from as f32 / to as f32;
-    let wide = scale.max(1.0);
-    let kernel = |x: f32| match x.abs() {
-        x if x < 1.0 => (1.5 * x - 2.5) * x * x + 1.0,
-        x if x < 2.0 => ((-0.5 * x + 2.5) * x - 4.0) * x + 2.0,
-        _ => 0.0,
-    };
-    (0..to).map(move |i| {
-        let center = (i as f32 + 0.5) * scale - 0.5;
-        let first = (center - 2.0 * wide).ceil().max(0.0) as usize;
-        let last = ((center + 2.0 * wide).floor() as usize).min(from - 1);
-        let taps: Vec<f32> = (first..=last).map(|x| kernel((x as f32 - center) / wide)).collect();
-        let total: f32 = taps.iter().sum();
-        taps.iter().enumerate().map(|(k, w)| (first + k, (w / total * (1 << SHIFT) as f32).round() as i32)).collect()
-    })
 }
 
 /// Клітинка аналізу: 1/9 дюйма, трохи більша за літеру.
@@ -286,8 +279,8 @@ pub fn back(image: &Raster, text_only: &Raster, dpi: f32, to: f32) -> Option<Ras
         }
     }
     // Точки печатки біля самої літери належать тлу, навіть якщо їх накрив розмитий край.
-    for (i, t) in text.iter_mut().enumerate().filter(|(_, t)| **t) {
-        *t = text_only.data[i] < 255 || luma(&image.data[i * c..(i + 1) * c]) >= EDGE;
+    for ((t, own), p) in text.iter_mut().zip(&text_only.data).zip(image.data.chunks_exact(c)) {
+        *t = *t && (*own < 255 || luma(p) >= EDGE);
     }
     let side = |v: usize| ((v as f32 * (to / dpi).min(1.0)).round() as usize).max(1);
     let (ow, oh) = (side(w), side(h));

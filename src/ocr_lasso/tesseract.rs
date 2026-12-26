@@ -17,8 +17,13 @@ type Api = *mut c_void;
 
 const OEM_LSTM_ONLY: c_int = 1;
 const PSM_SINGLE_BLOCK: c_int = 6;
+/// Сторінка з колонками, заголовками й таблицями: рушій сам шукає блоки тексту.
+const PSM_AUTO: c_int = 3;
 /// Стільки частин великого фрагмента розпізнається одночасно.
-const WORKERS: usize = 3;
+/// Рядок сторінки: слова та їхні місця в пікселях (ліво, верх, право, низ).
+pub type Line = Vec<(String, [f32; 4])>;
+
+pub const WORKERS: usize = 3;
 /// Менші частини не варті поділу (близько двох рядків тексту на 300 DPI).
 const MIN_PART: usize = 120;
 
@@ -26,6 +31,8 @@ pub struct Tesseract {
     set_image: unsafe extern "C" fn(Api, *const u8, c_int, c_int, c_int, c_int),
     set_dpi: unsafe extern "C" fn(Api, c_int),
     get_text: unsafe extern "C" fn(Api) -> *mut c_char,
+    get_tsv: unsafe extern "C" fn(Api, c_int) -> *mut c_char,
+    set_mode: unsafe extern "C" fn(Api, c_int),
     free_text: unsafe extern "C" fn(*const c_char),
     delete: unsafe extern "C" fn(Api),
     workers: Vec<Worker>,
@@ -40,7 +47,7 @@ unsafe impl Send for Worker {}
 
 impl Tesseract {
     /// `dir` містить DLL і папку `tessdata`.
-    pub fn load(dir: &Path) -> Result<Self, String> {
+    pub fn load(dir: &Path, workers: usize) -> Result<Self, String> {
         let library = |name: &str| {
             // SAFETY: завантажуємо лише власні бібліотеки за абсолютним шляхом.
             unsafe { Library::new(dir.join(name)) }.map_err(|e| format!("Не вдалося завантажити {name}: {e}"))
@@ -67,13 +74,15 @@ impl Tesseract {
                 set_image: *tesseract.get(b"TessBaseAPISetImage\0").map_err(bind)?,
                 set_dpi: *tesseract.get(b"TessBaseAPISetSourceResolution\0").map_err(bind)?,
                 get_text: *tesseract.get(b"TessBaseAPIGetUTF8Text\0").map_err(bind)?,
+                get_tsv: *tesseract.get(b"TessBaseAPIGetTsvText\0").map_err(bind)?,
+                set_mode,
                 free_text: *tesseract.get(b"TessDeleteText\0").map_err(bind)?,
                 delete: *tesseract.get(b"TessBaseAPIDelete\0").map_err(bind)?,
                 workers: Vec::new(),
                 _tesseract: tesseract,
                 _leptonica: leptonica,
             };
-            for _ in 0..WORKERS {
+            for _ in 0..workers {
                 let api = create();
                 this.workers.push(Worker(api));
                 if init(api, c"tessdata".as_ptr(), c"ukr+eng".as_ptr(), OEM_LSTM_ONLY) != 0 {
@@ -106,6 +115,29 @@ impl Tesseract {
             .map(|i| Region { width: i.width, height: i.height, dpi: i.dpi, pixels: &i.pixels })
             .collect();
         self.run(&regions)
+    }
+
+    /// Слова цілої сторінки за рядками, місця - у пікселях.
+    pub fn words(&mut self, image: &Gray) -> Result<Vec<Line>, String> {
+        let api = self.workers[0].0;
+        // SAFETY: розміри відповідають буферу; Tesseract копіює його в SetImage.
+        let raw = unsafe {
+            (self.set_mode)(api, PSM_AUTO);
+            let (w, h) = (image.width as c_int, image.height as c_int);
+            (self.set_image)(api, image.pixels.as_ptr(), w, h, 1, w);
+            (self.set_dpi)(api, image.dpi as c_int);
+            (self.get_tsv)(api, 0)
+        };
+        if raw.is_null() {
+            return Err("Рушій OCR не зміг обробити сторінку.".into());
+        }
+        // SAFETY: рядок щойно отримано від Tesseract, звільняємо його один раз.
+        let table = unsafe {
+            let table = CStr::from_ptr(raw).to_string_lossy().into_owned();
+            (self.free_text)(raw);
+            table
+        };
+        Ok(parse_words(&table))
     }
 
     fn run(&mut self, regions: &[Region]) -> Result<Vec<String>, String> {
@@ -153,6 +185,27 @@ impl Tesseract {
         let texts: Option<Vec<String>> = texts.into_iter().collect();
         texts.ok_or_else(|| "Рушій OCR не зміг обробити фрагмент.".into())
     }
+}
+
+/// Стовпці TSV: рівень, сторінка, блок, абзац, рядок, слово, x, y, ширина, висота, певність, текст.
+fn parse_words(table: &str) -> Vec<Line> {
+    let (mut lines, mut place) = (Vec::<Vec<_>>::new(), None);
+    for row in table.lines() {
+        let fields: Vec<&str> = row.splitn(12, '\t').collect();
+        let [level, _, block, paragraph, line, _, x, y, w, h, _, text] = fields[..] else { continue };
+        let text = text.trim();
+        if level != "5" || text.is_empty() {
+            continue;
+        }
+        let [x, y, w, h] = [x, y, w, h].map(|v| v.parse::<f32>().unwrap_or(0.0));
+        if place.replace((block, paragraph, line)) != Some((block, paragraph, line)) {
+            lines.push(Vec::new());
+        }
+        if let Some(line) = lines.last_mut() {
+            line.push((text.to_owned(), [x, y, x + w, y + h]));
+        }
+    }
+    lines
 }
 
 /// Прямокутник сірих пікселів без копіювання.
@@ -207,6 +260,21 @@ fn split_rows(image: &Gray, max_parts: usize) -> Vec<std::ops::Range<usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn words_are_grouped_into_lines() {
+        let table = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n\
+            1\t1\t0\t0\t0\t0\t0\t0\t100\t100\t-1\t\n\
+            5\t1\t1\t1\t1\t1\t10\t20\t30\t8\t96\tНаказ\n\
+            5\t1\t1\t1\t1\t2\t45\t20\t10\t8\t90\t№\n\
+            5\t1\t1\t1\t2\t1\t10\t40\t5\t8\t95\t \n\
+            5\t1\t1\t1\t2\t2\t10\t40\t20\t8\t95\tдата\n";
+        let words = parse_words(table);
+        assert_eq!(words, [
+            vec![("Наказ".into(), [10.0, 20.0, 40.0, 28.0]), ("№".into(), [45.0, 20.0, 55.0, 28.0])],
+            vec![("дата".into(), [10.0, 40.0, 30.0, 48.0])],
+        ]);
+    }
 
     #[test]
     fn split_only_between_lines() {

@@ -4,11 +4,11 @@
 //! До відповіді користувача жодних подій IPC немає: якщо він обере перегляд, усе піде звичайним шляхом.
 
 use crate::{
-    app::setup_style,
     branding,
     config::{self, Settings},
-    documents::{is_a6, printed_event},
+    documents::{color_title, is_a6, printed_event},
     ipc_server::{DocInfo, Handler, Node, now_ms},
+    look,
     pdf_engine::{DocId, Drawing, Engine, EngineEvent, Input, PageSize, RenderRequest, page_model::Page},
     printing::{
         self, Catalog, Failure, Options, Paper, Sheet,
@@ -16,6 +16,7 @@ use crate::{
     },
 };
 use eframe::egui::{self, Color32, Key, Modifiers, RichText, ViewportCommand};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use serde_json::{Value, json};
 use std::{
     fs::File,
@@ -29,6 +30,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use windows::Win32::Foundation::HWND;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Decision {
@@ -118,6 +120,7 @@ pub fn intercept(path: &Path, settings: &Settings) -> Decision {
         tx,
         preview: None,
         preview_asked: false,
+        title_dark: None,
         printers: Catalog::default(),
         printer: settings.a6_printer.clone(),
         tray: settings.a6_tray,
@@ -127,19 +130,22 @@ pub fn intercept(path: &Path, settings: &Settings) -> Decision {
         shown: Instant::now(),
         answer: answer.clone(),
     };
+    let icon = eframe::icon_data::from_png_bytes(branding::ICON).unwrap_or_default();
     let viewport = egui::ViewportBuilder::default()
         .with_title(branding::APP_NAME)
+        .with_icon(icon)
         .with_inner_size([440.0, 236.0])
         .with_resizable(false)
         .with_minimize_button(false)
         .with_maximize_button(false)
         .with_always_on_top();
+    let theme = settings.theme;
     let options = eframe::NativeOptions { viewport, centered: true, ..Default::default() };
     let shown = eframe::run_native(
         branding::APP_NAME,
         options,
         Box::new(move |cc| {
-            setup_style(&cc.egui_ctx);
+            look::setup(&cc.egui_ctx, theme);
             let _ = window.set(cc.egui_ctx.clone());
             let ctx = cc.egui_ctx.clone();
             popup.printers.refresh(move || ctx.request_repaint());
@@ -166,6 +172,7 @@ struct Popup {
     tx: Sender<Event>,
     preview: Option<egui::TextureHandle>,
     preview_asked: bool,
+    title_dark: Option<bool>,
     printers: Catalog,
     printer: String,
     tray: Option<i16>,
@@ -259,8 +266,16 @@ impl eframe::App for Popup {
         }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        let dark = ui.visuals().dark_mode;
+        if self.title_dark.replace(dark) != Some(dark)
+            && let Ok(handle) = frame.window_handle()
+            && let RawWindowHandle::Win32(h) = handle.as_raw()
+        {
+            let colors = look::of(dark);
+            color_title(HWND(h.hwnd.get() as _), colors.surface, colors.text);
+        }
         let popup = egui::Popup::is_any_open(&ctx);
         if let Some(found) = self.printers.printers()
             && !self.printer.is_empty()
@@ -307,11 +322,10 @@ impl eframe::App for Popup {
                         ui.colored_label(ui.visuals().error_fg_color, error);
                     }
                     ui.add_space(10.0);
-                    let text = RichText::new("Так, друкувати (Enter)").strong().color(Color32::WHITE);
-                    let button = egui::Button::new(text).fill(Color32::from_rgb(20, 110, 230)).min_size(egui::vec2(250.0, 28.0));
-                    yes = ui.add_enabled(!self.printer.is_empty(), button).clicked();
-                    let button = egui::Button::new("Ні, відкрити у переглядачі (Esc)").min_size(egui::vec2(250.0, 24.0));
-                    no = ui.add(button).clicked();
+                    ui.set_max_width(250.0);
+                    let button = look::primary(ui, "Так, друкувати (Enter)");
+                    yes = look::wide(ui, !self.printer.is_empty(), 30.0, button).clicked();
+                    no = look::wide(ui, true, 28.0, egui::Button::new("Ні, відкрити у переглядачі (Esc)")).clicked();
                 });
             });
         });

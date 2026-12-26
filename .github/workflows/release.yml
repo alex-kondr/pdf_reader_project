@@ -1,7 +1,11 @@
 # Тег vX.Y.Z -> збірка, тести й реліз, який завантажать усі встановлені програми.
+# Гілка main -> те саме без публікації: помилки видно до появи тега.
+# Текст релізу береться з docs/releases/<тег>.md.
 name: release
 on:
   push:
+    branches: [main]
+    paths-ignore: ['**.md', '**.txt']
     tags: ['v*']
 permissions:
   contents: write
@@ -14,7 +18,8 @@ jobs:
       - run: cargo test --release --locked --bin pdf_workstation
       - run: ./scripts/package.ps1
         shell: powershell
-      - run: gh release create $env:GITHUB_REF_NAME (Get-Item dist/*.zip) dist/PDF-Maisternia-Setup.exe dist/SHA256SUMS.txt --title $env:GITHUB_REF_NAME --generate-notes
+      - if: github.ref_type == 'tag'
+        run: gh release create $env:GITHUB_REF_NAME (Get-Item dist/*.zip) dist/PDF-Maisternia-Setup.exe dist/SHA256SUMS.txt --verify-tag --title "PDF Майстерня $env:GITHUB_REF_NAME" --notes-file "docs/releases/$env:GITHUB_REF_NAME.md"
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}

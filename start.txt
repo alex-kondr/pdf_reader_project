@@ -3,7 +3,7 @@
 Для роботи з КЕП установіть безкоштовну програму «ІІТ Користувач ЦСК-1» (iit.com.ua).
 Завантажте проєкт:
 
-git clone -b stage-7-scan-update https://github.com/alex-kondr/pdf_reader_project.git
+git clone https://github.com/alex-kondr/pdf_reader_project.git
 Відкрийте папку в Claude Code й напишіть:
 
 Прочитай docs/STATUS.md, README.md, IMPLEMENTATION_PLAN.md і STAMP_SPEC.md та заверши Етап 7.

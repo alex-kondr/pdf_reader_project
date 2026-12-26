@@ -29,7 +29,8 @@ $redist = Get-ChildItem "${env:ProgramFiles(x86)}\Microsoft Visual Studio\*\*\VC
     "$env:ProgramFiles\Microsoft Visual Studio\*\*\VC\Redist\MSVC\*\x64\Microsoft.VC14*.CRT" -Directory -ErrorAction SilentlyContinue |
     Sort-Object { [version]($_.Parent.Parent.Name) } | Select-Object -Last 1
 if (-not $redist) { throw 'Немає файлів VC\Redist: встановіть «C++ Build Tools»' }
-foreach ($name in 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll') { Copy-Item (Join-Path $redist.FullName $name) $stage }
+# msvcp140_1.dll потрібна модулю пошуку за змістом.
+foreach ($name in 'msvcp140.dll', 'msvcp140_1.dll', 'vcruntime140.dll', 'vcruntime140_1.dll') { Copy-Item (Join-Path $redist.FullName $name) $stage }
 
 $archive = Join-Path $dist "pdf_workstation-v$version-windows-x64.zip"
 if (Test-Path $archive) { Remove-Item $archive }

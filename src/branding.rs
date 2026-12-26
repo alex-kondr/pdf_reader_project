@@ -17,3 +17,17 @@ pub const DEFAULT_PIPE_NAME: &str = "PdfWorkstationIPC";
 pub const USER_DIR_ENV: &str = "PDF_WORKSTATION_USER_DIR";
 /// Файл, у який друкує віртуальний принтер (для тестів).
 pub const PRINT_FILE_ENV: &str = "PDF_WORKSTATION_PRINT_FILE";
+
+#[cfg(test)]
+mod tests {
+    /// Chrome дістає значок завантаженого exe у пісочниці, де PNG не розпаковується: замість нього видно загальний.
+    #[test]
+    fn small_icons_are_not_png() {
+        let icon = include_bytes!("../assets/icon.ico");
+        let word = |at: usize| u32::from_le_bytes(icon[at..at + 4].try_into().unwrap()) as usize;
+        for entry in (0..usize::from(icon[4])).map(|index| 6 + 16 * index) {
+            let png = icon[word(entry + 12)..].starts_with(b"\x89PNG");
+            assert_eq!(png, icon[entry] == 0, "розмір {}", icon[entry]);
+        }
+    }
+}

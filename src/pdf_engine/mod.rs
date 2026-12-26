@@ -1,4 +1,5 @@
-//! Рушій PDF: єдиний потік-власник PDFium і всіх відкритих документів.
+//! Рушій PDF: окремий ізольований процес (`sandbox`), у якому єдиний потік володіє PDFium і всіма
+//! відкритими документами. Застосунок керує ним через `Engine` (`host`), файли теж відкриває застосунок (`files`).
 //!
 //! PDFium не дозволяє паралельних викликів у межах процесу, тому замість пулу потоків
 //! тут один потік із пріоритетами: спершу команди (відкрити/закрити), потім рендер.
@@ -7,36 +8,48 @@
 //! йде по сторінці за раз, упереміш із рендером.
 
 mod ffi;
+mod files;
+mod host;
 pub mod page_model;
 mod print;
+pub mod sandbox;
 mod save;
 pub mod shrink;
 pub mod sniffer;
 pub mod stamping;
 pub mod text_layer;
+mod wire;
 
 use ffi::Pdfium;
+#[cfg(test)]
+use files::open_attached;
+use files::{Broker, open_shared};
+pub use host::{Engine, Isolation};
 pub use print::Drawing;
 pub use save::same_path;
 use page_model::{Page, Pages};
+use serde::{Deserialize, Serialize};
 use shrink::{Shrink, Step};
 use sniffer::FileKind;
-use stamping::{Badge, StampReply, StampRequest, Stamps};
-use crate::{stamps::Stamping, threats::{Findings, Scanner, antivirus}};
+use stamping::{StampReply, Stamps};
+use crate::threats::{self, Findings, Scanner, antivirus};
 use sha2::{Digest, Sha256};
 use text_layer::{PageText, PtRect, RawChar};
+use wire::{Doing, Order, Report};
 use std::{
     collections::{HashMap, VecDeque},
     ffi::{CString, c_int, c_ulong, c_void},
-    fs::{File, OpenOptions},
-    os::windows::fs::{FileExt, OpenOptionsExt},
-    path::{Path, PathBuf},
+    fs::File,
+    io::{Read, Write},
+    os::windows::{fs::FileExt, io::{FromRawHandle, RawHandle}},
+    path::PathBuf,
     ptr,
     sync::{
         Arc, Condvar, Mutex,
-        mpsc::{Sender, channel},
+        atomic::{AtomicBool, Ordering},
+        mpsc::channel,
     },
-    thread::{self, JoinHandle},
+    thread,
 };
 
 pub type DocId = Arc<str>;
@@ -44,7 +57,7 @@ pub type DocId = Arc<str>;
 /// Розмір сторінки в пунктах (з урахуванням CropBox і Rotate).
 pub type PageSize = [f32; 2];
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RenderRequest {
     pub doc: DocId,
     pub page: Page,
@@ -62,9 +75,11 @@ impl RenderRequest {
     }
 }
 
+#[derive(Serialize, Deserialize)]
 pub struct RenderedImage {
     pub request: RenderRequest,
     /// RGBA, непрозоре. Порожнє, якщо сторінку не вдалося відрендерити.
+    #[serde(with = "serde_bytes")]
     pub rgba: Vec<u8>,
 }
 
@@ -72,7 +87,7 @@ pub struct RenderedImage {
 pub type TextPos = (usize, usize);
 
 /// Звідки взяти текст.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Source {
     /// Текстовий шар; ділянки з битими шрифтами повертаються зображеннями.
     Range { from: TextPos, to: TextPos },
@@ -81,8 +96,10 @@ pub enum Source {
 }
 
 /// Фрагмент сторінки для OCR, непрозорий RGBA.
+#[derive(Serialize, Deserialize)]
 pub struct Snapshot {
     pub size: [u32; 2],
+    #[serde(with = "serde_bytes")]
     pub rgba: Vec<u8>,
     pub dpi: u32,
     /// Надійний текстовий шар обведеної ділянки в пікселях знімка. Порожньо для сканів.
@@ -90,7 +107,7 @@ pub struct Snapshot {
 }
 
 /// Як обробити текст перед копіюванням.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Mode {
     /// Розкреслену таблицю скопіювати таблицею, решту - текстом.
     Auto,
@@ -101,11 +118,13 @@ pub enum Mode {
     Ai,
 }
 
+#[derive(Serialize, Deserialize)]
 pub enum Part {
     Text(String),
     Image(Snapshot),
 }
 
+#[derive(Serialize, Deserialize)]
 pub struct Extracted {
     pub token: u64,
     pub mode: Mode,
@@ -115,7 +134,7 @@ pub struct Extracted {
 }
 
 /// Скан, текст якого треба розпізнати.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScanPage {
     /// Відбиток вмісту: однаковий, доки не зміниться те, що на сторінці видно. Поворот на нього не впливає.
     pub key: [u8; 32],
@@ -139,7 +158,7 @@ const OCR_MAX_SIDE: f32 = 5000.0;
 const OCR_PADDING: f32 = 6.0;
 const MAX_IMAGES: usize = 20;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum OpenError {
     /// Потрібен пароль; `wrong` - попередній не підійшов.
     Password { wrong: bool },
@@ -148,10 +167,11 @@ pub enum OpenError {
     Failed(String),
 }
 
+#[derive(Serialize, Deserialize)]
 pub enum EngineEvent {
     Opened { id: DocId, info: DocInfo },
     /// У документі є активний вміст. `file` - сам файл для антивіруса, порожній, якщо завеликий.
-    Suspicious { id: DocId, findings: Findings, file: Vec<u8> },
+    Suspicious { id: DocId, findings: Findings, #[serde(with = "serde_bytes")] file: Vec<u8> },
     OpenFailed { id: DocId, error: OpenError },
     /// Документ закрито, дескриптор файлу вже звільнено.
     Closed { id: DocId },
@@ -174,7 +194,7 @@ pub enum EngineEvent {
     Shrunk { token: u64, outcome: shrink::Outcome },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DocInfo {
     pub sizes: Arc<[PageSize]>,
     pub file_size: u64,
@@ -190,22 +210,8 @@ pub struct Input {
     pub temporary: bool,
 }
 
-/// Викликається в потоці рушія.
-type Exported = Box<dyn FnOnce(Result<(), String>) + Send>;
-
-enum Command {
-    Open { id: DocId, input: Input, password: Option<String> },
-    Attach { id: DocId, token: u64, files: Vec<Result<Input, String>> },
-    Save { id: DocId, pages: Pages, target: PathBuf, copy: bool, stamping: Option<Stamping> },
-    Export { id: DocId, pages: Pages, target: PathBuf, badge: Option<Badge>, done: Exported },
-    Stamp(StampRequest),
-    Close { id: DocId },
-    Text { id: DocId, page: Page },
-    Shrink { id: DocId, token: u64, request: shrink::Request },
-    Draw { drawing: Drawing, reply: Sender<bool> },
-    Stop,
-    Extract(Job),
-}
+/// Завдання разом із номером, під яким його знає застосунок.
+type Numbered<T> = (u64, T);
 
 struct Job {
     doc: DocId,
@@ -231,145 +237,131 @@ struct Lookup {
 
 #[derive(Default)]
 struct Queue {
-    commands: VecDeque<Command>,
+    orders: VecDeque<Numbered<Order>>,
     /// Пошук чергується з рендером, щоб сторінки гортались і під час розпізнавання.
-    lookups: VecDeque<Lookup>,
+    lookups: VecDeque<Numbered<Lookup>>,
     wanted: VecDeque<RenderRequest>,
-    /// Рендериться просто зараз; UI ще не знає про результат і може попросити його знову.
-    rendering: Option<RenderRequest>,
+    /// Рендериться просто зараз або вже надіслане: застосунок ще не знає про результат і може попросити його знову.
+    /// Число - котре це зображення від запуску застосунку.
+    sent: VecDeque<Numbered<RenderRequest>>,
+    rendered: u64,
 }
 
 type Shared = Arc<(Mutex<Queue>, Condvar)>;
 
-pub struct Engine {
-    shared: Shared,
-    thread: JoinHandle<()>,
-}
-
-impl Engine {
-    /// `on_event` викликається в потоці рушія.
-    pub fn start(dll: PathBuf, on_event: impl Fn(EngineEvent) + Send + 'static) -> Self {
-        let shared = Shared::default();
-        let queue = shared.clone();
-        let thread = thread::Builder::new()
-            .name("pdf-engine".into())
-            .spawn(move || run(&dll, &queue, on_event))
-            .expect("не вдалося створити потік рушія PDF");
-        Self { shared, thread }
-    }
-
-    /// Закриває всі документи й вивантажує PDFium. Без цього другий рушій у процесі запускати не можна.
-    pub fn stop(self) {
-        self.push(Command::Stop);
-        let _ = self.thread.join();
-    }
-
-    fn push(&self, command: Command) {
-        self.shared.0.lock().unwrap().commands.push_back(command);
-        self.shared.1.notify_one();
-    }
-
-    pub fn open(&self, id: DocId, input: Input, password: Option<String>) {
-        self.push(Command::Open { id, input, password });
-    }
-
-    /// Додає файли як джерела сторінок; відповідь - `EngineEvent::Attached` із тим самим `token`.
-    pub fn attach(&self, id: DocId, token: u64, files: Vec<Result<Input, String>>) {
-        self.push(Command::Attach { id, token, files });
-    }
-
-    /// Записує `pages` у `target`. `copy` - окремий файл, документ лишається при своєму.
-    pub fn save(&self, id: DocId, pages: Pages, target: PathBuf, copy: bool, stamping: Option<Stamping>) {
-        self.push(Command::Save { id, pages, target, copy, stamping });
-    }
-
-    /// Записує сторінки в новий файл; документ лишається при своєму і вважається не збереженим.
-    pub fn export(
-        &self,
-        id: DocId,
-        pages: Pages,
-        target: PathBuf,
-        badge: Option<Badge>,
-        done: impl FnOnce(Result<(), String>) + Send + 'static,
-    ) {
-        self.push(Command::Export { id, pages, target, badge, done: Box::new(done) });
-    }
-
-    /// Підготовка штампів; відповідь - `EngineEvent::Stamp`.
-    pub fn stamp(&self, request: StampRequest) {
-        self.push(Command::Stamp(request));
-    }
-
-    pub fn close(&self, id: DocId) {
-        self.push(Command::Close { id });
-    }
-
-    /// Текстовий шар сторінки; відповідь - `EngineEvent::Text`.
-    pub fn load_text(&self, id: DocId, page: Page) {
-        self.push(Command::Text { id, page });
-    }
-
-    /// Сторінка для пошуку: відповідь - `EngineEvent::Searchable`, а з `picture` - `EngineEvent::Pictured`.
-    pub fn look_up(&self, doc: DocId, page: Page, token: u64, picture: Option<ScanPage>) {
-        self.shared.0.lock().unwrap().lookups.push_back(Lookup { doc, page, token, picture });
-        self.shared.1.notify_one();
-    }
-
-    /// Відповідь - `EngineEvent::Extracted` із тим самим `token`.
-    pub fn extract(&self, doc: DocId, pages: Pages, source: Source, token: u64, mode: Mode) {
-        let out = Extracted { token, mode, parts: Vec::new(), skipped: 0 };
-        self.push(Command::Extract(Job { doc, pages, source, out }));
-    }
-
-    /// Стискає сторінки в новий файл; хід - `EngineEvent::Shrinking`, кінець - `EngineEvent::Shrunk`.
-    pub fn shrink(&self, id: DocId, token: u64, request: shrink::Request) {
-        self.push(Command::Shrink { id, token, request });
-    }
-
-    /// Малює сторінку на принтері й чекає, доки це буде зроблено.
-    pub fn draw(&self, drawing: Drawing) -> bool {
-        let (reply, done) = channel();
-        self.push(Command::Draw { drawing, reply });
-        done.recv().unwrap_or(false)
-    }
-
-    /// Замінює чергу рендеру; перший елемент має найвищий пріоритет.
-    pub fn set_wanted(&self, wanted: Vec<RenderRequest>) {
-        let mut queue = self.shared.0.lock().unwrap();
-        queue.wanted = wanted.into_iter().filter(|r| queue.rendering.as_ref() != Some(r)).collect();
-        if !queue.wanted.is_empty() {
-            self.shared.1.notify_one();
-        }
-    }
-}
-
 enum Task {
-    Command(Command),
+    Order(u64, Order),
     Render(RenderRequest),
-    Extract(Job),
-    Shrink(Box<Shrink>),
-    LookUp(Lookup),
+    Extract(Numbered<Job>),
+    Shrink(Numbered<Box<Shrink>>),
+    LookUp(Numbered<Lookup>),
     Check(Check),
 }
 
-fn run(dll: &Path, shared: &Shared, on_event: impl Fn(EngineEvent)) {
-    let pdfium = Pdfium::load(dll);
+/// Тіло процесу рушія. Канали йому лишив застосунок.
+pub fn work() {
+    let pipes = std::env::var(sandbox::PIPES).unwrap_or_default();
+    let Some((input, output)) = pipes.split_once(',').and_then(|(a, b)| Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?))) else {
+        return;
+    };
+    // SAFETY: дескриптори успадковано саме для цього, і більше їх ніхто не бере.
+    let [input, output] = [input, output].map(|h| unsafe { File::from_raw_handle(h as RawHandle) });
+    // Глибоко вкладені документи потребують більшого стека, ніж має головний потік.
+    const STACK: usize = 8 << 20;
+    let engine = thread::Builder::new().stack_size(STACK).spawn(move || serve(input, output));
+    if engine.is_ok_and(|t| t.join().is_err()) {
+        std::process::exit(101);
+    }
+}
+
+/// Виконує завдання з `input`, доки застосунок не закриє канал.
+fn serve(mut input: impl Read + Send + 'static, output: impl Write + Send + 'static) {
+    let Ok((_, Order::Start { dll, stamps, owner, rendered })) = wire::read::<Numbered<Order>>(&mut input) else { return };
+    let _ = files::OWNER.set(owner);
+    let out: Arc<Mutex<Box<dyn Write + Send>>> = Arc::new(Mutex::new(Box::new(output)));
+    let shared = Shared::default();
+    shared.0.lock().unwrap().rendered = rendered;
+    let (answer, answers) = channel();
+    files::connect(Broker { out: out.clone(), answers });
+
+    let queue = shared.clone();
+    thread::spawn(move || {
+        let mut cancels: HashMap<u64, Arc<AtomicBool>> = HashMap::new();
+        loop {
+            let (seq, order) = wire::read::<Numbered<Order>>(&mut input).unwrap_or((0, Order::Stop));
+            let stop = matches!(order, Order::Stop);
+            {
+                let mut queue = queue.0.lock().unwrap();
+                match order {
+                    Order::Answer(a) => {
+                        let _ = answer.send(a);
+                        continue;
+                    }
+                    Order::Cancel { token } => {
+                        cancels.remove(&token).into_iter().for_each(|c| c.store(true, Ordering::Relaxed));
+                        continue;
+                    }
+                    Order::Wanted { seen, wanted } => {
+                        queue.sent.retain(|(n, _)| *n > seen);
+                        queue.wanted = wanted.into_iter().filter(|r| !queue.sent.iter().any(|(_, s)| s == r)).collect();
+                    }
+                    Order::LookUp { id: doc, page, token, picture } => {
+                        queue.lookups.push_back((seq, Lookup { doc, page, token, picture }));
+                    }
+                    Order::Shrink { id, token, mut request } => {
+                        request.cancel = Arc::default();
+                        cancels.retain(|_, c| Arc::strong_count(c) > 1);
+                        cancels.insert(token, request.cancel.clone());
+                        queue.orders.push_back((seq, Order::Shrink { id, token, request }));
+                    }
+                    order => queue.orders.push_back((seq, order)),
+                }
+            }
+            queue.1.notify_one();
+            if stop {
+                return;
+            }
+        }
+    });
+    run(Pdfium::load(&dll), Stamps::new(stamps), &shared, &out);
+}
+
+type Out = Arc<Mutex<Box<dyn Write + Send>>>;
+
+fn send(out: &Out, report: &Report) {
+    // Завелика відповідь - така сама відмова, як і збій: застосунок запустить рушій знову.
+    let frame = wire::frame(report).unwrap_or_else(|e| panic!("{e}"));
+    // Якщо застосунку вже немає, канал завдань теж закриється.
+    let _ = out.lock().unwrap().write_all(&frame);
+}
+
+fn clean(mut from: File, mut to: File) -> Result<(), String> {
+    let mut pdf = Vec::new();
+    from.read_to_end(&mut pdf).map_err(|e| format!("Не вдалося прочитати тимчасовий файл: {e}"))?;
+    let copy = std::panic::catch_unwind(|| threats::clean(&pdf))
+        .unwrap_or_else(|_| Err("Не вдалося створити безпечну копію: файл пошкоджено.".into()))?;
+    to.write_all(&copy).and_then(|()| to.sync_all()).map_err(|e| format!("Не вдалося записати файл: {e}"))
+}
+
+fn run(pdfium: Result<Pdfium, String>, mut stamps: Stamps, shared: &Shared, out: &Out) {
+    let report = |r: Report| send(out, &r);
+    let on_event = |e: EngineEvent| send(out, &Report::Event(e));
     let mut docs: HashMap<DocId, SourceSet> = HashMap::new();
     // Нове копіювання замінює незакінчене старе.
-    let mut job: Option<Job> = None;
+    let mut job: Option<Numbered<Job>> = None;
     let mut job_turn = true;
-    let mut shrinks: VecDeque<Box<Shrink>> = VecDeque::new();
+    let mut shrinks: VecDeque<Numbered<Box<Shrink>>> = VecDeque::new();
     let mut shrink_turn = true;
     let mut lookup_turn = true;
-    let mut stamps = Stamps::new(crate::stamps::dir());
     let mut checks: VecDeque<Check> = VecDeque::new();
+    report(Report::Ready(pdfium.as_ref().map(|_| ()).map_err(Clone::clone)));
 
     loop {
         let task = {
             let mut queue = shared.0.lock().unwrap();
             loop {
-                if let Some(c) = queue.commands.pop_front() {
-                    break Task::Command(c);
+                if let Some((seq, order)) = queue.orders.pop_front() {
+                    break Task::Order(seq, order);
                 }
                 if (job_turn || queue.wanted.is_empty())
                     && let Some(j) = job.take()
@@ -393,7 +385,9 @@ fn run(dll: &Path, shared: &Shared, on_event: impl Fn(EngineEvent)) {
                 }
                 lookup_turn = true;
                 if let Some(r) = queue.wanted.pop_front() {
-                    queue.rendering = Some(r.clone());
+                    queue.rendered += 1;
+                    let number = queue.rendered;
+                    queue.sent.push_back((number, r.clone()));
                     break Task::Render(r);
                 }
                 if let Some(c) = checks.pop_front() {
@@ -403,116 +397,151 @@ fn run(dll: &Path, shared: &Shared, on_event: impl Fn(EngineEvent)) {
             }
         };
 
+        report(Report::Doing(match &task {
+            Task::Order(seq, _) | Task::Extract((seq, _)) | Task::Shrink((seq, _)) | Task::LookUp((seq, _)) => Doing::Order(*seq),
+            Task::Render(request) => Doing::Render(request.clone()),
+            Task::Check(check) => Doing::Check(check.doc.clone()),
+        }));
         match task {
-            Task::Command(Command::Open { id, input, password }) => {
-                let result = match &pdfium {
-                    Ok(api) => SourceSet::open(api, input, password),
-                    Err(e) => Err(OpenError::Failed(format!("Не вдалося завантажити pdfium.dll. {e}"))),
-                };
-                on_event(match result {
-                    Ok(doc) => {
-                        let info = doc.info();
-                        docs.insert(id.clone(), doc);
-                        checks.push_back(Check { doc: id.clone(), at: 0, scanner: Scanner::default() });
-                        EngineEvent::Opened { id, info }
-                    }
-                    Err(error) => EngineEvent::OpenFailed { id, error },
-                });
-            }
-            Task::Command(Command::Attach { id, token, files }) => {
-                if let (Some(doc), Ok(api)) = (docs.get_mut(&id), &pdfium) {
-                    let (sources, errors) = doc.attach(api, files);
-                    on_event(EngineEvent::Attached { id, token, sources, errors });
-                }
-            }
-            Task::Command(Command::Stamp(request)) => {
-                if let Ok(api) = &pdfium
-                    && let Some(reply) = stamps.answer(api, &mut docs, request)
-                {
-                    on_event(EngineEvent::Stamp(reply));
-                }
-            }
-            Task::Command(Command::Save { id, pages, target, copy, stamping }) => {
-                if let (Some(doc), Ok(api)) = (docs.get_mut(&id), &pdfium) {
-                    let stamp = stamping.as_ref().map(|s| (s, &mut stamps));
-                    on_event(match doc.save(api, &pages, &target, copy, stamp) {
-                        Ok(()) => {
-                            let info = (!copy).then(|| doc.info());
-                            // Документ тепер живе в іншому файлі: недочитану перевірку починаємо спочатку.
-                            if let Some(check) = checks.iter_mut().find(|c| c.doc == id).filter(|_| !copy) {
-                                *check = Check { doc: id.clone(), at: 0, scanner: Scanner::default() };
+            Task::Order(seq, order) => {
+                match order {
+                    Order::Open { id, path, password, main, extra, check } => {
+                        let result = match &pdfium {
+                            Ok(api) => main.map_err(OpenError::Failed).and_then(|file| {
+                                let mut doc = SourceSet::new(api, file.take(), path, password)?;
+                                doc.attach(api, extra);
+                                Ok(doc)
+                            }),
+                            Err(e) => Err(OpenError::Failed(format!("Не вдалося завантажити pdfium.dll. {e}"))),
+                        };
+                        on_event(match result {
+                            Ok(doc) => {
+                                let info = doc.info();
+                                docs.insert(id.clone(), doc);
+                                if check {
+                                    checks.push_back(Check { doc: id.clone(), at: 0, scanner: Scanner::default() });
+                                }
+                                EngineEvent::Opened { id, info }
                             }
-                            EngineEvent::Saved { id, path: target, info, stamped: stamping.map(|s| s.number) }
+                            Err(error) => EngineEvent::OpenFailed { id, error },
+                        });
+                    }
+                    Order::Attach { id, token, files } => {
+                        if let (Some(doc), Ok(api)) = (docs.get_mut(&id), &pdfium) {
+                            let (sources, errors) = doc.attach(api, files);
+                            on_event(EngineEvent::Attached { id, token, sources, errors });
                         }
-                        Err(error) => EngineEvent::SaveFailed { id, error },
-                    });
+                    }
+                    Order::Stamp(request) => {
+                        if let Ok(api) = &pdfium
+                            && let Some(reply) = stamps.answer(api, &mut docs, request)
+                        {
+                            on_event(EngineEvent::Stamp(reply));
+                        }
+                    }
+                    Order::Save { id, pages, target, copy, stamping } => {
+                        if let (Some(doc), Ok(api)) = (docs.get_mut(&id), &pdfium) {
+                            let stamp = stamping.as_ref().map(|s| (s, &mut stamps));
+                            on_event(match doc.save(api, &pages, &target, copy, stamp) {
+                                Ok(()) => {
+                                    let info = (!copy).then(|| doc.info());
+                                    // Документ тепер живе в іншому файлі: недочитану перевірку починаємо спочатку.
+                                    if let Some(check) = checks.iter_mut().find(|c| c.doc == id).filter(|_| !copy) {
+                                        *check = Check { doc: id.clone(), at: 0, scanner: Scanner::default() };
+                                    }
+                                    EngineEvent::Saved { id, path: target, info, stamped: stamping.map(|s| s.number) }
+                                }
+                                Err(error) => EngineEvent::SaveFailed { id, error },
+                            });
+                        }
+                    }
+                    Order::Export { id, pages, target, badge } => {
+                        let result = match (docs.get_mut(&id), &pdfium) {
+                            (Some(doc), Ok(api)) => doc.export(api, &pages, &target, badge.as_ref()),
+                            _ => Err("Документ закрито.".into()),
+                        };
+                        report(Report::Exported(seq, result));
+                    }
+                    Order::Clean { from, to } => {
+                        // Розбір великого файлу не має зупиняти перегляд.
+                        let (from, to, out) = (from.take(), to.take(), out.clone());
+                        thread::spawn(move || send(&out, &Report::Cleaned(seq, clean(from, to))));
+                        continue;
+                    }
+                    Order::Close { id } => {
+                        if let (Some(doc), Ok(api)) = (docs.remove(&id), &pdfium) {
+                            doc.close(api);
+                        }
+                        on_event(EngineEvent::Closed { id });
+                    }
+                    Order::Text { id, page } => {
+                        if let (Some(doc), Ok(api)) = (docs.get_mut(&id).and_then(|d| d.source(page)), &pdfium) {
+                            let text = Arc::new(doc.text(api, page));
+                            on_event(EngineEvent::Text { id, page, text });
+                        }
+                    }
+                    Order::Draw(drawing) => {
+                        let doc = docs.get_mut(&drawing.doc).and_then(|d| d.source(drawing.page));
+                        let print = doc.zip(pdfium.as_ref().ok()).and_then(|(doc, api)| doc.draw(api, &drawing));
+                        report(Report::Drawn(seq, print));
+                    }
+                    Order::Shrink { id, token, request } => {
+                        shrinks.push_back((seq, Box::new(Shrink::new(id, token, request))));
+                        continue;
+                    }
+                    Order::Extract { id: doc, pages, source, token, mode } => {
+                        let out = Extracted { token, mode, parts: Vec::new(), skipped: 0 };
+                        if let Some((old, _)) = job.replace((seq, Job { doc, pages, source, out })) {
+                            report(Report::Done(old));
+                        }
+                        job_turn = true;
+                        continue;
+                    }
+                    Order::Refuse(text) => report(Report::Refused(seq, text)),
+                    Order::Stop => {
+                        if let Ok(api) = &pdfium {
+                            docs.into_values().for_each(|d| d.close(api));
+                            // SAFETY: усі документи закрито, інших викликів уже не буде.
+                            unsafe { (api.FPDF_DestroyLibrary)() };
+                        }
+                        return;
+                    }
+                    // Ці розбирає потік, що читає завдання.
+                    Order::Start { .. } | Order::Wanted { .. } | Order::Cancel { .. } | Order::Answer(_) | Order::LookUp { .. } => {}
                 }
+                report(Report::Done(seq));
             }
-            Task::Command(Command::Export { id, pages, target, badge, done }) => done(match (docs.get_mut(&id), &pdfium) {
-                (Some(doc), Ok(api)) => doc.export(api, &pages, &target, badge.as_ref()),
-                _ => Err("Документ закрито.".into()),
-            }),
-            Task::Command(Command::Close { id }) => {
-                if let (Some(doc), Ok(api)) = (docs.remove(&id), &pdfium) {
-                    doc.close(api);
-                }
-                on_event(EngineEvent::Closed { id });
-            }
-            Task::Command(Command::Text { id, page }) => {
-                if let (Some(doc), Ok(api)) = (docs.get_mut(&id).and_then(|d| d.source(page)), &pdfium) {
-                    let text = Arc::new(doc.text(api, page));
-                    on_event(EngineEvent::Text { id, page, text });
-                }
-            }
-            Task::Command(Command::Draw { drawing, reply }) => {
-                let done = match (docs.get_mut(&drawing.doc).and_then(|d| d.source(drawing.page)), &pdfium) {
-                    (Some(doc), Ok(api)) => doc.draw(api, &drawing),
-                    _ => false,
-                };
-                let _ = reply.send(done);
-            }
-            Task::Command(Command::Stop) => {
-                if let Ok(api) = &pdfium {
-                    docs.into_values().for_each(|d| d.close(api));
-                    // SAFETY: усі документи закрито, інших викликів уже не буде.
-                    unsafe { (api.FPDF_DestroyLibrary)() };
-                }
-                return;
-            }
-            Task::Command(Command::Shrink { id, token, request }) => {
-                shrinks.push_back(Box::new(Shrink::new(id, token, request)));
-            }
-            Task::Shrink(mut current) => {
+            Task::Shrink((seq, mut current)) => {
                 let token = current.token;
-                let report = |progress| on_event(EngineEvent::Shrinking { token, progress });
+                let progressed = |progress| on_event(EngineEvent::Shrinking { token, progress });
                 let step = match (docs.get_mut(&current.doc), &pdfium) {
-                    (Some(doc), Ok(api)) => current.step(api, doc, &report),
+                    (Some(doc), Ok(api)) => current.step(api, doc, &progressed),
                     _ => Step::Finished(shrink::Outcome::Cancelled),
                 };
-                on_event(match step {
+                match step {
                     Step::Continue(progress) => {
-                        shrinks.push_front(current);
-                        EngineEvent::Shrinking { token, progress }
+                        shrinks.push_front((seq, current));
+                        progressed(progress);
                     }
-                    Step::Finished(outcome) => EngineEvent::Shrunk { token, outcome },
-                });
+                    Step::Finished(outcome) => {
+                        on_event(EngineEvent::Shrunk { token, outcome });
+                        report(Report::Done(seq));
+                    }
+                }
             }
-            Task::Command(Command::Extract(new)) => {
-                job = Some(new);
-                job_turn = true;
-            }
-            Task::Extract(mut current) => {
+            Task::Extract((seq, mut current)) => {
                 let finished = match (docs.get_mut(&current.doc), &pdfium) {
                     (Some(doc), Ok(api)) => doc.extract_step(api, &mut current),
                     _ => true,
                 };
                 if finished {
                     on_event(EngineEvent::Extracted(current.out));
+                    report(Report::Done(seq));
                 } else {
-                    job = Some(current);
+                    job = Some((seq, current));
                 }
             }
-            Task::LookUp(Lookup { doc: id, page, token, picture }) => {
+            Task::LookUp((seq, Lookup { doc: id, page, token, picture })) => {
                 // Відповідь потрібна завжди: пошук рахує сторінки, на які чекає.
                 let mut doc = docs.get_mut(&id).and_then(|d| d.source(page)).zip(pdfium.as_ref().ok());
                 on_event(if let Some(scan) = picture {
@@ -524,6 +553,7 @@ fn run(dll: &Path, shared: &Shared, on_event: impl Fn(EngineEvent)) {
                     let scan = doc.and_then(|(d, api)| d.needs_ocr(api, page, &text).then(|| d.scan_page(api, page, &text)));
                     EngineEvent::Searchable { id, page, token, text: Arc::new(text), scan }
                 });
+                report(Report::Done(seq));
             }
             Task::Check(mut check) => {
                 // Документ могли вже закрити.
@@ -541,15 +571,15 @@ fn run(dll: &Path, shared: &Shared, on_event: impl Fn(EngineEvent)) {
                             file.clear();
                         }
                     }
-                    on_event(EngineEvent::Suspicious { id: check.doc, findings, file });
+                    on_event(EngineEvent::Suspicious { id: check.doc.clone(), findings, file });
                 }
+                report(Report::Checked(check.doc));
             }
             Task::Render(request) => {
-                if let (Some(doc), Ok(api)) = (docs.get_mut(&request.doc).and_then(|d| d.source(request.page)), &pdfium) {
-                    let rgba = doc.render(api, &request).unwrap_or_default();
-                    on_event(EngineEvent::Rendered(RenderedImage { request, rgba }));
-                }
-                shared.0.lock().unwrap().rendering = None;
+                // Відповідь потрібна завжди: за нею рахується, які зображення застосунок уже має.
+                let doc = docs.get_mut(&request.doc).and_then(|d| d.source(request.page)).zip(pdfium.as_ref().ok());
+                let rgba = doc.and_then(|(doc, api)| doc.render(api, &request)).unwrap_or_default();
+                on_event(EngineEvent::Rendered(RenderedImage { request, rgba }));
             }
         }
     }
@@ -628,7 +658,6 @@ struct SourceSet {
     path: Option<PathBuf>,
     password: Option<String>,
     sources: HashMap<u32, OpenDocument>,
-    next: u32,
     signed: bool,
 }
 
@@ -647,32 +676,6 @@ struct OpenDocument {
 
 const LOADED_PAGES: usize = 6;
 const A4: PageSize = [595.2, 841.92];
-
-/// Поки документ відкрито, інші програми можуть його читати, але не змінювати.
-/// Якщо файл уже хтось відкрив на запис, послаблюємо вимогу, щоб усе одно показати його.
-fn open_shared(path: &Path) -> std::io::Result<File> {
-    const FILE_SHARE_READ: u32 = 1;
-    const ERROR_SHARING_VIOLATION: i32 = 32;
-    match OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(path) {
-        Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => File::open(path),
-        other => other,
-    }
-}
-
-/// Доданий файл лишається відкритим до збереження, тож не заважаємо його видалити чи перейменувати.
-fn open_attached(path: &Path) -> std::io::Result<File> {
-    const READ_AND_DELETE: u32 = 1 | 4;
-    OpenOptions::new().read(true).share_mode(READ_AND_DELETE).open(path)
-}
-
-fn open_input(input: &Input, own: bool) -> Result<File, OpenError> {
-    let file = if own && !input.temporary { open_shared(&input.path) } else { open_attached(&input.path) };
-    if input.temporary {
-        // Дескриптор лишається дійсним, а файл зникне навіть після аварійного завершення.
-        let _ = std::fs::remove_file(&input.path);
-    }
-    file.map_err(read_failed)
-}
 
 fn read_failed(e: std::io::Error) -> OpenError {
     OpenError::Failed(format!("Не вдалося прочитати файл: {e}"))
@@ -705,12 +708,16 @@ unsafe fn hash_object(api: &Pdfium, object: ffi::PageObject, hash: &mut Sha256, 
 }
 
 impl SourceSet {
-    fn open(api: &Pdfium, input: Input, password: Option<String>) -> Result<Self, OpenError> {
-        let main = OpenDocument::open(api, open_input(&input, true)?, password.as_deref())?;
+    fn new(api: &Pdfium, file: File, path: Option<PathBuf>, password: Option<String>) -> Result<Self, OpenError> {
+        let main = OpenDocument::open(api, file, password.as_deref())?;
         // SAFETY: документ щойно відкрито.
         let signed = unsafe { (api.FPDF_GetSignatureCount)(main.handle) } > 0;
-        let path = (!input.temporary).then_some(input.path);
-        Ok(Self { path, password, sources: HashMap::from([(0, main)]), next: 1, signed })
+        Ok(Self { path, password, sources: HashMap::from([(0, main)]), signed })
+    }
+
+    /// Відкриває файл, у якому документ і житиме.
+    fn open(api: &Pdfium, path: PathBuf, password: Option<String>) -> Result<Self, OpenError> {
+        Self::new(api, open_shared(&path).map_err(read_failed)?, Some(path), password)
     }
 
     fn info(&self) -> DocInfo {
@@ -726,27 +733,34 @@ impl SourceSet {
         self.sources.get_mut(&page.source).filter(|d| (page.index as usize) < d.sizes.len())
     }
 
-    fn attach(&mut self, api: &Pdfium, files: Vec<Result<Input, String>>) -> (Vec<(u32, Arc<[PageSize]>)>, Vec<String>) {
+    fn attach(&mut self, api: &Pdfium, files: Vec<wire::Extra>) -> (Vec<(u32, Arc<[PageSize]>)>, Vec<String>) {
         let (mut added, mut errors) = (Vec::new(), Vec::new());
-        for file in files {
-            let opened = file.and_then(|input| {
-                let name = input.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                open_input(&input, false).and_then(|f| OpenDocument::open(api, f, None)).map_err(|e| match e {
-                    OpenError::Password { .. } => format!("{name}: файл захищено паролем."),
-                    OpenError::Unsupported(_) => format!("{name}: файл не схожий на PDF."),
-                    OpenError::Failed(e) => format!("{name}: {e}"),
+        for (number, name, file) in files {
+            let opened = file.and_then(|file| {
+                OpenDocument::open(api, file.take(), None).map_err(|e| match e {
+                    OpenError::Password { .. } => "файл захищено паролем.".into(),
+                    OpenError::Unsupported(_) => "файл не схожий на PDF.".into(),
+                    OpenError::Failed(e) => e,
                 })
             });
             match opened {
                 Ok(doc) => {
-                    added.push((self.next, doc.sizes.clone()));
-                    self.sources.insert(self.next, doc);
-                    self.next += 1;
+                    added.push((number, doc.sizes.clone()));
+                    self.sources.insert(number, doc);
                 }
-                Err(e) => errors.push(e),
+                Err(e) if name.is_empty() => errors.push(e),
+                Err(e) => errors.push(format!("{name}: {e}")),
             }
         }
         (added, errors)
+    }
+
+    #[cfg(test)]
+    fn attach_file(&mut self, api: &Pdfium, number: u32, path: &std::path::Path) -> Option<(u32, Arc<[PageSize]>)> {
+        let doc = OpenDocument::open(api, open_attached(path).ok()?, None).ok()?;
+        let sizes = doc.sizes.clone();
+        self.sources.insert(number, doc);
+        Some((number, sizes))
     }
 
     /// Обробляє одну сторінку завдання. `true` - завдання виконано.
@@ -1119,6 +1133,13 @@ pub static PDFIUM_TESTS: Mutex<()> = Mutex::new(());
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
+
+    /// Не перевірка: так `sandbox` запускає процес рушія, коли застосунок - це самі тести.
+    #[test]
+    fn worker() {
+        work();
+    }
 
     /// Зашифрований (AES-256) документ: поле форми на 1-й сторінці, 2-га повернута на 90°.
     #[test]
@@ -1188,8 +1209,7 @@ mod tests {
         let _guard = PDFIUM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let api = Pdfium::load(&root.join("libs/pdfium.dll")).unwrap();
-        let input = Input { path: root.join("tests/fixtures/text_and_scan.pdf"), temporary: false };
-        let mut doc = SourceSet::open(&api, input, None).ok().unwrap();
+        let mut doc = SourceSet::open(&api, root.join("tests/fixtures/text_and_scan.pdf"), None).ok().unwrap();
         let pages = page_model::main_pages(3);
         let mut extract = |source| {
             let out = Extracted { token: 0, mode: Mode::Auto, parts: Vec::new(), skipped: 0 };

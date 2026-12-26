@@ -5,14 +5,15 @@
 use super::{
     DocId, OpenDocument, SourceSet,
     ffi::{self, Matrix, PageObject, Pdfium},
+    files,
     page_model::{Pages, main_pages},
     save::{self, Draft},
 };
 use crate::compressor::{self, Encoded, HIGH, LIMIT_LEVELS, Level, MEDIUM, PARTS_LEVEL, Picture, Pool, Raster, SMALL, Work};
+use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     ffi::{c_int, c_ulong},
-    fs,
     hash::{DefaultHasher, Hash, Hasher},
     os::windows::fs::FileExt,
     path::{Path, PathBuf},
@@ -24,7 +25,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Goal {
     /// Найкраща якість, за якої файл не більший за стільки байтів.
     Limit(u64),
@@ -35,17 +36,20 @@ pub enum Goal {
     Forecast,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Request {
     pub pages: Pages,
     pub goal: Goal,
     pub whiten: bool,
     /// Для `Forecast` не використовується.
     pub target: PathBuf,
+    /// Діє лише в застосунку: рушію про скасування повідомляють окремо.
+    #[serde(skip)]
     pub cancel: Arc<AtomicBool>,
 }
 
 /// Очікувані розміри в байтах.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 pub struct Forecast {
     pub high: u64,
     pub medium: u64,
@@ -56,7 +60,7 @@ pub struct Forecast {
     pub parts: u64,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 pub enum Outcome {
     Forecast(Forecast),
     /// Готові файли та їхні розміри. `oversized` - окремі сторінки, більші за ліміт самі по собі.
@@ -74,7 +78,7 @@ const SAMPLES: usize = 6;
 const SAMPLE_PAGES: usize = 40;
 
 /// Що саме зараз робиться.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Stage {
     /// Шукаємо зображення; лік у сторінках.
     Search,
@@ -84,7 +88,7 @@ pub enum Stage {
     Write,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Progress {
     pub stage: Stage,
     pub done: usize,
@@ -469,7 +473,7 @@ impl Shrink {
         if let Goal::Parts(limit) = self.request.goal {
             return self.split(api, doc, limit, report);
         }
-        let temporary = save::temporary(target);
+        let temporary = files::temporary(target);
         let all = 0..self.request.pages.len();
         let attempt = |level| self.write(api, doc, all.clone(), level, &temporary);
         let result = match self.request.goal {
@@ -504,7 +508,7 @@ impl Shrink {
             }
             Err(e) => Err(e),
         };
-        let _ = fs::remove_file(&temporary);
+        let _ = files::remove(&temporary);
         outcome
     }
 
@@ -519,14 +523,14 @@ impl Shrink {
         let mut weights = vec![(self.rest(doc) / count as u64).clamp(1000, 20_000); count];
         self.spots.iter().for_each(|s| weights[s.page] += self.sources[s.source].size(0));
         let name = free_name(&self.request.target);
-        let part = |n: usize| self.request.target.with_file_name(format!("{name}_Частина_{n}.pdf"));
+        let part = |n: usize| files::part(&self.request.target, &name, n);
         let mut files: Vec<(PathBuf, u64)> = Vec::new();
         let mut oversized = 0;
         let mut from = 0;
         let expected = (weights.iter().sum::<u64>() / limit.max(1) + 1) as usize;
         while from < count {
             if self.request.cancel.load(Ordering::Relaxed) {
-                files.iter().for_each(|(f, _)| drop(fs::remove_file(f)));
+                files.iter().for_each(|(f, _)| drop(files::remove(f)));
                 return Ok(Outcome::Cancelled);
             }
             report(self.progress(Stage::Write, files.len(), expected.max(files.len() + 1)));
@@ -534,7 +538,7 @@ impl Shrink {
             let fits = weights[from..].iter().take_while(|w| { sum += **w; sum <= limit }).count().max(1);
             let mut to = from + fits;
             let target = part(files.len() + 1);
-            let temporary = save::temporary(&target);
+            let temporary = files::temporary(&target);
             let written = loop {
                 let size = match self.write(api, doc, from..to, 0, &temporary) {
                     Ok(size) => size,
@@ -551,8 +555,8 @@ impl Shrink {
                 Ok(size) => files.push((target, size)),
                 Err(e) => {
                     // Неповний набір частин лише збив би з пантелику.
-                    let _ = fs::remove_file(&temporary);
-                    files.iter().for_each(|(f, _)| drop(fs::remove_file(f)));
+                    let _ = files::remove(&temporary);
+                    files.iter().for_each(|(f, _)| drop(files::remove(f)));
                     return Err(e);
                 }
             }
@@ -575,10 +579,10 @@ impl Shrink {
         let locked = matches!(draft, Draft::Copy(_));
         if !locked || pages.iter().any(|p| p.source != 0) {
             // Старі зображення PDFium викидає лише тоді, коли сторінку прочитано з файлу, а не додано в пам'яті.
-            let _ = fs::remove_file(path);
+            let _ = files::remove(path);
             doc.write_draft(api, draft, path, pages.len(), locked)?;
-            let file = super::open_attached(path).map_err(|e| e.to_string())?;
-            let _ = fs::remove_file(path);
+            let file = files::open_attached(path).map_err(|e| e.to_string())?;
+            let _ = files::remove(path);
             draft = OpenDocument::open_with(api, file, doc.password.as_deref().filter(|_| locked), false)
                 .map(Draft::Copy)
                 .map_err(|_| "Не вдалося скласти сторінки.")?;
@@ -598,9 +602,9 @@ impl Shrink {
             draft.close(api);
             return Err("Не вдалося замінити зображення.".into());
         }
-        let _ = fs::remove_file(path);
+        let _ = files::remove(path);
         doc.write_draft(api, draft, path, pages.len(), locked)?;
-        fs::metadata(path).map(|m| m.len()).map_err(|e| e.to_string())
+        files::stat(path).map(|(size, _)| size).map_err(|e| e.to_string())
     }
 }
 
@@ -609,7 +613,7 @@ fn free_name(target: &Path) -> String {
     let stem = target.file_stem().unwrap_or_default().to_string_lossy();
     (1..)
         .map(|n| if n == 1 { stem.to_string() } else { format!("{stem} ({n})") })
-        .find(|name| !target.with_file_name(format!("{name}_Частина_1.pdf")).exists())
+        .find(|name| files::stat(&files::part(target, name, 1)).is_err())
         .unwrap_or_default()
 }
 
@@ -958,7 +962,8 @@ impl OpenDocument {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pdf_engine::{Input, PDFIUM_TESTS, page_model::Page};
+    use std::fs;
+    use crate::pdf_engine::{PDFIUM_TESTS, page_model::Page};
 
     const PAGE: [usize; 2] = [300, 420];
     const DPI: usize = 200;
@@ -1043,7 +1048,7 @@ mod tests {
     }
 
     fn open(api: &Pdfium, path: &Path) -> SourceSet {
-        SourceSet::open(api, Input { path: path.into(), temporary: false }, None).ok().unwrap()
+        SourceSet::open(api, path.into(), None).ok().unwrap()
     }
 
     fn view(api: &Pdfium, doc: &mut SourceSet, page: usize) -> Raster {
@@ -1209,7 +1214,7 @@ mod tests {
         let contents: Vec<String> = (0..4).map(|i| format!("{FULL} /I{i} Do Q")).collect();
         let pages: Vec<_> = contents.iter().map(|c| (c.as_str(), "")).collect();
         let extra = dir.write("extra.pdf", document(&pages, &extra));
-        let (added, _) = doc.attach(&api, vec![Ok(Input { path: extra.clone(), temporary: false })]);
+        let added = [doc.attach_file(&api, 1, &extra).unwrap()];
         let mut pages = main_pages(3).to_vec();
         pages.extend((0..4).map(|index| Page { source: added[0].0, index, turn: 0 }));
         let pages: Pages = pages.into();

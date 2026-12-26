@@ -209,7 +209,7 @@ impl Popup {
         let title = self.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         thread::spawn(move || {
             let draw = |s: printing::Spot| {
-                engine.draw(Drawing { doc: doc.clone(), page: s.page, dc: s.dc, dpi: s.dpi, rect: s.rect })
+                engine.draw(Drawing { doc: doc.clone(), page: s.page, dc: s.dc, dpi: s.dpi, rect: s.rect, picture: false })
             };
             let result = printing::run(&title, &sheets, &options, &AtomicBool::new(false), draw, |_, _| {});
             // Посилання на рушій має зникнути раніше, ніж вікно закриється.

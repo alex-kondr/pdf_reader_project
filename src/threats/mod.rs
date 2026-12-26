@@ -15,7 +15,7 @@ pub use scan::Scanner;
 use std::{fs::File, io::Read, path::Path};
 
 /// Активний вміст документа.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Findings {
     /// JavaScript.
     pub script: bool,

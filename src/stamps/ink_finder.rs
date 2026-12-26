@@ -1,6 +1,7 @@
 //! Пошук вільного від тексту місця для штампа (2D Integral Image).
 
 use super::{Grid, Rect};
+use serde::{Deserialize, Serialize};
 
 /// Стільки темних точок під штампом - ще шум сканера.
 pub const TOLERANCE: i32 = 25;
@@ -11,11 +12,36 @@ pub const MAX_EMPTY: f32 = 9.0;
 const BORDER: usize = 8;
 
 /// Темні точки сторінки на її сітці, одна точка на одиницю.
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(try_from = "Dark", into = "Dark")]
 pub struct Ink {
     size: [usize; 2],
     dark: Vec<bool>,
     sums: Vec<i32>,
+}
+
+/// Те, що передає процес рушія; суми застосунок рахує сам.
+#[derive(Serialize, Deserialize)]
+struct Dark(u32, u32, Vec<bool>);
+
+impl From<Ink> for Dark {
+    fn from(ink: Ink) -> Self {
+        Self(ink.size[0] as u32, ink.size[1] as u32, ink.dark)
+    }
+}
+
+impl TryFrom<Dark> for Ink {
+    type Error = &'static str;
+
+    fn try_from(Dark(w, h, dark): Dark) -> Result<Self, Self::Error> {
+        let size = [w, h].map(|v| v as usize);
+        if size[0] > 4000 || size[1] > 4000 || size[0] * size[1] != dark.len() {
+            return Err("неправильний розмір сторінки");
+        }
+        let mut ink = Self { size, dark, sums: Vec::new() };
+        ink.sum();
+        Ok(ink)
+    }
 }
 
 /// Розмір рендера для `Ink::new`.

@@ -137,6 +137,9 @@ fn main() {
     if own.first().is_some_and(|a| a == scanner::wia::FLAG) {
         return scanner::wia::work(&own[1..]);
     }
+    if own.first().is_some_and(|a| a == pdf_engine::sandbox::FLAG) {
+        return pdf_engine::work();
+    }
     if let Some(code) = modules::command(&own) {
         std::process::exit(code);
     }

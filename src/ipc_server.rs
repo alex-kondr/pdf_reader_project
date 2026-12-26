@@ -22,7 +22,10 @@ use std::{
 };
 use windows::Win32::{
     Foundation::CloseHandle,
-    System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+    System::{
+        Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS},
+        Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+    },
 };
 
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -310,15 +313,8 @@ impl Node {
         if docs.is_empty() {
             return;
         }
-        // Дескриптори файлів гарантовано звільнені лише після завершення процесу.
-        let exited = unsafe {
-            OpenProcess(PROCESS_SYNCHRONIZE, false, pid).map_or(true, |process| {
-                let done = WaitForSingleObject(process, 10_000).0 == 0;
-                let _ = CloseHandle(process);
-                done
-            })
-        };
-        if !exited {
+        // Дескриптори файлів гарантовано звільнені лише після завершення процесу і його рушія PDF.
+        if !wait_exit(pid) || !children(pid).into_iter().all(wait_exit) {
             return;
         }
         for doc in docs {
@@ -397,3 +393,37 @@ pub fn request(pipe: &Pipe, command: &Value) -> Option<Value> {
         }
     }
 }
+/// Чекає на завершення процесу; зниклого раніше чекати нема чого.
+fn wait_exit(pid: u32) -> bool {
+    // SAFETY: дескриптор закривається тут же.
+    unsafe {
+        OpenProcess(PROCESS_SYNCHRONIZE, false, pid).map_or(true, |process| {
+            let done = WaitForSingleObject(process, 10_000).0 == 0;
+            let _ = CloseHandle(process);
+            done
+        })
+    }
+}
+
+/// Процеси цієї ж програми, запущені процесом `parent`. Після його аварії вони завершуються на мить пізніше.
+fn children(parent: u32) -> Vec<u32> {
+    let own = std::env::current_exe().unwrap_or_default();
+    let own = own.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+    let mut found = Vec::new();
+    // SAFETY: розмір структури вказано, знімок закривається тут же.
+    unsafe {
+        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return found };
+        let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut more = Process32FirstW(snapshot, &mut entry).is_ok();
+        while more {
+            let end = entry.szExeFile.iter().position(|c| *c == 0).unwrap_or(0);
+            if entry.th32ParentProcessID == parent && String::from_utf16_lossy(&entry.szExeFile[..end]).to_lowercase() == own {
+                found.push(entry.th32ProcessID);
+            }
+            more = Process32NextW(snapshot, &mut entry).is_ok();
+        }
+        let _ = CloseHandle(snapshot);
+    }
+    found
+}
+

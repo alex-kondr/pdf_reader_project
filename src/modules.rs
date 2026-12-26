@@ -214,7 +214,10 @@ pub fn command(args: &[OsString]) -> Option<i32> {
         (INSTALL_CONTEXT, Some(dir)) => context::install_files(dir),
         (REGISTER, _) => file_types::register(),
         // Реєстрацію іншої копії програми не чіпаємо.
-        (UNREGISTER, _) => if file_types::is_registered() { file_types::unregister() } else { Ok(()) },
+        (UNREGISTER, _) => {
+            crate::pdf_engine::sandbox::forget();
+            if file_types::is_registered() { file_types::unregister() } else { Ok(()) }
+        }
         _ => return None,
     };
     let log = config::user_dir().join("logs");

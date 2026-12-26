@@ -20,9 +20,11 @@ libloading = "0.8"
 lopdf = { version = "0.48", default-features = false, features = ["rayon"] }
 memchr = "2.8.4"
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dynamic", "std"] }
+postcard = { version = "1", default-features = false, features = ["use-std"] }
 raw-window-handle = "0.6"
 rfd = "0.18"
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
+serde_bytes = "0.11"
 serde_json = "1"
 sha2 = "0.11"
 subsetter = { version = "0.2.6", default-features = false }
@@ -40,12 +42,15 @@ windows = { version = "0.101", features = [
     "Win32_Security_Cryptography",
     "Win32_Security_Cryptography_Catalog",
     "Win32_Security_Cryptography_Sip",
+    "Win32_Security_Isolation",
     "Win32_Security_WinTrust",
     "Win32_Storage_FileSystem",
     "Win32_Storage_Xps",
     "Win32_System_Antimalware",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
+    "Win32_System_DataExchange",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_IO",
     "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",

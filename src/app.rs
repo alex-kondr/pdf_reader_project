@@ -16,7 +16,7 @@ use crate::{
     ocr_lasso::{Copied, Outcome},
     page_editor::{self, PageAction, Thumbs, ask},
     pdf_engine::{
-        DocId, DocInfo, Mode, OpenError, RenderRequest, Source,
+        DocId, DocInfo, Isolation, Mode, OpenError, RenderRequest, Source,
         page_model::{Page, PageModel, Pages},
         shrink::{self, Goal},
         sniffer::FileKind,
@@ -2457,6 +2457,17 @@ impl App {
             ui.separator();
             ui.label(look::bold("Захист від шкідливих файлів", 14.0));
             ui.label("Скрипти (JavaScript) і запуск програм із PDF, макроси Word: завжди вимкнено.");
+            match self.docs.isolation() {
+                Isolation::Starting => {}
+                Isolation::On => {
+                    let hint = "PDF читає окремий процес без прав: він не бачить ваших файлів, не має доступу до мережі й не може запускати програм.";
+                    ui.label("Ізоляція: увімкнено.").on_hover_text(hint);
+                }
+                Isolation::Off(reason) => {
+                    let text = "Ізоляція: недоступна на цьому комп'ютері. Не відкривайте файлів, яким не довіряєте.";
+                    ui.colored_label(ui.visuals().error_fg_color, text).on_hover_text(reason);
+                }
+            }
             ui.separator();
             ui.label(look::bold("Файли .pdf, .p7s і .asice у Windows", 14.0));
             if self.registered {

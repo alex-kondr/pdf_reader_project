@@ -563,7 +563,7 @@ mod tests {
                 copies: 1,
                 output: Some(output.clone()),
             };
-            let draw = |s: Spot| engine.draw(Drawing { doc: name.into(), page: s.page, dc: s.dc, dpi: s.dpi, rect: s.rect });
+            let draw = |s: Spot| engine.draw(Drawing { doc: name.into(), page: s.page, dc: s.dc, dpi: s.dpi, rect: s.rect, picture: false });
             let mut seen = Vec::new();
             run("Перевірка", &sheets, &options, &AtomicBool::new(false), draw, |done, all| seen.push((done, all))).unwrap();
             assert_eq!(seen.last(), Some(&(sheets.len(), sheets.len())));

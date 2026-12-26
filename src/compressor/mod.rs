@@ -22,7 +22,7 @@ use std::{
 };
 
 /// Один рівень якості.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Level {
     pub dpi: f32,
     pub quality: u8,

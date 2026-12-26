@@ -1,16 +1,16 @@
 //! Запис документа: складання сторінок, тимчасовий файл поруч і атомарна заміна.
 
 use super::{
-    Input, OpenDocument, OpenError, SourceSet,
+    OpenDocument, OpenError, SourceSet,
     ffi::{self, FileWrite, Pdfium},
-    open_shared,
+    files,
     page_model::{Page, main_pages},
     stamping::Stamps,
 };
 use crate::stamps::Stamping;
 use std::{
     ffi::{c_int, c_ulong, c_void},
-    fs::{self, File},
+    fs::File,
     io::{BufWriter, Write},
     os::windows::fs::FileExt,
     path::{Path, PathBuf},
@@ -74,7 +74,7 @@ impl SourceSet {
         if own && copy {
             return Err("Цей файл зараз відкрито. Оберіть іншу назву.".into());
         }
-        let temporary = temporary(target);
+        let temporary = files::temporary(target);
         let written = match stamps {
             // Проштампована копія зберігає все, що є в документі, а не лише сторінки.
             Some((stamping, stamps)) => self
@@ -89,7 +89,7 @@ impl SourceSet {
             self.switch(api, &temporary, target, own)
         });
         if result.is_err() {
-            let _ = fs::remove_file(&temporary);
+            let _ = files::remove(&temporary);
         }
         result
     }
@@ -97,7 +97,7 @@ impl SourceSet {
     pub(super) fn write(&mut self, api: &Pdfium, pages: &[Page], path: &Path, copy: bool) -> Result<(), String> {
         let main = self.sources.get(&0).ok_or("Документ закрито.")?;
         if pages == &main_pages(main.sizes.len())[..] {
-            let file = File::create_new(path).map_err(|e| format!("{WRITE_FAILED}: {e}"))?;
+            let file = files::create(path).map_err(|e| format!("{WRITE_FAILED}: {e}"))?;
             // Без змін - байт у байт, щоб не зламати вбудований підпис.
             return copy_bytes(main.file(), main.file_size, file).map_err(|e| format!("{WRITE_FAILED}: {e}"));
         }
@@ -107,7 +107,7 @@ impl SourceSet {
 
     /// Записує чернетку в новий файл і перевіряє, що він відкривається. `locked` - чернетка успадкувала пароль документа.
     pub(super) fn write_draft(&self, api: &Pdfium, draft: Draft, path: &Path, pages: usize, locked: bool) -> Result<(), String> {
-        let file = match File::create_new(path) {
+        let file = match files::create(path) {
             Ok(file) => file,
             Err(e) => {
                 draft.close(api);
@@ -132,7 +132,7 @@ impl SourceSet {
     /// Оригінал замінюємо лише файлом, який справді відкривається.
     pub(super) fn check(&self, api: &Pdfium, path: &Path, pages: usize, locked: bool) -> Result<(), String> {
         let password = self.password.as_deref().filter(|_| locked);
-        let check = open_shared(path)
+        let check = files::open_shared(path)
             .map_err(|e| format!("{WRITE_FAILED}: {e}"))
             .and_then(|f| OpenDocument::open(api, f, password).map_err(|_| format!("{WRITE_FAILED}: перевірка не пройшла.")))?;
         let count = check.sizes.len();
@@ -215,7 +215,7 @@ impl SourceSet {
         }
         let replaced = replace(temporary, target);
         if own || replaced.is_ok() {
-            let reopened = Self::open(api, Input { path: target.into(), temporary: false }, self.password.clone());
+            let reopened = Self::open(api, target.into(), self.password.clone());
             match reopened {
                 Ok(mut new) => {
                     if replaced.is_ok() {
@@ -236,14 +236,8 @@ impl SourceSet {
     }
 }
 
-/// Тимчасовий файл поруч із `target`: перейменування на тому самому диску миттєве.
-pub fn temporary(target: &Path) -> PathBuf {
-    let name = target.file_name().unwrap_or_default().to_string_lossy();
-    target.with_file_name(format!("~{name}.{}.tmp", std::process::id()))
-}
-
 pub(super) fn replace(from: &Path, to: &Path) -> Result<(), String> {
-    fs::rename(from, to).map_err(|e| {
+    files::rename(from, to).map_err(|e| {
         let shown = PathBuf::from(to.file_name().unwrap_or_default());
         format!("Не вдалося записати {}: файл відкрито в іншій програмі або захищено від запису ({e}).", shown.display())
     })
@@ -270,6 +264,7 @@ fn copy_bytes(from: &File, len: u64, to: File) -> std::io::Result<()> {
 mod tests {
     use super::*;
     use crate::pdf_engine::{PDFIUM_TESTS, page_model::PageModel};
+    use std::fs;
 
     fn texts(api: &Pdfium, set: &mut SourceSet) -> Vec<String> {
         let main = set.sources.get_mut(&0).unwrap();
@@ -310,12 +305,10 @@ mod tests {
         let (main, extra) = (dir.join("Основний.pdf"), dir.join("extra.pdf"));
         fs::write(&main, pdf(&["one", "two", "three", "four"])).unwrap();
         fs::write(&extra, pdf(&["x", "y"])).unwrap();
-        let input = |path: &Path| Input { path: path.into(), temporary: false };
 
-        let mut set = SourceSet::open(&api, input(&main), None).ok().unwrap();
+        let mut set = SourceSet::open(&api, main.clone(), None).ok().unwrap();
         let mut model = PageModel::new(set.info().sizes);
-        let (sources, errors) = set.attach(&api, vec![Ok(input(&extra)), Ok(input(&dir.join("немає.pdf")))]);
-        assert_eq!((sources.len(), errors.len()), (1, 1));
+        let sources = vec![set.attach_file(&api, 1, &extra).unwrap()];
         // Доданий файл можна видалити ще до збереження.
         fs::remove_file(&extra).unwrap();
         model.insert(1, sources); // one x y two three four
@@ -326,7 +319,7 @@ mod tests {
         // Окрема копія не чіпає документ.
         let part = dir.join("part.pdf");
         set.save(&api, &[model.pages()[2], model.pages()[0]], &part, true, None).unwrap();
-        let mut copy = SourceSet::open(&api, input(&part), None).ok().unwrap();
+        let mut copy = SourceSet::open(&api, part.clone(), None).ok().unwrap();
         assert_eq!(texts(&api, &mut copy), ["x", "four"]);
         copy.close(&api);
         assert!(set.save(&api, model.pages(), &main, true, None).is_err());
@@ -372,7 +365,7 @@ mod tests {
         let api = Pdfium::load(&root.join("libs/pdfium.dll")).unwrap();
         let source = root.join("tests/fixtures/locked_form.pdf");
         let target = std::env::temp_dir().join(format!("pdfws-form-{}.pdf", std::process::id()));
-        let open = || SourceSet::open(&api, Input { path: source.clone(), temporary: false }, Some("пароль1".into())).ok().unwrap();
+        let open = || SourceSet::open(&api, source.clone(), Some("пароль1".into())).ok().unwrap();
 
         let mut set = open();
         set.save(&api, &main_pages(2), &target, false, None).unwrap();
@@ -383,7 +376,7 @@ mod tests {
         set.save(&api, &pages, &target, false, None).unwrap();
         assert!(set.sources[&0].form.is_some());
         assert!(set.info().sizes[0][0] > set.info().sizes[1][0]);
-        let locked = SourceSet::open(&api, Input { path: target.clone(), temporary: false }, None);
+        let locked = SourceSet::open(&api, target.clone(), None);
         assert!(matches!(locked, Err(OpenError::Password { wrong: false })));
         set.close(&api);
         fs::remove_file(target).unwrap();

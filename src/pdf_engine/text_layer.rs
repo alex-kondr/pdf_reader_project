@@ -1,5 +1,6 @@
 //! Текстовий шар сторінки: пошук символу під мишею, підсвічування, перевірка шрифтів.
 
+use serde::{Deserialize, Serialize};
 use std::ops::Range;
 
 /// `[x0, y0, x1, y1]` у пунктах від верхнього лівого кута показаної сторінки.
@@ -13,7 +14,7 @@ pub struct RawChar {
     pub rect: PtRect,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct PageText {
     chars: Vec<char>,
     rects: Vec<PtRect>,
@@ -100,6 +101,12 @@ impl PageText {
     pub fn letters(&self) -> (usize, usize) {
         let all = self.chars.iter().zip(&self.hidden).filter(|(c, _)| !c.is_whitespace());
         all.fold((0, 0), |(visible, hidden), (_, h)| if *h { (visible, hidden + 1) } else { (visible + 1, hidden) })
+    }
+
+    /// Усі стовпці однакової довжини, місця літер - справжні числа.
+    pub fn is_valid(&self) -> bool {
+        [self.rects.len(), self.broken.len(), self.hidden.len()] == [self.chars.len(); 3]
+            && self.rects.iter().flatten().all(|v| v.is_finite())
     }
 
     pub fn chars(&self) -> &[char] {

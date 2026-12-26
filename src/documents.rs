@@ -13,7 +13,7 @@ use crate::{
     ocr_lasso::{self, Gemini, Outcome},
     page_editor::converters,
     pdf_engine::{
-        self, DocId, Drawing, Engine, EngineEvent, Extracted, Input, Mode, OpenError, PageSize, Part, RenderRequest,
+        self, DocId, Drawing, Engine, EngineEvent, Extracted, Input, Isolation, Mode, OpenError, PageSize, Part, RenderRequest,
         RenderedImage, ScanPage, Source,
         page_model::{Page, Pages},
         same_path, shrink,
@@ -24,7 +24,7 @@ use crate::{
     printing::{self, Failure, Options, Paper, Sheet},
     scanner::{self, Device, Driver, Profile, Scan},
     stamps::Stamping,
-    threats::{self, Findings, antivirus},
+    threats::{Findings, antivirus},
     text_store::{Reading, Store},
     viewer,
     win_pipe::BrokerLock,
@@ -306,6 +306,11 @@ impl Documents {
         if let Some(node) = self.node.get() {
             node.emit(event);
         }
+    }
+
+    /// Чи працює рушій PDF в ізольованому процесі.
+    pub fn isolation(&self) -> Isolation {
+        self.engine().isolation()
     }
 
     pub fn ipc_status(&self) -> &'static str {
@@ -593,20 +598,18 @@ impl Documents {
             Err(e) => return self.notify(UiMessage::Cleaned(Err(format!("Не вдалося створити тимчасовий файл: {e}")))),
         };
         self.engine().export(id.clone(), pages, draft.clone(), None, move |exported| {
-            std::thread::spawn(move || {
-                let write = || {
-                    exported?;
-                    let pdf = fs::read(&draft).map_err(|e| format!("Не вдалося прочитати тимчасовий файл: {e}"))?;
-                    // Розбирач має справу з ворожим файлом.
-                    let copy = std::panic::catch_unwind(|| threats::clean(&pdf))
-                        .unwrap_or_else(|_| Err("Не вдалося створити безпечну копію: файл пошкоджено.".into()))?;
-                    fs::write(&target, copy).map_err(|e| format!("Не вдалося записати файл: {e}"))?;
-                    Ok(target)
-                };
-                let result = write();
-                let _ = fs::remove_file(&draft);
-                docs.notify(UiMessage::Cleaned(result));
-            });
+            let finish = {
+                let (docs, draft, target) = (docs.clone(), draft.clone(), target.clone());
+                move |result: Result<(), String>| {
+                    let _ = fs::remove_file(&draft);
+                    docs.notify(UiMessage::Cleaned(result.map(|()| target)));
+                }
+            };
+            match exported {
+                // Розбирач має справу з ворожим файлом, тож працює там само, де й рушій.
+                Ok(()) => docs.engine().clean(draft, target, finish),
+                Err(e) => finish(Err(e)),
+            }
         });
     }
 
@@ -747,7 +750,7 @@ impl Documents {
         std::thread::spawn(move || {
             let title = path.file_name().unwrap_or_default().to_string_lossy();
             let draw = |s: printing::Spot| {
-                docs.engine().draw(Drawing { doc: id.clone(), page: s.page, dc: s.dc, dpi: s.dpi, rect: s.rect })
+                docs.engine().draw(Drawing { doc: id.clone(), page: s.page, dc: s.dc, dpi: s.dpi, rect: s.rect, picture: false })
             };
             let progress = |done, total| docs.notify(UiMessage::Printing { token, done, total });
             let result = printing::run(&title, &sheets, &options, &cancel, draw, progress);

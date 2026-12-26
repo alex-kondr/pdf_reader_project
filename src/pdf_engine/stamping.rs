@@ -1,17 +1,17 @@
 //! Робота рушія зі штампами: шаблони, живий макет, темні місця сторінки, вшивання під час збереження.
 
-use super::{DocId, OpenDocument, RenderRequest, SourceSet, ffi, ffi::Pdfium, open_attached, page_model::Page};
+use super::{DocId, OpenDocument, RenderRequest, SourceSet, ffi, ffi::Pdfium, files, page_model::Page};
 use crate::stamps::{
     Grid, Rect, Slot, Stamping,
     ap_embedder::{self, Item, Template},
-    font::{self, Line},
+    font::Line,
     ink_finder::{self, Ink},
 };
+use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     ffi::{c_int, c_ulong, c_void},
-    fs::{self, File},
-    io::{BufWriter, Write},
+    io::{self, BufWriter, Read, Write},
     path::{Path, PathBuf},
     ptr,
     sync::Arc,
@@ -19,7 +19,7 @@ use std::{
 };
 
 /// Який саме вигляд штампа потрібен.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Look {
     pub slot: Slot,
     pub text: Option<String>,
@@ -29,6 +29,7 @@ pub struct Look {
     pub scale: [f32; 2],
 }
 
+#[derive(Serialize, Deserialize)]
 pub struct Picture {
     /// Місце на базовій сторінці А4.
     pub rect: Rect,
@@ -36,9 +37,11 @@ pub struct Picture {
     pub empty: f32,
     pub size: [u32; 2],
     /// RGBA з прозорістю, не помножене на неї.
+    #[serde(with = "serde_bytes")]
     pub rgba: Vec<u8>,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
 pub enum StampRequest {
     Look(Look),
     /// Поставити файл користувача в слот.
@@ -49,6 +52,7 @@ pub enum StampRequest {
     Badge { look: BadgeLook, scale: [f32; 2] },
 }
 
+#[derive(Serialize, Deserialize)]
 pub enum StampReply {
     /// `Ok(None)` - слот порожній.
     Look { look: Look, picture: Result<Option<Picture>, String> },
@@ -58,14 +62,14 @@ pub enum StampReply {
 }
 
 /// Намальована плашка КЕП: сторінка А4 і місце плашки на ній.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BadgeLook {
     pub pdf: Arc<[u8]>,
     pub rect: Rect,
 }
 
 /// Плашка, поставлена на сторінку: `at` - лівий нижній кут на сітці сторінки.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Badge {
     pub look: BadgeLook,
     pub page: usize,
@@ -96,12 +100,11 @@ impl Stamps {
 const MAX_SIDE: f32 = 4000.0;
 
 fn version(path: &Path) -> Option<Version> {
-    let data = fs::metadata(path).ok()?;
-    Some((data.modified().ok()?, data.len()))
+    files::stat(path).ok().map(|(size, time)| (time, size))
 }
 
 fn read_template(api: &Pdfium, path: &Path, slot: Slot) -> Result<Template, String> {
-    let file = open_attached(path).map_err(|e| format!("Не вдалося прочитати файл: {e}"))?;
+    let file = files::open_attached(path).map_err(|e| format!("Не вдалося прочитати файл: {e}"))?;
     let mut doc = OpenDocument::open_with(api, file, None, false)
         .map_err(|_| "Файл захищено паролем, пошкоджено або це не PDF.".to_owned())?;
     let page = doc.export_page(api, 0);
@@ -124,7 +127,7 @@ impl Stamps {
             self.templates.insert(slot, (now, read_template(api, &path, slot)));
         }
         if self.font.is_none() {
-            self.font = Some(font::load()?);
+            self.font = Some(files::font()?);
         }
         match (&self.templates[&slot].1, &self.font) {
             (Ok(template), Some(font)) => Ok(Some((template, font))),
@@ -190,17 +193,19 @@ fn picture(api: &Pdfium, pdf: &[u8], rect: Rect, scale: [f32; 2]) -> Result<Pict
 fn install(api: &Pdfium, slot: Slot, file: &Path, dir: &Path) -> Result<(), String> {
     read_template(api, file, slot)?;
     let target = dir.join(slot.file_name());
-    let failed = |e: std::io::Error| format!("Не вдалося зберегти шаблон: {e}");
-    let temporary = super::save::temporary(&target);
-    let done = fs::create_dir_all(dir)
-        .and_then(|()| fs::copy(file, &temporary))
-        // Копія успадковує час зміни; новий час потрібен, щоб помітити заміну.
-        .and_then(|_| File::options().write(true).open(&temporary)?.set_modified(SystemTime::now()))
-        .and_then(|()| fs::rename(&temporary, &target));
-    if done.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    done.map_err(failed)
+    let temporary = files::temporary(&target);
+    let copy = || {
+        // Новий файл, а не копія зі старим часом: за часом помічається заміна шаблону.
+        let mut new = files::create(&temporary)?;
+        io::copy(&mut files::open_attached(file)?, &mut new)?;
+        new.sync_all()?;
+        drop(new);
+        files::rename(&temporary, &target)
+    };
+    copy().map_err(|e| {
+        let _ = files::remove(&temporary);
+        format!("Не вдалося зберегти шаблон: {e}")
+    })
 }
 
 fn gray(rgba: &[u8]) -> Vec<u8> {
@@ -329,7 +334,7 @@ impl SourceSet {
         if self.embed(path, index, items, font).is_err() {
             // Нестандартна структура: PDFium переписує файл начисто, після чого його можна доповнити.
             let draft = self.compose(api, pages, false)?;
-            fs::remove_file(path).map_err(|e| e.to_string())?;
+            files::remove(path).map_err(|e| e.to_string())?;
             self.write_draft(api, draft, path, pages.len(), true)?;
             self.embed(path, index, items, font)?;
         }
@@ -338,17 +343,18 @@ impl SourceSet {
 
     fn embed(&self, path: &Path, index: usize, items: &[Item], font: &[u8]) -> Result<(), String> {
         let failed = |e: std::io::Error| format!("Не вдалося записати файл: {e}");
-        let pdf = fs::read(path).map_err(failed)?;
+        let mut pdf = Vec::new();
+        files::open_attached(path).and_then(|mut f| f.read_to_end(&mut pdf)).map_err(failed)?;
         // Новий вміст пишемо поруч: якщо він не складеться, вихідний файл іще потрібен.
-        let next = path.with_extension("stamp.tmp");
-        let written = File::create(&next).map_err(failed).and_then(|file| {
+        let next = files::stamped(path);
+        let written = files::create(&next).map_err(failed).and_then(|file| {
             let mut out = BufWriter::with_capacity(1 << 20, file);
             ap_embedder::embed(pdf, self.password.as_deref(), index, items, font, &mut out)?;
             out.flush().and_then(|()| out.get_ref().sync_all()).map_err(failed)
         });
-        let done = written.and_then(|()| fs::rename(&next, path).map_err(failed));
+        let done = written.and_then(|()| files::rename(&next, path).map_err(failed));
         if done.is_err() {
-            let _ = fs::remove_file(&next);
+            let _ = files::remove(&next);
         }
         done
     }
@@ -357,8 +363,9 @@ impl SourceSet {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use crate::{
-        pdf_engine::{Input, PDFIUM_TESTS, page_model::main_pages},
+        pdf_engine::{PDFIUM_TESTS, page_model::main_pages},
         stamps::{A4, Date, Placed},
     };
     use lopdf::{Dictionary, Document, Object, Stream, dictionary};
@@ -433,6 +440,7 @@ mod tests {
             let api = Pdfium::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("libs/pdfium.dll")).unwrap();
             let dir = std::env::temp_dir().join(format!("pdfws-stamp-{name}-{}", std::process::id()));
             fs::create_dir_all(&dir).unwrap();
+            fs::create_dir_all(dir.join("stamps")).unwrap();
             let stamps = Stamps::new(dir.join("stamps"));
             Self { dir, api, stamps, _guard: guard }
         }
@@ -452,8 +460,7 @@ mod tests {
         }
 
         fn open(&self, path: &Path, password: Option<&str>) -> SourceSet {
-            let input = Input { path: path.into(), temporary: false };
-            SourceSet::open(&self.api, input, password.map(str::to_owned)).ok().unwrap()
+            SourceSet::open(&self.api, path.into(), password.map(str::to_owned)).ok().unwrap()
         }
 
         fn draw(&self, set: &mut SourceSet) -> (Vec<u8>, [u32; 2]) {
@@ -600,8 +607,7 @@ mod tests {
             check_marks(&pixels, places[1], if edit { "змінений" } else { "без змін" });
         }
         set.close(&env.api);
-        let input = Input { path: path.clone(), temporary: false };
-        assert!(SourceSet::open(&env.api, input, None).is_err(), "пароль має лишитися");
+        assert!(SourceSet::open(&env.api, path, None).is_err(), "пароль має лишитися");
     }
 
     #[test]
@@ -634,9 +640,9 @@ mod tests {
         let path = env.write("a.pdf", pdf(a4(), Dictionary::new(), "", &[]));
         let before = fs::read(&path).unwrap();
         let mut set = env.open(&path, None);
-        let input = Input { path: env.write("b.pdf", pdf([0.0, 0.0, A4[1], A4[0]], dictionary! { "Rotate" => 90 }, "", &[])), temporary: false };
-        let (sources, _) = set.attach(&env.api, vec![Ok(input)]);
-        let pages = [Page::main(0), Page { source: sources[0].0, index: 0, turn: 0 }];
+        let extra = env.write("b.pdf", pdf([0.0, 0.0, A4[1], A4[0]], dictionary! { "Rotate" => 90 }, "", &[]));
+        set.attach_file(&env.api, 1, &extra).unwrap();
+        let pages = [Page::main(0), Page { source: 1, index: 0, turn: 0 }];
 
         // Плашка: той самий малюнок із мітками, намальований просто на аркуші.
         let marks = format!("1 0 0 1 {} {} cm {MARKS}", BOTTOM[0], BOTTOM[1]);

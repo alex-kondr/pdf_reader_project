@@ -172,7 +172,7 @@ pub fn union(a: Rect, b: Rect) -> Rect {
 }
 
 /// Штамп, готовий до вшивання.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Placed {
     pub slot: Slot,
     pub text: Option<String>,
@@ -183,7 +183,7 @@ pub struct Placed {
 }
 
 /// Усе, що треба вшити в документ під час збереження.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Stamping {
     pub number: String,
     pub stamps: Vec<Placed>,

@@ -1,6 +1,7 @@
 //! Віртуальний порядок сторінок документа. Файл не змінюється до збереження.
 
 use super::PageSize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeSet, HashMap},
     ops::Range,
@@ -8,7 +9,7 @@ use std::{
 };
 
 /// Сторінка документа: звідки вона взята і як додатково повернута.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Page {
     /// 0 - сам документ, далі - додані файли.
     pub source: u32,

@@ -32,6 +32,9 @@ fn main() {
     winresource::WindowsResource::new()
         .set_manifest(MANIFEST)
         .set_icon("assets/icon.ico")
+        // Цю назву Windows показує у «Відкрити за допомогою» й диспетчері завдань.
+        .set("FileDescription", env!("CARGO_PKG_DESCRIPTION"))
+        .set("ProductName", env!("CARGO_PKG_DESCRIPTION"))
         .compile()
         .expect("не вдалося вбудувати ресурси Windows (потрібен Windows SDK)");
 

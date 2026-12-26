@@ -24,7 +24,7 @@ use crate::{
         dialog_ui::{self as print_ui, Dialog as PrintDialog},
     },
     scanner::{
-        Place, Profile, Scan, ScanSettings,
+        self, Place, Profile, Scan, ScanSettings,
         panel::{self as scan_ui, Panel as ScanPanel},
     },
     stamps::{
@@ -902,7 +902,7 @@ impl App {
         self.last_token += 1;
         let cancel = Arc::new(AtomicBool::new(false));
         self.docs.scan(profile.clone(), self.settings.scan.blank_limit, self.last_token, cancel.clone());
-        let name = scan_ui::title(profile).to_owned();
+        let name = scanner::titles(std::slice::from_ref(profile)).remove(0);
         self.scanning = Some(Scanning { token: self.last_token, cancel, name, pages: 0, target });
         self.scan_note = None;
     }
@@ -1069,7 +1069,7 @@ impl App {
     fn scan_buttons(&mut self, ui: &mut Ui) {
         let profiles = self.settings.scan.profiles.clone();
         let free = self.scanning.is_none();
-        for (i, profile) in profiles.iter().enumerate() {
+        for (i, (profile, title)) in profiles.iter().zip(scanner::titles(&profiles)).enumerate() {
             let ready = !profile.device.is_empty();
             let key = if i == 0 { " (F9)" } else { "" };
             let hint = if ready {
@@ -1077,7 +1077,7 @@ impl App {
             } else {
                 "Вибрати сканер для цієї кнопки".into()
             };
-            if ui.add_enabled(free, egui::Button::new(scan_ui::title(profile))).on_hover_text(hint).clicked() {
+            if ui.add_enabled(free, egui::Button::new(title)).on_hover_text(hint).clicked() {
                 self.scan_with(ui.ctx(), i);
             }
             ui.menu_button("▾", |ui| {
@@ -2035,11 +2035,11 @@ impl App {
                     ui.separator();
                     ui.label("Змінено, не збережено");
                 }
-                ui.separator();
+                if self.notice.is_some() {
+                    ui.separator();
+                }
             }
-            ui.label(format!("IPC: {}", self.docs.ipc_status()));
             if let Some(notice) = &self.notice {
-                ui.separator();
                 ui.colored_label(ui.visuals().warn_fg_color, notice);
             }
         });
@@ -2139,7 +2139,9 @@ impl App {
                 ui.colored_label(ui.visuals().warn_fg_color, format!("⚠ Не вдалося: {e}."));
             }
             ui.separator();
-            ui.label(RichText::new(format!("Канал IPC: \\\\.\\pipe\\{}", self.settings.pipe_name)).weak());
+            let hint = "Через цей канал інші програми просять відкрити документ і дізнаються, коли його закрито.";
+            let channel = format!("Зв'язок з іншими програмами: {} ({})", self.docs.ipc_status(), self.settings.pipe_name);
+            ui.label(RichText::new(channel).weak()).on_hover_text(hint);
         }));
         // Клацання повз вікно закриває його. Кнопка «Налаштування» сама перемикає стан.
         let pressed = ctx.input(|i| i.pointer.any_pressed().then(|| i.pointer.interact_pos()).flatten());
@@ -2370,7 +2372,10 @@ impl eframe::App for App {
         }
         self.scan_banner(ui);
         self.kep_banner(ui);
-        egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
+        // У порожньому вікні показувати нічого.
+        if !self.tabs.is_empty() || self.notice.is_some() {
+            egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
+        }
         let background = if ui.visuals().dark_mode { Color32::from_gray(38) } else { Color32::from_gray(200) };
         let (mut wanted, mut thumbs) = (Vec::new(), Vec::new());
         let before = ui.available_rect_before_wrap();

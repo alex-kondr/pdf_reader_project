@@ -71,7 +71,7 @@ fn register_in(root: &str, exe: &Path) -> Result<(), String> {
         }
     }
     let capabilities = format!("{app}\\Capabilities");
-    set(&format!("{root}\\RegisteredApplications"), branding::APP_NAME, &capabilities)
+    set(&format!("{root}\\RegisteredApplications"), branding::APP_DATA_DIR, &capabilities)
 }
 
 /// Прибирає лише власні записи.
@@ -80,7 +80,7 @@ fn unregister_in(root: &str) -> Result<(), String> {
     let value = |key: String, name: &str| {
         delete(unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(key), &HSTRING::from(name)) })
     };
-    value(format!("{root}\\RegisteredApplications"), branding::APP_NAME)?;
+    value(format!("{root}\\RegisteredApplications"), branding::APP_DATA_DIR)?;
     tree(format!("{root}\\{}", branding::APP_DATA_DIR))?;
     for (id, _, extensions) in TYPES {
         for extension in extensions {
@@ -122,7 +122,7 @@ pub fn unregister() -> Result<(), String> {
 
 /// Сторінка програми в параметрах Windows, де її вибирають типовою.
 pub fn open_windows_settings() {
-    let page = format!("ms-settings:defaultapps?registeredAppUser={}", branding::APP_NAME.replace(' ', "%20"));
+    let page = format!("ms-settings:defaultapps?registeredAppUser={}", branding::APP_DATA_DIR);
     // SAFETY: звичайний виклик із рядками, що живуть до його кінця.
     unsafe { ShellExecuteW(None, h!("open"), &HSTRING::from(page), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
 }
@@ -142,7 +142,7 @@ mod tests {
         assert!(is_registered_in(&root, exe) && !is_registered_in(&root, Path::new(r"C:\інша.exe")));
         let command = get(&format!("{root}\\Classes\\PdfWorkstation.Signed\\shell\\open\\command"), "");
         assert_eq!(command.as_deref(), Some(r#""C:\Мої програми\pdf.exe" "%1""#));
-        let capabilities = get(&format!("{root}\\RegisteredApplications"), branding::APP_NAME).unwrap();
+        let capabilities = get(&format!("{root}\\RegisteredApplications"), branding::APP_DATA_DIR).unwrap();
         assert_eq!(get(&format!("{capabilities}\\FileAssociations"), ".asice").as_deref(), Some("PdfWorkstation.Signed"));
 
         unregister_in(&root).unwrap();

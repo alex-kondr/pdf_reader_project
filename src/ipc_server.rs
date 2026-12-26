@@ -354,7 +354,7 @@ impl Node {
         let result = match cmd {
             "PING" => {
                 let ids: Vec<_> = self.all_documents().into_iter().map(|d| d.doc_id).collect();
-                Ok(json!({"app": branding::APP_NAME, "version": branding::VERSION, "documents": ids}))
+                Ok(json!({"app": branding::IPC_APP, "version": branding::VERSION, "documents": ids}))
             }
             "GET_OPEN_DOCUMENTS" => Ok(json!({"documents": self.all_documents()})),
             "OPEN_FILE" => match message["path"].as_str() {

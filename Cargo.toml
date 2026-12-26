@@ -2,11 +2,11 @@
 members = ["kep_helper"]
 
 [package]
-name = "pdf_workstation"
+name = "pdf_maisternia"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
-description = "PDF Workstation"
+description = "PDF Майстерня"
 publish = false
 
 [dependencies]

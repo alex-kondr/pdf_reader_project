@@ -1,6 +1,8 @@
 //! Єдине місце для назви, версії та всіх ідентифікаторів застосунку.
 
-pub const APP_NAME: &str = "PDF Workstation";
+pub const APP_NAME: &str = "PDF Майстерня";
+/// Незмінне ім'я для зовнішніх програм (поле `app` у відповіді `PING`).
+pub const IPC_APP: &str = "PDF Workstation";
 /// Підпис під назвою.
 pub const TAGLINE: &str = "Робоче місце для документів: перегляд, сканування, штампи, КЕП, друк";
 pub const APP_DATA_DIR: &str = "PdfWorkstation";

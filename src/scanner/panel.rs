@@ -1,6 +1,6 @@
 //! Вікно налаштування сканерів: профілі кнопок, пошук пристроїв, завантаження модуля.
 
-use super::{Device, Driver, Place, Profile, ScanSettings, Shades, Source, naps2};
+use super::{Device, Driver, Place, Profile, ScanSettings, Shades, Source, naps2, titles};
 use eframe::egui::{self, Key, Modifiers, RichText, Ui};
 use std::sync::{
     Arc,
@@ -92,14 +92,16 @@ impl Panel {
         let mut close = false;
         egui::Modal::new(egui::Id::unique("scanners")).show(ctx, |ui| {
             ui.set_width(470.0);
+            let names = titles(&new.profiles);
             ui.heading("Сканери");
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
-                for (i, profile) in new.profiles.iter().enumerate() {
-                    ui.selectable_value(&mut self.selected, i, title(profile));
+                for (i, title) in names.iter().enumerate() {
+                    ui.selectable_value(&mut self.selected, i, title);
                 }
-                if ui.button("+").on_hover_text("Додати кнопку сканування").clicked() {
-                    new.profiles.push(Profile { name: format!("Сканер {}", new.profiles.len() + 1), ..Profile::default() });
+                let hint = "Додати на панель ще одну кнопку: для іншого сканера або з іншими налаштуваннями";
+                if ui.button("+").on_hover_text(hint).clicked() {
+                    new.profiles.push(Profile::default());
                     self.selected = new.profiles.len() - 1;
                 }
             });
@@ -128,9 +130,12 @@ impl Panel {
                     close = true;
                 }
                 close |= ui.button("Закрити").clicked();
-                let enabled = !new.profiles.is_empty();
-                if ui.add_enabled(enabled, egui::Button::new("Видалити кнопку")).clicked() {
-                    new.profiles.remove(self.selected);
+                // Остання кнопка лишається: сканувати має бути чим.
+                if new.profiles.len() > 1 {
+                    let hint = "Кнопка зникне з панелі разом з її налаштуваннями. Сам сканер лишиться доступним.";
+                    if ui.button("Прибрати сканер з панелі").on_hover_text(hint).clicked() {
+                        new.profiles.remove(self.selected);
+                    }
                 }
             });
         });
@@ -152,7 +157,9 @@ impl Panel {
         let mut network = false;
         ui.horizontal(|ui| {
             ui.label("Назва кнопки:");
-            ui.add(egui::TextEdit::singleline(&mut profile.name).desired_width(260.0).char_limit(40));
+            let hint = profile.device_title();
+            ui.add(egui::TextEdit::singleline(&mut profile.label).hint_text(hint).desired_width(260.0).char_limit(40))
+                .on_hover_text("Якщо нічого не вписати, кнопка називатиметься як сканер.");
         });
         ui.add_space(4.0);
         let shown = match profile.device.as_str() {
@@ -215,11 +222,6 @@ impl Panel {
             }
         });
     }
-}
-
-pub fn title(profile: &Profile) -> &str {
-    let name = profile.name.trim();
-    if name.is_empty() { "Сканер" } else { name }
 }
 
 fn options_ui(ui: &mut Ui, profile: &mut Profile) {

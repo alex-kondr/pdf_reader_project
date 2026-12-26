@@ -67,7 +67,8 @@ pub enum Place {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Profile {
-    pub name: String,
+    /// Власна назва; порожньо - за назвою сканера.
+    pub label: String,
     pub driver: Driver,
     /// Порожньо - ще не вибрано.
     pub device: String,
@@ -81,7 +82,7 @@ pub struct Profile {
 impl Default for Profile {
     fn default() -> Self {
         Self {
-            name: "Сканер".into(),
+            label: String::new(),
             driver: Driver::default(),
             device: String::new(),
             source: Source::Glass,
@@ -103,10 +104,55 @@ pub struct ScanSettings {
 
 impl Default for ScanSettings {
     fn default() -> Self {
-        let named = |name: &str| Profile { name: name.into(), ..Profile::default() };
-        let duplex = Profile { source: Source::Duplex, skip_blank: true, ..named("Сканер 2 (двосторонній)") };
-        Self { profiles: vec![named("Сканер 1"), duplex], blank_limit: 0.35 }
+        Self { profiles: vec![Profile::default()], blank_limit: 0.35 }
     }
+}
+
+impl Profile {
+    /// Назва пристрою без адреси в мережі; задовга скорочується.
+    fn device_title(&self) -> String {
+        const LIMIT: usize = 28;
+        let mut name = self.device.trim();
+        if let Some((start, address)) = name.strip_suffix(')').and_then(|n| n.rsplit_once(" ("))
+            && self.driver == Driver::Escl
+            && address.contains(['.', ':'])
+        {
+            name = start;
+        }
+        if name.is_empty() {
+            "Сканер".into()
+        } else if name.chars().count() > LIMIT {
+            let short: String = name.chars().take(LIMIT - 1).collect();
+            format!("{}…", short.trim_end())
+        } else {
+            name.into()
+        }
+    }
+}
+
+/// Написи на кнопках. Однакові автоматичні назви доповнюються джерелом, а якщо й воно те саме - номером.
+pub fn titles(profiles: &[Profile]) -> Vec<String> {
+    let own = |p: &Profile| Some(p.label.trim().to_owned()).filter(|l| !l.is_empty());
+    let mut titles: Vec<String> = profiles.iter().map(|p| own(p).unwrap_or_else(|| p.device_title())).collect();
+    let repeated = |titles: &[String], i: usize| titles.iter().filter(|t| **t == titles[i]).count() > 1;
+    let plain = titles.clone();
+    for (i, p) in profiles.iter().enumerate().filter(|(_, p)| own(p).is_none()) {
+        if repeated(&plain, i) {
+            titles[i] += match p.source {
+                Source::Glass => " (скло)",
+                Source::Feeder => " (податчик)",
+                Source::Duplex => " (двостороннє)",
+            };
+        }
+    }
+    let sourced = titles.clone();
+    for i in (0..profiles.len()).filter(|i| own(&profiles[*i]).is_none()) {
+        let before = sourced[..i].iter().filter(|t| **t == sourced[i]).count();
+        if before > 0 {
+            titles[i] += &format!(" {}", before + 1);
+        }
+    }
+    titles
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -249,6 +295,23 @@ mod tests {
         let find = "@echo off\r\nset \"me=%~dp0\"\r\n:next\r\nif \"%~1\"==\"--output\" goto go\r\nshift\r\ngoto next\r\n:go\r\nset \"out=%~dp2\"\r\n";
         fs::write(&path, format!("{find}{}\r\n", script.replace('\n', "\r\n"))).unwrap();
         path
+    }
+
+    #[test]
+    fn buttons_are_named_after_scanners() {
+        let button = |device: &str, source| Profile { device: device.into(), source, ..Profile::default() };
+        let glass = |device: &str| button(device, Source::Glass);
+        assert_eq!(titles(&ScanSettings::default().profiles), ["Сканер"]);
+        assert_eq!(titles(&[glass("Canon MF1440"), glass("EPSON L3100 Series")]), ["Canon MF1440", "EPSON L3100 Series"]);
+        let same = [glass("Canon"), button("Canon", Source::Duplex), button("Canon", Source::Duplex)];
+        assert_eq!(titles(&same), ["Canon (скло)", "Canon (двостороннє)", "Canon (двостороннє) 2"]);
+        // Власну назву не змінюємо.
+        let own = Profile { label: " Накази ".into(), ..glass("Canon") };
+        assert_eq!(titles(&[own, glass("Canon")]), ["Накази", "Canon"]);
+        let network = Profile { driver: Driver::Escl, ..glass("Brother DCP (192.168.0.7)") };
+        assert_eq!(titles(&[network, glass("HP (USB)")]), ["Brother DCP", "HP (USB)"]);
+        let long = titles(&[glass("Дуже довга назва багатофункціонального пристрою")]);
+        assert!(long[0].chars().count() <= 28 && long[0].ends_with('…'), "{long:?}");
     }
 
     #[test]

@@ -42,7 +42,7 @@
 
 | Команда | Відповідь |
 |---|---|
-| `{"cmd":"PING"}` | `app`, `version`, `documents` (список `doc_id`) |
+| `{"cmd":"PING"}` | `app` (завжди `PDF Workstation`, хоч би як називалася програма), `version`, `documents` (список `doc_id`) |
 | `{"cmd":"GET_OPEN_DOCUMENTS"}` | `documents`: `doc_id`, `path` (поточний, з урахуванням «Зберегти як...»), `pages` (з урахуванням правок), `is_dirty`, `pid` |
 | `{"cmd":"OPEN_FILE","path":"C:\\..."}` | `doc_id`, `pid`; у режимі окремих вікон лише `pid` нового процесу |
 | `{"cmd":"CLOSE_DOCUMENT","doc_id":"..."}` | підтвердження запиту; факт закриття - подія `DOCUMENT_CLOSED`. Якщо є незбережені зміни (`is_dirty`), програма питає користувача, і той може відмовитися |

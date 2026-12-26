@@ -1,6 +1,6 @@
 //! Перетворення файлів на PDF у фоновому потоці: зображення - власноруч, Word - через сам Word.
 
-use super::{images, word::Word};
+use super::{images, word::Word, word_guard};
 use crate::{
     branding,
     kep_crypto::auto_pair,
@@ -79,7 +79,7 @@ fn prepare(path: &Path, word: &mut Option<Word>) -> Result<Input, String> {
     let result = match kind {
         FileKind::Image => images::to_pdf(path, &output),
         FileKind::Unknown => text_to_pdf(path, &output),
-        _ => word_to_pdf(path, &output, word),
+        _ => guarded_word_to_pdf(path, kind, &output, word),
     };
     match result {
         Ok(()) => Ok(Input { path: output, temporary: true }),
@@ -102,6 +102,15 @@ fn text_to_pdf(path: &Path, output: &Path) -> Result<(), String> {
     let bytes = fs::read(path).map_err(|e| format!("не вдалося прочитати файл ({e})."))?;
     let text = pdf_writer::decode_text(&bytes).ok_or("непідтримуваний тип файлу.")?;
     fs::write(output, pdf_writer::text_to_pdf(&text)?).map_err(|e| format!("не вдалося створити тимчасовий файл ({e})."))
+}
+
+/// Word бачить лише файл, з якого прибрано зовнішні адреси.
+fn guarded_word_to_pdf(path: &Path, kind: FileKind, output: &Path, word: &mut Option<Word>) -> Result<(), String> {
+    let copy = output.with_extension("docx");
+    let changed = word_guard::prepare(path, kind, &copy)?;
+    let result = word_to_pdf(if changed { &copy } else { path }, output, word);
+    let _ = fs::remove_file(copy);
+    result
 }
 
 fn word_to_pdf(path: &Path, output: &Path, word: &mut Option<Word>) -> Result<(), String> {
@@ -129,12 +138,39 @@ fn libre_office() -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+/// Окремий профіль LibreOffice: макроси вимкнено, посилання самі не оновлюються.
+const LIBRE_OFFICE_SAFE: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<oor:items xmlns:oor="http://openoffice.org/2001/registry" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+<item oor:path="/org.openoffice.Office.Common/Security/Scripting"><prop oor:name="DisableMacrosExecution" oor:op="fuse"><value>true</value></prop></item>
+<item oor:path="/org.openoffice.Office.Common/Security/Scripting"><prop oor:name="MacroSecurityLevel" oor:op="fuse"><value>3</value></prop></item>
+<item oor:path="/org.openoffice.Office.Common/Security/Scripting"><prop oor:name="BlockUntrustedRefererLinks" oor:op="fuse"><value>true</value></prop></item>
+<item oor:path="/org.openoffice.Office.Writer/Content/Update"><prop oor:name="Link" oor:op="fuse"><value>0</value></prop></item>
+</oor:items>"#;
+
+fn file_url(path: &Path) -> String {
+    let mut url = "file:///".to_owned();
+    for b in path.to_string_lossy().replace('\\', "/").bytes() {
+        if b.is_ascii_alphanumeric() || b"/:-._~".contains(&b) {
+            url.push(b.into());
+        } else {
+            url.push_str(&format!("%{b:02X}"));
+        }
+    }
+    url
+}
+
 fn libre_office_to_pdf(path: &Path, output: &Path) -> Result<(), String> {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let program = libre_office().ok_or("LibreOffice не знайдено.")?;
     // Власна папка: LibreOffice сам називає результат за іменем джерела.
     let dir = output.with_extension("dir");
+    let profile = dir.join("profile");
+    let user = profile.join("user");
+    fs::create_dir_all(&user)
+        .and_then(|()| fs::write(user.join("registrymodifications.xcu"), LIBRE_OFFICE_SAFE))
+        .map_err(|e| format!("не вдалося створити тимчасовий файл ({e})."))?;
     let run = Command::new(program)
+        .arg(format!("-env:UserInstallation={}", file_url(&profile)))
         .args(["--headless", "--norestore", "--convert-to", "pdf", "--outdir"])
         .arg(&dir)
         .arg(path)
@@ -160,8 +196,14 @@ mod tests {
 
     fn convert(files: &[&Path]) -> Vec<Result<Input, String>> {
         let (tx, rx) = channel();
-        Service::start().convert(files.iter().map(|p| p.to_path_buf()).collect(), move |r| tx.send(r).unwrap());
-        rx.recv().unwrap()
+        let service = Service::start();
+        service.convert(files.iter().map(|p| p.to_path_buf()).collect(), move |r| tx.send(r).unwrap());
+        let results = rx.recv().unwrap();
+        // Наступне завдання починається, лише коли Word попереднього закрито: інакше він пережив би тест.
+        let (tx, rx) = channel();
+        service.convert(Vec::new(), move |_| tx.send(()).unwrap());
+        rx.recv().unwrap();
+        results
     }
 
     fn next(events: &Receiver<EngineEvent>) -> EngineEvent {
@@ -257,6 +299,51 @@ mod tests {
         assert_eq!(text.text(0..usize::MAX).trim(), "Page two");
         engine.close("d".into());
         while !matches!(next(&events), EngineEvent::Closed { .. }) {}
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Документ Word, який просить завантажити шаблон і картинку, не дістається до сервера.
+    #[test]
+    fn word_does_not_reach_the_network() {
+        use std::{io::Write, net::TcpListener};
+        const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        server.set_nonblocking(true).unwrap();
+        let address = format!("http://{}", server.local_addr().unwrap());
+        let dir = std::env::temp_dir().join(format!("pdfws-guard-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("лист.docx");
+        let mut zip = zip::ZipWriter::new(File::create(&file).unwrap());
+        let mut part = |name: &str, text: String| {
+            zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(text.as_bytes()).unwrap();
+        };
+        let main = "application/vnd.openxmlformats-officedocument.wordprocessingml";
+        part("[Content_Types].xml", format!(
+            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/word/document.xml" ContentType="{main}.document.main+xml"/><Override PartName="/word/settings.xml" ContentType="{main}.settings+xml"/></Types>"#
+        ));
+        let links = |items: &str| format!(r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{items}</Relationships>"#);
+        part("_rels/.rels", links(&format!(r#"<Relationship Id="rId1" Type="{REL}/officeDocument" Target="word/document.xml"/>"#)));
+        part("word/_rels/document.xml.rels", links(&format!(
+            r#"<Relationship Id="rId2" Type="{REL}/settings" Target="settings.xml"/><Relationship Id="rId9" Type="{REL}/image" Target="{address}/p.png" TargetMode="External"/>"#
+        )));
+        part("word/_rels/settings.xml.rels", links(&format!(r#"<Relationship Id="rId1" Type="{REL}/attachedTemplate" Target="{address}/t.dotm" TargetMode="External"/>"#)));
+        let space = format!(r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="{REL}""#);
+        part("word/settings.xml", format!(r#"<?xml version="1.0"?><w:settings {space}><w:attachedTemplate r:id="rId1"/></w:settings>"#));
+        part("word/document.xml", format!(
+            r#"<?xml version="1.0"?><w:document {space} xmlns:v="urn:schemas-microsoft-com:vml"><w:body><w:p><w:r><w:t>Hello</w:t></w:r></w:p><w:p><w:r><w:pict><v:shape style="width:50pt;height:50pt"><v:imagedata r:id="rId9"/></v:shape></w:pict></w:r></w:p></w:body></w:document>"#
+        ));
+        zip.finish().unwrap();
+        let rtf = dir.join("лист.rtf");
+        fs::write(&rtf, format!(r"{{\rtf1{{\*\template {address}/t.dotm}}Hello}}")).unwrap();
+
+        let results = convert(&[&file, &rtf]);
+        assert!(results[1].as_ref().is_err_and(|e| e.contains("зовнішньої адреси")), "{:?}", results[1]);
+        assert!(server.accept().is_err(), "Word звернувся до сервера");
+        match &results[0] {
+            Ok(input) => fs::remove_file(&input.path).unwrap(),
+            Err(e) => assert!(e.contains("потрібен Microsoft Word"), "{e}"),
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -37,6 +37,7 @@ use crate::{
         Slot, Stamping,
         panel::{self as stamp_ui, Draft as StampDraft, Panel as StampPanel, Subject},
     },
+    threats::{self, Findings},
     updater::{Presence, Session, State as UpdateState, Updater},
     viewer::{self, Action, TextureCache, View, Zoom},
 };
@@ -82,6 +83,8 @@ struct Tab {
     /// Файл має вбудований цифровий підпис.
     signed: bool,
     kep: Option<Kep>,
+    /// Активний вміст документа і чи впізнав антивірус вірус.
+    threat: Option<(Findings, bool)>,
     /// Чому підпис поруч із документом не перевірено.
     kep_note: Option<String>,
     saving: bool,
@@ -396,6 +399,16 @@ impl App {
                         tab.kep_note = Some(text);
                     }
                 }
+                UiMessage::Suspicious { id, findings, malware } => {
+                    if let Some(tab) = self.tab_mut(&id) {
+                        tab.threat = Some((findings, malware));
+                    }
+                }
+                UiMessage::Cleaned(Ok(path)) => {
+                    self.show_message(ctx, "Безпечну копію збережено й відкрито.", 5.0);
+                    self.open_paths(vec![path]);
+                }
+                UiMessage::Cleaned(Err(e)) => self.show_message(ctx, &e, 12.0),
                 UiMessage::KeyAliases(names) => self.signer.set_aliases(names),
                 UiMessage::KeyDevices(devices) => self.signer.set_devices(devices),
                 UiMessage::KeyOpened(result) => self.key_opened(ctx, result),
@@ -445,6 +458,7 @@ impl App {
                             OpenError::Password { wrong } => {
                                 TabState::Password { input: String::new(), wrong, focus: true }
                             }
+                            OpenError::Unsupported(_) if threats::is_program(&tab.path) => TabState::Failed(PROGRAM.into()),
                             OpenError::Unsupported(kind) => TabState::Failed(unsupported_text(kind).into()),
                             OpenError::Failed(text) => TabState::Failed(text),
                         };
@@ -796,6 +810,7 @@ impl App {
             converted: false,
             signed: false,
             kep: None,
+            threat: None,
             kep_note: None,
             saving: false,
             close_after_save: false,
@@ -1337,6 +1352,31 @@ impl App {
         let scan = self.new_scan.as_ref().is_some_and(|s| s.id == *id);
         if let Some(view) = tab.view().filter(|_| !scan) {
             self.recent.add(Recent { signed, ..Recent::new(&tab.path, view.page_count()) });
+        }
+    }
+
+    /// Попередження про скрипти, команди запуску й вкладені програми.
+    fn threat_banner(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
+        let Some(tab) = self.tabs.get_mut(self.active) else { return };
+        let Some((findings, malware)) = &tab.threat else { return };
+        let c = look::colors(ui);
+        let tint = if *malware || findings.is_dangerous() { c.bad } else { c.warn };
+        let answer = if *malware { "АНТИВІРУС УПІЗНАВ ВІРУС. " } else { "" };
+        let text = format!("{answer}{}", findings.text());
+        let (mut hide, mut copy) = (false, false);
+        look::banner(ui, "threat", tint, icons::WARN, &text, |ui| {
+            hide = ui.button("Сховати").clicked();
+            let hint = "Новий PDF без скриптів, команд і вкладених файлів. Сторінки лишаються, вбудований підпис - ні.";
+            copy = ui.button("Зберегти безпечну копію").on_hover_text(hint).clicked();
+        });
+        if hide {
+            tab.threat = None;
+        }
+        if copy && let Some(pages) = tab.view().map(|v| v.model().pages().clone()) {
+            let (id, name) = (tab.id.clone(), format!("{} (безпечна копія).pdf", stem(&tab.path)));
+            if let Some(target) = pick_target(frame, "Зберегти безпечну копію", &tab.path, &name) {
+                self.docs.save_clean(&id, pages, target);
+            }
         }
     }
 
@@ -2415,6 +2455,9 @@ impl App {
             });
             ui.label(RichText::new("У Google надсилаються лише фрагменти, які ви розпізнаєте через ШІ.").weak());
             ui.separator();
+            ui.label(look::bold("Захист від шкідливих файлів", 14.0));
+            ui.label("Скрипти (JavaScript) і запуск програм із PDF, макроси Word: завжди вимкнено.");
+            ui.separator();
             ui.label(look::bold("Файли .pdf, .p7s і .asice у Windows", 14.0));
             if self.registered {
                 ui.label("Програма є у списку «Відкрити за допомогою».");
@@ -2740,6 +2783,7 @@ impl eframe::App for App {
         self.sign_panel(ui, frame, stamp_keys);
         self.search_panel(ui);
         self.scan_banner(ui);
+        self.threat_banner(ui, frame);
         self.kep_banner(ui);
         let home = self.tabs.get(self.active).is_none();
         let original = egui::CentralPanel::no_frame()
@@ -2796,6 +2840,9 @@ impl eframe::App for App {
         }
     }
 }
+
+const PROGRAM: &str = "Це не документ, а програма або скрипт. Тут його не запущено.\n\
+    Якщо файл надійшов поштою, не відкривайте його подвійним клацанням: так поширюють віруси.";
 
 fn unsupported_text(kind: FileKind) -> &'static str {
     match kind {

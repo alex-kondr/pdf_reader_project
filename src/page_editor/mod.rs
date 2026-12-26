@@ -3,6 +3,7 @@
 pub mod converters;
 pub mod images;
 mod word;
+mod word_guard;
 
 use crate::{
     look::{self, icons},

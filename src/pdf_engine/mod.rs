@@ -22,7 +22,7 @@ use page_model::{Page, Pages};
 use shrink::{Shrink, Step};
 use sniffer::FileKind;
 use stamping::{Badge, StampReply, StampRequest, Stamps};
-use crate::stamps::Stamping;
+use crate::{stamps::Stamping, threats::{Findings, Scanner, antivirus}};
 use sha2::{Digest, Sha256};
 use text_layer::{PageText, PtRect, RawChar};
 use std::{
@@ -150,6 +150,8 @@ pub enum OpenError {
 
 pub enum EngineEvent {
     Opened { id: DocId, info: DocInfo },
+    /// У документі є активний вміст. `file` - сам файл для антивіруса, порожній, якщо завеликий.
+    Suspicious { id: DocId, findings: Findings, file: Vec<u8> },
     OpenFailed { id: DocId, error: OpenError },
     /// Документ закрито, дескриптор файлу вже звільнено.
     Closed { id: DocId },
@@ -210,6 +212,13 @@ struct Job {
     pages: Pages,
     source: Source,
     out: Extracted,
+}
+
+/// Пошук активного вмісту: порціями, коли рушію більше нічого робити.
+struct Check {
+    doc: DocId,
+    at: u64,
+    scanner: Scanner,
 }
 
 /// Сторінка для пошуку: спершу її текст, а якщо це скан - зображення для OCR.
@@ -340,6 +349,7 @@ enum Task {
     Extract(Job),
     Shrink(Box<Shrink>),
     LookUp(Lookup),
+    Check(Check),
 }
 
 fn run(dll: &Path, shared: &Shared, on_event: impl Fn(EngineEvent)) {
@@ -352,6 +362,7 @@ fn run(dll: &Path, shared: &Shared, on_event: impl Fn(EngineEvent)) {
     let mut shrink_turn = true;
     let mut lookup_turn = true;
     let mut stamps = Stamps::new(crate::stamps::dir());
+    let mut checks: VecDeque<Check> = VecDeque::new();
 
     loop {
         let task = {
@@ -385,6 +396,9 @@ fn run(dll: &Path, shared: &Shared, on_event: impl Fn(EngineEvent)) {
                     queue.rendering = Some(r.clone());
                     break Task::Render(r);
                 }
+                if let Some(c) = checks.pop_front() {
+                    break Task::Check(c);
+                }
                 queue = shared.1.wait(queue).unwrap();
             }
         };
@@ -399,6 +413,7 @@ fn run(dll: &Path, shared: &Shared, on_event: impl Fn(EngineEvent)) {
                     Ok(doc) => {
                         let info = doc.info();
                         docs.insert(id.clone(), doc);
+                        checks.push_back(Check { doc: id.clone(), at: 0, scanner: Scanner::default() });
                         EngineEvent::Opened { id, info }
                     }
                     Err(error) => EngineEvent::OpenFailed { id, error },
@@ -423,6 +438,10 @@ fn run(dll: &Path, shared: &Shared, on_event: impl Fn(EngineEvent)) {
                     on_event(match doc.save(api, &pages, &target, copy, stamp) {
                         Ok(()) => {
                             let info = (!copy).then(|| doc.info());
+                            // Документ тепер живе в іншому файлі: недочитану перевірку починаємо спочатку.
+                            if let Some(check) = checks.iter_mut().find(|c| c.doc == id).filter(|_| !copy) {
+                                *check = Check { doc: id.clone(), at: 0, scanner: Scanner::default() };
+                            }
                             EngineEvent::Saved { id, path: target, info, stamped: stamping.map(|s| s.number) }
                         }
                         Err(error) => EngineEvent::SaveFailed { id, error },
@@ -505,6 +524,25 @@ fn run(dll: &Path, shared: &Shared, on_event: impl Fn(EngineEvent)) {
                     let scan = doc.and_then(|(d, api)| d.needs_ocr(api, page, &text).then(|| d.scan_page(api, page, &text)));
                     EngineEvent::Searchable { id, page, token, text: Arc::new(text), scan }
                 });
+            }
+            Task::Check(mut check) => {
+                // Документ могли вже закрити.
+                let Some((doc, api)) = docs.get(&check.doc).and_then(|d| d.sources.get(&0)).zip(pdfium.as_ref().ok()) else { continue };
+                if doc.check_step(&mut check) {
+                    checks.push_front(check);
+                    continue;
+                }
+                let findings = doc.findings(api, check.scanner.found);
+                if !findings.is_empty() {
+                    let mut file = Vec::new();
+                    if doc.file_size <= antivirus::MAX_SIZE {
+                        file.resize(doc.file_size as usize, 0);
+                        if read_exact_at(doc.file(), 0, &mut file).is_err() {
+                            file.clear();
+                        }
+                    }
+                    on_event(EngineEvent::Suspicious { id: check.doc, findings, file });
+                }
             }
             Task::Render(request) => {
                 if let (Some(doc), Ok(api)) = (docs.get_mut(&request.doc).and_then(|d| d.source(request.page)), &pdfium) {
@@ -810,6 +848,37 @@ impl OpenDocument {
         unsafe { &(*self.reader).file }
     }
 
+    /// Переглядає наступну порцію файлу. `false` - файл закінчився.
+    fn check_step(&self, check: &mut Check) -> bool {
+        const PORTION: usize = 2 << 20;
+        let mut data = vec![0; PORTION];
+        let read = self.file().seek_read(&mut data, check.at).unwrap_or(0);
+        check.at += read as u64;
+        check.scanner.feed(&data[..read]);
+        read > 0
+    }
+
+    /// Доповнює знайдене тим, що знає сам PDFium: він читає й зашифровані документи.
+    fn findings(&self, api: &Pdfium, mut found: Findings) -> Findings {
+        const NAMES: c_int = 50;
+        // SAFETY: документ відкрито, розмір буфера - у байтах.
+        unsafe {
+            found.script |= (api.FPDFDoc_GetJavaScriptActionCount)(self.handle) > 0;
+            for i in 0..(api.FPDFDoc_GetAttachmentCount)(self.handle).min(NAMES) {
+                let attachment = (api.FPDFDoc_GetAttachment)(self.handle, i);
+                if attachment.is_null() {
+                    continue;
+                }
+                let mut name = [0u16; 512];
+                let size = (api.FPDFAttachment_GetName)(attachment, name.as_mut_ptr(), size_of_val(&name) as c_ulong) as usize;
+                let name = String::from_utf16_lossy(&name[..(size / 2).saturating_sub(1).min(511)]);
+                found.attachment = true;
+                found.names.push(if name.is_empty() { "без назви".into() } else { name });
+            }
+        }
+        found
+    }
+
     fn page(&mut self, api: &Pdfium, index: usize) -> Option<ffi::Page> {
         if let Some(at) = self.pages.iter().position(|(i, _)| *i == index) {
             let entry = self.pages.remove(at);
@@ -1090,6 +1159,28 @@ mod tests {
         let ink = (65..255).flat_map(|y| (842 - 142..842 - 112).map(move |x| (y * 842 + x) * 4));
         assert!(ink.filter(|i| turned[*i] < 100).count() > 50, "поворот має бути за годинниковою стрілкою");
         doc.close(&api);
+    }
+
+    #[test]
+    fn active_content_is_reported() {
+        let _guard = PDFIUM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let path = std::env::temp_dir().join(format!("pdfws-active-{}.pdf", std::process::id()));
+        std::fs::write(&path, crate::threats::suspicious()).unwrap();
+        let (tx, events) = channel();
+        let engine = Engine::start(root.join("libs/pdfium.dll"), move |e| drop(tx.send(e)));
+        let next = || events.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+        engine.open("clean".into(), Input { path: root.join("tests/fixtures/text_and_scan.pdf"), temporary: false }, None);
+        assert!(matches!(next(), EngineEvent::Opened { .. }));
+        engine.open("bad".into(), Input { path: path.clone(), temporary: false }, None);
+        assert!(matches!(next(), EngineEvent::Opened { .. }));
+        // Про звичайний документ подій немає.
+        let EngineEvent::Suspicious { id, findings, file } = next() else { panic!("очікувалося попередження") };
+        assert_eq!((&*id, &findings.names[..]), ("bad", &["invoice.vbs".to_owned()][..]));
+        assert!(findings.script && findings.launch && findings.send && findings.is_dangerous());
+        assert_eq!(file, std::fs::read(&path).unwrap());
+        engine.stop();
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

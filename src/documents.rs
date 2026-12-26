@@ -24,6 +24,7 @@ use crate::{
     printing::{self, Failure, Options, Paper, Sheet},
     scanner::{self, Device, Driver, Profile, Scan},
     stamps::Stamping,
+    threats::{self, Findings, antivirus},
     text_store::{Reading, Store},
     viewer,
     win_pipe::BrokerLock,
@@ -81,6 +82,10 @@ pub enum UiMessage {
     /// `converted` - у документа ще немає власного PDF-файлу.
     Opened { id: DocId, info: pdf_engine::DocInfo, converted: bool },
     OpenFailed { id: DocId, error: OpenError },
+    /// У документі є активний вміст; `malware` - антивірус упізнав вірус.
+    Suspicious { id: DocId, findings: Findings, malware: bool },
+    /// Записано копію без активного вмісту.
+    Cleaned(Result<PathBuf, String>),
     Closed(DocId),
     Rendered(RenderedImage),
     Text { id: DocId, page: Page, text: Arc<PageText> },
@@ -580,6 +585,31 @@ impl Documents {
         });
     }
 
+    /// Записує в `target` копію сторінок без скриптів, команд і вкладень; відповідь - `UiMessage::Cleaned`.
+    pub fn save_clean(self: &Arc<Self>, id: &DocId, pages: Pages, target: PathBuf) {
+        let docs = self.clone();
+        let draft = match converters::temp_pdf() {
+            Ok(draft) => draft,
+            Err(e) => return self.notify(UiMessage::Cleaned(Err(format!("Не вдалося створити тимчасовий файл: {e}")))),
+        };
+        self.engine().export(id.clone(), pages, draft.clone(), None, move |exported| {
+            std::thread::spawn(move || {
+                let write = || {
+                    exported?;
+                    let pdf = fs::read(&draft).map_err(|e| format!("Не вдалося прочитати тимчасовий файл: {e}"))?;
+                    // Розбирач має справу з ворожим файлом.
+                    let copy = std::panic::catch_unwind(|| threats::clean(&pdf))
+                        .unwrap_or_else(|_| Err("Не вдалося створити безпечну копію: файл пошкоджено.".into()))?;
+                    fs::write(&target, copy).map_err(|e| format!("Не вдалося записати файл: {e}"))?;
+                    Ok(target)
+                };
+                let result = write();
+                let _ = fs::remove_file(&draft);
+                docs.notify(UiMessage::Cleaned(result));
+            });
+        });
+    }
+
     pub fn retry_with_password(&self, id: &DocId, password: String) {
         let path = self.entries.lock().unwrap().iter_mut().find(|e| e.id == *id).map(|e| {
             e.private = true;
@@ -840,6 +870,15 @@ impl Documents {
                 if let Some((size, ppp)) = viewport {
                     self.set_wanted(vec![viewer::first_request(&id, pages, size, ppp)]);
                 }
+            }
+            EngineEvent::Suspicious { id, findings, file } => {
+                self.notify(UiMessage::Suspicious { id: id.clone(), findings: findings.clone(), malware: false });
+                let docs = self.clone();
+                std::thread::spawn(move || {
+                    if antivirus::is_malware(&file, &id) == Some(true) {
+                        docs.notify(UiMessage::Suspicious { id, findings, malware: true });
+                    }
+                });
             }
             EngineEvent::OpenFailed {
                 id,

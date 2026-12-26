@@ -17,6 +17,7 @@ pub type Bitmap = *mut c_void;
 pub type TextPage = *mut c_void;
 pub type Form = *mut c_void;
 pub type PageObject = *mut c_void;
+pub type Attachment = *mut c_void;
 pub type XObject = *mut c_void;
 pub type ClipPath = *const c_void;
 pub type PathSegment = *const c_void;
@@ -236,6 +237,10 @@ pdfium_api! {
     fn FPDFPage_SetRotation(Page, c_int);
     fn FPDF_SaveAsCopy(Document, *mut FileWrite, c_ulong) -> c_int;
     fn FPDF_GetSignatureCount(Document) -> c_int;
+    fn FPDFDoc_GetJavaScriptActionCount(Document) -> c_int;
+    fn FPDFDoc_GetAttachmentCount(Document) -> c_int;
+    fn FPDFDoc_GetAttachment(Document, c_int) -> Attachment;
+    fn FPDFAttachment_GetName(Attachment, *mut u16, c_ulong) -> c_ulong;
     fn FPDF_DestroyLibrary();
     fn FPDF_LoadMemDocument64(*const c_void, usize, *const c_char) -> Document;
     fn FPDF_GetPageBoundingBox(Page, *mut RectF) -> c_int;

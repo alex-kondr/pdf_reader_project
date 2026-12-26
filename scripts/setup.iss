@@ -49,6 +49,7 @@ Name: "kep"; Description: "Підпис КЕП: програма «ІІТ Кор
 Name: "context"; Description: "Пошук за змістом: знаходить потрібне місце, навіть якщо слова інші (завантажиться 140 МБ)"; Types: custom; ExtraDiskSpaceRequired: 150000000
 
 [Tasks]
+Name: "default"; Description: "PDF-переглядач за замовчуванням (наприкінці Windows попросить підтвердити вибір)"
 Name: "desktop"; Description: "Ярлик на робочому столі"
 Name: "types"; Description: "Додати до «Відкрити за допомогою» для файлів .pdf, .p7s і .asice"
 
@@ -60,7 +61,7 @@ Name: "{userprograms}\{#AppName}"; Filename: "{app}\{#Exe}"
 Name: "{userdesktop}\{#AppName}"; Filename: "{app}\{#Exe}"; Tasks: desktop
 
 [Run]
-Filename: "{app}\{#Exe}"; Parameters: "--register"; Tasks: types; StatusMsg: "Реєстрація типів файлів..."
+Filename: "{app}\{#Exe}"; Parameters: "--register"; Tasks: types or default; StatusMsg: "Реєстрація типів файлів..."
 Filename: "{app}\{#Exe}"; Description: "Запустити {#AppName}"; Flags: postinstall nowait skipifsilent
 
 [UninstallRun]
@@ -179,6 +180,34 @@ begin
   AddModule('--install-scan-module', ScanFile, 'Встановлення модуля сканування...', 'Модуль сканування не встановлено.');
   AddModule('--install-context-module', ContextDir, 'Встановлення модуля пошуку за змістом...', 'Модуль пошуку за змістом не встановлено.');
   AddModule('--install-kep', KepFile, 'Завершіть встановлення у вікні ІІТ...', 'Програму ІІТ не встановлено.');
+end;
+
+function IsDefault: Boolean;
+var
+  Key, Id: String;
+begin
+  Key := 'Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.pdf\';
+  Result := (RegQueryStringValue(HKCU, Key + 'UserChoiceLatest\ProgId', 'ProgId', Id) or
+    RegQueryStringValue(HKCU, Key + 'UserChoice', 'ProgId', Id)) and (Id = 'PdfWorkstation.Pdf');
+end;
+
+{ Типову програму Windows дозволяє змінити лише самому користувачу, тому показуємо йому потрібну сторінку. }
+procedure CurPageChanged(Page: Integer);
+var
+  Steps: String;
+  Code: Integer;
+begin
+  if (Page <> wpFinished) or WizardSilent or not WizardIsTaskSelected('default') or IsDefault then
+    Exit;
+  if GetWindowsVersion >= $0A0055F0 then { Windows 11 }
+    Steps := '1. Натисніть рядок під написом «.pdf».' + #13#10 + '2. Виберіть «{#AppName}» і підтвердьте.'
+  else
+    Steps := '1. Унизу натисніть «Вибрати стандартні програми за типом файлу».' + #13#10 +
+      '2. Знайдіть «.pdf», натисніть програму поруч і виберіть «{#AppName}».';
+  WizardForm.FinishedLabel.Caption := 'Програму встановлено. Щоб PDF відкривалися в ній, у налаштуваннях Windows:' + #13#10#13#10 + Steps;
+  MsgBox('Залишився один крок: Windows дозволяє вибрати програму для PDF лише вам.' + #13#10#13#10 +
+    'Зараз відкриються налаштування Windows.' + #13#10 + Steps, mbInformation, MB_OK);
+  ShellExec('open', 'ms-settings:defaultapps?registeredAppUser=PdfWorkstation', '', '', SW_SHOWNORMAL, ewNoWait, Code);
 end;
 
 procedure CurUninstallStepChanged(Step: TUninstallStep);

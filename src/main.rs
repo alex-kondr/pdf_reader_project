@@ -27,6 +27,7 @@ mod stamps;
 mod start;
 mod text_clean;
 mod text_store;
+mod threats;
 mod updater;
 mod viewer;
 mod win_pipe;
@@ -45,6 +46,7 @@ use std::{
 use win_pipe::BrokerLock;
 use windows::Win32::{
     Foundation::RECT,
+    System::LibraryLoader::SetDllDirectoryW,
     UI::{
         HiDpi::GetDpiForSystem,
         WindowsAndMessaging::{
@@ -129,6 +131,8 @@ fn install_panic_log() {
 
 fn main() {
     install_panic_log();
+    // Поточна папка - це часто «Завантаження»: підкладених там DLL програма не шукатиме.
+    let _ = unsafe { SetDllDirectoryW(windows::core::w!("")) };
     let own: Vec<_> = std::env::args_os().skip(1).collect();
     if own.first().is_some_and(|a| a == scanner::wia::FLAG) {
         return scanner::wia::work(&own[1..]);

@@ -35,10 +35,10 @@ impl Slot {
 
     pub fn name(self) -> &'static str {
         match self {
-            Self::Kep => "КЕП",
-            Self::NoKep => "Без КЕП",
-            Self::Incoming => "Вх",
-            Self::IncomingEmail => "Вх електронна",
+            Self::Kep => tr!("КЕП", "Signed (КЕП)"),
+            Self::NoKep => tr!("Без КЕП", "Not signed (Без КЕП)"),
+            Self::Incoming => tr!("Вх", "Incoming (Вх)"),
+            Self::IncomingEmail => tr!("Вх електронна", "By email (Вх)"),
         }
     }
 

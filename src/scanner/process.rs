@@ -77,7 +77,7 @@ pub fn run(
     mut line: impl FnMut(String),
 ) -> Result<End, String> {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let failed = |e: String| format!("Не вдалося запустити модуль сканування: {e}");
+    let failed = |e: String| trf!("Не вдалося запустити модуль сканування: {e}", "Could not start the scanning module: {e}");
     let job = Job::new().map_err(|e| failed(e.message()))?;
     let mut child = command
         .stdin(Stdio::null())
@@ -91,7 +91,7 @@ pub fn run(
         let _ = child.kill();
         return Err(failed(e.message()));
     }
-    let output = child.stdout.take().ok_or("немає зв'язку з модулем сканування")?;
+    let output = child.stdout.take().ok_or(tr!("немає зв'язку з модулем сканування", "no connection with the scanning module"))?;
     let (tx, rx) = channel();
     thread::spawn(move || {
         let mut output = BufReader::new(output);

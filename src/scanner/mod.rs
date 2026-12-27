@@ -33,7 +33,7 @@ impl Driver {
         match self {
             Self::Twain => "TWAIN",
             Self::Wia => "WIA",
-            Self::Escl => "мережа",
+            Self::Escl => tr!("мережа", "network"),
         }
     }
 }
@@ -120,7 +120,7 @@ impl Profile {
             name = start;
         }
         if name.is_empty() {
-            "Сканер".into()
+            tr!("Сканер", "Scanner").into()
         } else if name.chars().count() > LIMIT {
             let short: String = name.chars().take(LIMIT - 1).collect();
             format!("{}…", short.trim_end())
@@ -139,9 +139,9 @@ pub fn titles(profiles: &[Profile]) -> Vec<String> {
     for (i, p) in profiles.iter().enumerate().filter(|(_, p)| own(p).is_none()) {
         if repeated(&plain, i) {
             titles[i] += match p.source {
-                Source::Glass => " (скло)",
-                Source::Feeder => " (податчик)",
-                Source::Duplex => " (двостороннє)",
+                Source::Glass => tr!(" (скло)", " (glass)"),
+                Source::Feeder => tr!(" (податчик)", " (feeder)"),
+                Source::Duplex => tr!(" (двостороннє)", " (two-sided)"),
             };
         }
     }
@@ -175,7 +175,7 @@ pub fn devices(driver: Driver, cancel: &AtomicBool) -> Result<Vec<Device>, Strin
         names.insert(line);
     })?;
     if end == End::TimedOut && driver != Driver::Escl {
-        return Err(format!("Драйвер {} не відповідає.", driver.label()));
+        return Err(trf!("Драйвер {} не відповідає.", "The {} driver is not responding.", driver.label()));
     }
     Ok(names.into_iter().map(|name| Device { driver, name }).collect())
 }
@@ -221,11 +221,11 @@ fn scan_with(
     cancel: &AtomicBool,
     mut progress: impl FnMut(usize),
 ) -> Result<Option<Scan>, String> {
-    let folder = Folder::new().map_err(|e| format!("Не вдалося створити тимчасову папку: {e}"))?;
+    let folder = Folder::new().map_err(|e| trf!("Не вдалося створити тимчасову папку: {e}", "Could not create a temporary folder: {e}"))?;
     let (mut command, encoding) = match (module, profile.driver) {
         (Some(exe), _) => (naps2::scan_command(&exe, profile, &folder.0), Encoding::Oem),
         (None, Driver::Wia) => (wia::scan_command(profile, &folder.0).map_err(|e| e.to_string())?, Encoding::Utf8),
-        (None, _) => return Err("Для цього сканера потрібен модуль сканування. Завантажте його у вікні налаштування сканерів.".into()),
+        (None, _) => return Err(tr!("Для цього сканера потрібен модуль сканування. Завантажте його у вікні налаштування сканерів.", "This scanner needs the scanning module. Download it in the scanner settings window.").into()),
     };
     // Доки пристрій не знайдено, чекаємо недовго; далі - скільки треба для всієї пачки.
     let started = AtomicBool::new(false);
@@ -239,18 +239,18 @@ fn scan_with(
     })?;
     match end {
         End::Cancelled => return Ok(None),
-        End::TimedOut => return Err("Сканер не відповідає. Перевірте, чи його ввімкнено й під'єднано.".into()),
+        End::TimedOut => return Err(tr!("Сканер не відповідає. Перевірте, чи його ввімкнено й під'єднано.", "The scanner is not responding. Check that it is turned on and connected.").into()),
         End::Exited => {}
     }
     let mut files: Vec<PathBuf> = fs::read_dir(&folder.0).map_err(|e| e.to_string())?.flatten().map(|e| e.path()).collect();
     files.sort();
     let error = (!errors.is_empty()).then(|| errors.join(" "));
     if files.is_empty() {
-        return Err(error.unwrap_or_else(|| "Сканер не передав жодної сторінки.".into()));
+        return Err(error.unwrap_or_else(|| tr!("Сканер не передав жодної сторінки.", "The scanner did not send any pages.").into()));
     }
     // SAFETY: COM цього потоку; повторна ініціалізація нешкідлива.
     let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-    let pdf = converters::temp_pdf().map_err(|e| format!("Не вдалося створити тимчасовий файл: {e}"))?;
+    let pdf = converters::temp_pdf().map_err(|e| trf!("Не вдалося створити тимчасовий файл: {e}", "Could not create a temporary file: {e}"))?;
     let mut blank = BTreeSet::new();
     let result = images::scans_to_pdf(&files, &pdf, profile.dpi as f32, |i, gray, width, dpi| {
         if profile.skip_blank && blank_filter::is_blank(gray, width, dpi, blank_limit) {
@@ -259,7 +259,7 @@ fn scan_with(
     });
     if let Err(e) = result {
         let _ = fs::remove_file(&pdf);
-        return Err(format!("Не вдалося зібрати PDF зі сканів: {e}"));
+        return Err(trf!("Не вдалося зібрати PDF зі сканів: {e}", "Could not make a PDF from the scans: {e}"));
     }
     Ok(Some(Scan { pdf, blank, error }))
 }

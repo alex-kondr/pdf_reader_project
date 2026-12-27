@@ -110,7 +110,7 @@ impl Panel {
         self.authorities = client::authorities(&client::default_store()).into_iter().filter_map(|a| a.issuer_cns.into_iter().next()).collect();
         self.authorities.sort();
         if !client::is_available() {
-            self.error = Some(client::NO_LIBRARY.into());
+            self.error = Some(client::no_library().into());
         }
     }
 
@@ -143,7 +143,7 @@ impl Panel {
                 self.state = State::Idle;
                 self.focus = true;
                 self.error = Some(match e.trouble {
-                    Trouble::Password => "Невірний пароль, або вибраний файл не є ключем.".into(),
+                    Trouble::Password => tr!("Невірний пароль, або вибраний файл не є ключем.", "Wrong password, or the chosen file is not a key.").into(),
                     _ => e.text,
                 });
                 false
@@ -163,7 +163,7 @@ impl Panel {
     /// Підписати не вдалося; ключ лишається відкритим.
     pub fn failed(&mut self, e: Failure) {
         self.no_timestamp = e.trouble == Trouble::Timestamp;
-        self.error = Some(if self.no_timestamp { format!("Сервер позначок часу не відповів. {}", e.text) } else { e.text });
+        self.error = Some(if self.no_timestamp { trf!("Сервер позначок часу не відповів. {}", "The timestamp server did not respond. {}", e.text) } else { e.text });
         self.ready_again();
     }
 
@@ -276,7 +276,7 @@ impl Panel {
     pub fn show(&mut self, ui: &mut Ui, settings: &KepSettings, shown: Shown, keys: bool) -> Vec<Answer> {
         let mut answers = Vec::new();
         let mut new = settings.clone();
-        if look::panel_title(ui, "Підписати КЕП", "Закрити (Esc)") {
+        if look::panel_title(ui, tr!("Підписати КЕП", "Sign electronically"), tr!("Закрити (Esc)", "Close (Esc)")) {
             answers.push(Answer::Close);
         }
         ui.add_space(6.0);
@@ -305,7 +305,7 @@ impl Panel {
             State::Opening | State::Signing(_) => {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label(if matches!(self.state, State::Opening) { "Читання ключа..." } else { "Підписання..." });
+                    ui.label(if matches!(self.state, State::Opening) { tr!("Читання ключа...", "Reading the key...") } else { tr!("Підписання...", "Signing...") });
                 });
             }
             State::Idle => {
@@ -314,7 +314,7 @@ impl Panel {
                     KeyKind::Device => !new.media_device.is_empty(),
                 };
                 let ready = keys && chosen && !self.password.is_empty();
-                let main = button(ui, "Підписати");
+                let main = button(ui, tr!("Підписати", "Sign"));
                 let clicked = look::wide(ui, ready, 38.0, main).on_hover_text("Enter").clicked();
                 if ready && (clicked || enter) {
                     self.error = None;
@@ -329,18 +329,18 @@ impl Panel {
                         d.ink.as_ref().zip(d.rect).is_some_and(|(i, r)| i.score(r, 0.0) > TOLERANCE)
                     });
                     if covers {
-                        ui.colored_label(ui.visuals().warn_fg_color, "⚠ Відмітка закриває вміст сторінки.");
+                        ui.colored_label(ui.visuals().warn_fg_color, tr!("⚠ Відмітка закриває вміст сторінки.", "⚠ The mark covers the page content."));
                     }
-                    ui.label("Перетягніть відмітку мишею, якщо потрібно, і підпишіть.");
+                    ui.label(tr!("Перетягніть відмітку мишею, якщо потрібно, і підпишіть.", "Drag the mark with the mouse if needed, then sign."));
                 }
-                let text = if self.no_timestamp { "Спробувати ще раз" } else { "Підписати" };
+                let text = if self.no_timestamp { tr!("Спробувати ще раз", "Try again") } else { tr!("Підписати", "Sign") };
                 let main = button(ui, text);
                 if look::wide(ui, keys && placed, 38.0, main).on_hover_text("Enter").clicked() || enter && placed {
                     answers.push(Answer::Sign { timestamp: true });
                 }
                 if self.no_timestamp {
-                    ui.label(RichText::new("Без позначки часу підпис складніше перевірити після завершення строку сертифіката.").weak());
-                    let plain = egui::Button::new("Підписати без позначки часу");
+                    ui.label(RichText::new(tr!("Без позначки часу підпис складніше перевірити після завершення строку сертифіката.", "Without a timestamp the signature is harder to verify after the certificate expires.")).weak());
+                    let plain = egui::Button::new(tr!("Підписати без позначки часу", "Sign without a timestamp"));
                     if look::wide(ui, placed, 32.0, plain).clicked() {
                         answers.push(Answer::Sign { timestamp: false });
                     }
@@ -354,19 +354,19 @@ impl Panel {
     }
 
     fn key_fields(&mut self, ui: &mut Ui, new: &mut KepSettings, answers: &mut Vec<Answer>) {
-        ui.label(look::bold("Ключ", 14.0));
+        ui.label(look::bold(tr!("Ключ", "Key"), 14.0));
         ui.horizontal(|ui| {
-            ui.radio_value(&mut new.key, KeyKind::File, "Файл");
-            ui.radio_value(&mut new.key, KeyKind::Device, "Токен або карта");
+            ui.radio_value(&mut new.key, KeyKind::File, tr!("Файл", "File"));
+            ui.radio_value(&mut new.key, KeyKind::Device, tr!("Токен або карта", "Token or card"));
         });
         match new.key {
             KeyKind::File => {
                 ui.horizontal(|ui| {
-                    if ui.button("Вибрати...").clicked() {
+                    if ui.button(tr!("Вибрати...", "Choose...")).clicked() {
                         answers.push(Answer::PickKey);
                     }
                     let name = Path::new(&new.key_path).file_name().map(|n| n.to_string_lossy().into_owned());
-                    ui.add(egui::Label::new(name.unwrap_or_else(|| "файл не вибрано".into())).truncate())
+                    ui.add(egui::Label::new(name.unwrap_or_else(|| tr!("файл не вибрано", "no file chosen").into())).truncate())
                         .on_hover_text(&new.key_path);
                 });
                 // Дані з налаштувань можуть стосуватися вже заміненого контейнера.
@@ -402,43 +402,43 @@ impl Panel {
                         });
                     }
                     None => {
-                        ui.label("Пошук токенів і карт...");
+                        ui.label(tr!("Пошук токенів і карт...", "Looking for tokens and cards..."));
                     }
                     _ => {
-                        ui.label("Токенів і карт не знайдено.");
+                        ui.label(tr!("Токенів і карт не знайдено.", "No tokens or cards found."));
                     }
                 }
-                if ui.small_button("Оновити список").clicked() {
+                if ui.small_button(tr!("Оновити список", "Refresh the list")).clicked() {
                     self.devices = None;
                 }
             }
         }
         ui.horizontal(|ui| {
-            ui.label("Пароль:");
+            ui.label(tr!("Пароль:", "Password:"));
             let field = egui::TextEdit::singleline(&mut *self.password).password(true).desired_width(f32::INFINITY);
             let field = ui.add(field);
             if std::mem::take(&mut self.focus) {
                 field.request_focus();
             }
         });
-        ui.label(RichText::new("Пароль не зберігається.").weak());
-        ui.collapsing("Надавач послуг", |ui| {
-            ui.label(RichText::new("Потрібен, лише якщо сертифікат ключа не знаходиться сам.").weak());
-            combo(ui, "kep-authority", &mut new.authority, &self.authorities, Some("Визначити автоматично"));
+        ui.label(RichText::new(tr!("Пароль не зберігається.", "The password is not stored.")).weak());
+        ui.collapsing(tr!("Надавач послуг", "Trust service provider"), |ui| {
+            ui.label(RichText::new(tr!("Потрібен, лише якщо сертифікат ключа не знаходиться сам.", "Needed only if the key certificate is not found automatically.")).weak());
+            combo(ui, "kep-authority", &mut new.authority, &self.authorities, Some(tr!("Визначити автоматично", "Detect automatically")));
         });
     }
 
     fn output_fields(&mut self, ui: &mut Ui, new: &mut KepSettings, shown: Shown, answers: &mut Vec<Answer>) {
-        ui.label(look::bold("Результат", 14.0));
+        ui.label(look::bold(tr!("Результат", "Result"), 14.0));
         for (format, text, hint) in [
-            (Format::Enveloped, "Один файл .pdf.p7s", "Документ усередині підпису"),
-            (Format::Detached, "PDF та окремий .p7s", "Обидва файли треба передавати разом"),
-            (Format::Asic, "Контейнер .asice", "Формат ASiC-E"),
+            (Format::Enveloped, tr!("Один файл .pdf.p7s", "One .pdf.p7s file"), tr!("Документ усередині підпису", "The document is inside the signature")),
+            (Format::Detached, tr!("PDF та окремий .p7s", "PDF and a separate .p7s"), tr!("Обидва файли треба передавати разом", "Both files must be sent together")),
+            (Format::Asic, tr!("Контейнер .asice", ".asice container"), tr!("Формат ASiC-E", "ASiC-E format")),
         ] {
             look::choice(ui, &mut new.format, format, text).on_hover_text(hint);
         }
         ui.add_space(4.0);
-        ui.checkbox(&mut new.badge, "Видима відмітка про КЕП на сторінці");
+        ui.checkbox(&mut new.badge, tr!("Видима відмітка про КЕП на сторінці", "Visible signature mark on the page"));
         if self.owner().is_some() {
             match (new.badge, self.draft.is_some()) {
                 (true, false) => self.add_badge(shown.last),
@@ -449,15 +449,15 @@ impl Panel {
         let Some(draft) = &mut self.draft else { return };
         let before = draft.page;
         ui.horizontal(|ui| {
-            ui.label("Сторінка:");
+            ui.label(tr!("Сторінка:", "Page:"));
             let mut number = draft.page + 1;
             if ui.add(egui::DragValue::new(&mut number).range(1..=shown.count)).changed() {
                 draft.page = number - 1;
             }
-            if ui.small_button("Поточна").clicked() {
+            if ui.small_button(tr!("Поточна", "Current")).clicked() {
                 draft.page = shown.current;
             }
-            if ui.small_button("Остання").clicked() {
+            if ui.small_button(tr!("Остання", "Last")).clicked() {
                 draft.page = shown.last;
             }
         });

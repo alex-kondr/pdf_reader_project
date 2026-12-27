@@ -13,6 +13,7 @@ use eframe::egui::{
     self, Color32, ColorImage, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, pos2,
     vec2,
 };
+use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, sync::Arc};
 
 /// Точок інтерфейсу на пункт PDF за масштабу 100%.
@@ -27,13 +28,21 @@ const MAX_WHOLE_PAGE: f64 = 3000.0;
 const DETAIL_GRID: f64 = 256.0;
 const PREFETCH: usize = 2;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Zoom {
     /// По ширині, але не більше 140%.
     Auto,
     FitWidth,
     FitPage,
     Custom(f64),
+}
+
+/// Що саме було на екрані: масштаб і місце на поточній сторінці.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Spot {
+    zoom: Zoom,
+    /// У пунктах: від середини стрічки та від верху сторінки до верху області перегляду.
+    at: [f64; 2],
 }
 
 /// Геометрія стрічки сторінок. Координати в точках інтерфейсу, f64: на великому
@@ -131,6 +140,7 @@ pub struct View {
     scale: f64,
     /// Сторінка, з якої почнеться перший показ.
     start: usize,
+    start_at: Option<[f64; 2]>,
     scroll: Vec2F64,
     viewport: Vec2F64,
     pub selection: Selection,
@@ -152,6 +162,7 @@ impl View {
             zoom: Zoom::Auto,
             scale: 0.0,
             start: 0,
+            start_at: None,
             scroll: Vec2F64::default(),
             viewport: Vec2F64::default(),
             selection: Selection::default(),
@@ -229,8 +240,24 @@ impl View {
     pub fn go_to(&mut self, page: usize) {
         let page = page.min(self.page_count() - 1);
         // Без масштабу місця сторінки ще не знаємо.
-        self.start = page;
+        (self.start, self.start_at) = (page, None);
         self.scroll.y = self.layout.top(page, self.scale) - GAP;
+    }
+
+    /// `None` до першого показу.
+    pub fn spot(&self) -> Option<Spot> {
+        let middle = self.layout.total(self.scale).x.max(self.viewport.x) / 2.0;
+        let x = (self.scroll.x + self.viewport.x / 2.0 - middle) / self.scale;
+        let y = (self.scroll.y - self.layout.top(self.current_page(), self.scale)) / self.scale;
+        (self.scale > 0.0).then_some(Spot { zoom: self.zoom, at: [x, y] })
+    }
+
+    /// Перший показ почнеться з того самого місця сторінки.
+    pub fn start_from(&mut self, page: usize, spot: Option<Spot>) {
+        self.go_to(page);
+        if let Some(spot) = spot {
+            (self.zoom, self.start_at) = (spot.zoom, Some(spot.at));
+        }
     }
 
     /// Сторінки, які видно на екрані.
@@ -297,8 +324,14 @@ impl View {
     fn apply_scale(&mut self, new: f64, anchor: Vec2F64) {
         let old = self.scale;
         self.scale = new;
-        if old <= 0.0 && self.start > 0 {
-            self.go_to(self.start);
+        if old <= 0.0 {
+            if let Some([x, y]) = self.start_at.take() {
+                let middle = self.layout.total(new).x.max(self.viewport.x) / 2.0;
+                self.scroll.x = x * new + middle - self.viewport.x / 2.0;
+                self.scroll.y = self.layout.top(self.start.min(self.page_count() - 1), new) + y * new;
+            } else if self.start > 0 {
+                self.go_to(self.start);
+            }
         }
         if old <= 0.0 || old == new {
             return;
@@ -795,6 +828,24 @@ mod tests {
         }
         assert_eq!(v.layout.page_at(-5.0, v.scale), 0);
         assert_eq!(v.layout.page_at(f64::MAX, v.scale), 499);
+    }
+
+    #[test]
+    fn view_returns_to_the_same_spot() {
+        let mut old = view(9);
+        old.zoom = Zoom::Custom(2.5);
+        old.apply_scale(old.target_scale(), Vec2F64::default());
+        (old.scroll.x, old.scroll.y) = (300.0, old.layout.top(6, old.scale) + 777.0);
+        old.clamp_scroll();
+        let text = serde_json::to_string(&old.spot()).unwrap();
+
+        let mut new = View::new(vec![[600.0, 800.0]; 9].into());
+        assert_eq!(new.spot(), None);
+        new.start_from(old.current_page(), serde_json::from_str(&text).unwrap());
+        new.viewport = old.viewport;
+        new.apply_scale(new.target_scale(), Vec2F64::default());
+        new.clamp_scroll();
+        assert!((new.scale - old.scale).abs() < 1e-9 && (new.scroll.x - old.scroll.x).abs() < 0.01 && (new.scroll.y - old.scroll.y).abs() < 0.01);
     }
 
     #[test]

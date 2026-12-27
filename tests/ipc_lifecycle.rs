@@ -150,7 +150,12 @@ fn is_unlocked(path: &Path) -> bool {
     OpenOptions::new().read(true).write(true).share_mode(0).open(path).is_ok()
 }
 
-fn make_pdf(pages: usize, [w, h]: [u32; 2]) -> Vec<u8> {
+fn make_pdf(pages: usize, size: [u32; 2]) -> Vec<u8> {
+    make_pdf_with("", pages, size)
+}
+
+/// `catalog` - додаткові записи кореневого словника.
+fn make_pdf_with(catalog: &str, pages: usize, [w, h]: [u32; 2]) -> Vec<u8> {
     let mut out = b"%PDF-1.4\n".to_vec();
     let mut offsets = Vec::new();
     let mut object = |out: &mut Vec<u8>, body: String| {
@@ -158,7 +163,7 @@ fn make_pdf(pages: usize, [w, h]: [u32; 2]) -> Vec<u8> {
         out.extend(format!("{} 0 obj\n{body}\nendobj\n", offsets.len()).bytes());
     };
     let kids: String = (0..pages).map(|i| format!("{} 0 R ", 4 + i * 2)).collect();
-    object(&mut out, "<</Type/Catalog/Pages 2 0 R>>".into());
+    object(&mut out, format!("<</Type/Catalog/Pages 2 0 R{catalog}>>"));
     object(&mut out, format!("<</Type/Pages/Count {pages}/Kids[{kids}]>>"));
     object(&mut out, "<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>".into());
     for i in 0..pages {
@@ -730,6 +735,11 @@ fn update_is_installed_when_the_window_closes() {
     assert_eq!(fs::read_to_string(program.join("notes.txt")).unwrap(), "new");
     assert_eq!(fs::read_to_string(program.join("licenses/a.txt")).unwrap(), "text");
     assert!(!staged.exists());
+    // Програму просто закрили: сама вона не запускається.
+    thread::sleep(Duration::from_millis(1500));
+    assert!(!env.dir.join("restore_session.json").exists());
+    assert!(win_pipe::connect(&env.pipe, Duration::from_millis(100)).is_err());
+    assert!(fs::File::options().write(true).open(&exe).is_ok(), "програму запущено");
 
     // Нова версія повертає документи, пропускає ті, яких немає, і прибирає старі файли.
     let gone = env.dir.join("незбережений скан.pdf");
@@ -759,6 +769,53 @@ fn damaged_update_is_ignored() {
     close_window(&json!(window_of(pid).unwrap()));
     env.wait_exit(pid);
     assert_eq!(fs::metadata(&exe).unwrap().len(), old);
+}
+
+/// Документ може просити повний екран, своє вікно й масштаб. Вікно лишається таким, яким його зробив користувач.
+#[test]
+fn document_does_not_change_the_window() {
+    use windows::Win32::{
+        Foundation::{HWND, RECT},
+        UI::WindowsAndMessaging::{GetWindowRect, IsZoomed, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos},
+    };
+    const WISHES: [&str; 3] = [
+        "/PageMode/FullScreen/PageLayout/TwoColumnLeft/ViewerPreferences<</FitWindow true/CenterWindow true/HideToolbar true/HideMenubar true/HideWindowUI true/NonFullScreenPageMode/UseOutlines>>",
+        "/OpenAction[4 0 R/XYZ 0 700 8]/PageLayout/SinglePage",
+        "/OpenAction<</S/JavaScript/JS(app.fs.isFullScreen=true;this.zoom=800;this.zoomType=zoomtype.fitP;)>>",
+    ];
+    let place = |hwnd: &Value| {
+        let (hwnd, mut r) = (HWND(hwnd.as_i64().unwrap() as _), RECT::default());
+        unsafe { GetWindowRect(hwnd, &mut r) }.unwrap();
+        assert!(!unsafe { IsZoomed(hwnd) }.as_bool());
+        [r.left, r.top, r.right - r.left, r.bottom - r.top]
+    };
+    let mut env = Env::new("geometry", "Tabs");
+    let plain = env.pdf("звичайний.pdf", 2, [595, 842]);
+    let files = [([595, 842], 0), ([595, 842], 1), ([595, 842], 2), ([2384, 3370], 0), ([200, 150], 0)].map(|(size, wish)| {
+        let path = env.dir.join(format!("{}-{wish}.pdf", size[0]));
+        fs::write(&path, make_pdf_with(WISHES[wish], 2, size)).unwrap();
+        path
+    });
+    let pid = env.launch(&[&plain]);
+    let mut client = env.client();
+    let hwnd = client.event("DOCUMENT_READY", &plain)["hwnd"].clone();
+    let mine = [123, 77, 911, 703];
+    unsafe { SetWindowPos(HWND(hwnd.as_i64().unwrap() as _), None, mine[0], mine[1], mine[2], mine[3], SWP_NOZORDER | SWP_NOACTIVATE) }.unwrap();
+    for path in &files {
+        client.send(json!({"cmd": "OPEN_FILE", "path": path}));
+        client.event("DOCUMENT_READY", path);
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(place(&hwnd), mine, "{}", path.display());
+    }
+    // Записано одразу після зміни, а не лише під час виходу.
+    let saved = || serde_json::from_slice::<Value>(&fs::read(env.dir.join("settings.json")).unwrap()).is_ok_and(|s| s["window"]["place"] == json!(mine));
+    wait_until("запису місця вікна", saved);
+    close_window(&hwnd);
+    env.wait_exit(pid);
+    env.launch(&[&files[0]]);
+    let hwnd = env.client().event("DOCUMENT_READY", &files[0])["hwnd"].clone();
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(place(&hwnd), mine);
 }
 
 fn close_window(hwnd: &Value) {

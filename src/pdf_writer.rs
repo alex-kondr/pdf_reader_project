@@ -53,7 +53,7 @@ pub struct Canvas<'a> {
 impl<'a> Canvas<'a> {
     pub fn new(fonts: &'a Fonts, size: [f32; 2]) -> Result<Self, String> {
         let open = |data: &'a Vec<u8>| {
-            let face = Face::parse(data, 0).map_err(|e| format!("Пошкоджений шрифт: {e}"))?;
+            let face = Face::parse(data, 0).map_err(|e| trf!("Пошкоджений шрифт: {e}", "The font is damaged: {e}"))?;
             Ok::<_, String>(Typeface { data, face, map: GlyphRemapper::new(), chars: BTreeMap::new() })
         };
         Ok(Self { fonts: [open(&fonts.0[0])?, open(&fonts.0[1])?], size, pages: vec![String::new()] })
@@ -140,7 +140,7 @@ impl<'a> Canvas<'a> {
         let mut doc = Document::with_version("1.7");
         let mut fonts = Dictionary::new();
         for (i, font) in self.fonts.into_iter().enumerate().filter(|(_, f)| !f.chars.is_empty()) {
-            let data = subsetter::subset(font.data, 0, &font.map).map_err(|e| format!("Не вдалося вбудувати шрифт: {e:?}"))?;
+            let data = subsetter::subset(font.data, 0, &font.map).map_err(|e| trf!("Не вдалося вбудувати шрифт: {e:?}", "Could not embed the font: {e:?}"))?;
             let id = font::embed(&mut doc, &font.face, &font.map, data, font.chars.into_iter().collect());
             fonts.set(format!("F{i}"), id);
         }
@@ -182,7 +182,7 @@ pub fn text_to_pdf(text: &str) -> Result<Vec<u8>, String> {
     for line in canvas.wrap(&text, Style::Regular, SIZE, A4[0] - 2.0 * MARGIN) {
         if y > A4[1] - MARGIN {
             if canvas.page_count() == MAX_PAGES {
-                return Err("текст завеликий.".into());
+                return Err(tr!("текст завеликий.", "the text is too long.").into());
             }
             canvas.new_page();
             y = MARGIN + SIZE;

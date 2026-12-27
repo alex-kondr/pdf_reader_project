@@ -36,7 +36,7 @@ impl TryFrom<Dark> for Ink {
     fn try_from(Dark(w, h, dark): Dark) -> Result<Self, Self::Error> {
         let size = [w, h].map(|v| v as usize);
         if size[0] > 4000 || size[1] > 4000 || size[0] * size[1] != dark.len() {
-            return Err("неправильний розмір сторінки");
+            return Err(tr!("неправильний розмір сторінки", "invalid page size"));
         }
         let mut ink = Self { size, dark, sums: Vec::new() };
         ink.sum();

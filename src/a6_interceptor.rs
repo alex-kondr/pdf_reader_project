@@ -132,7 +132,7 @@ pub fn intercept(path: &Path, settings: &Settings) -> Decision {
     };
     let icon = eframe::icon_data::from_png_bytes(branding::ICON).unwrap_or_default();
     let viewport = egui::ViewportBuilder::default()
-        .with_title(branding::APP_NAME)
+        .with_title(branding::app_name())
         .with_icon(icon)
         .with_inner_size([440.0, 236.0])
         .with_resizable(false)
@@ -142,7 +142,7 @@ pub fn intercept(path: &Path, settings: &Settings) -> Decision {
     let theme = settings.theme;
     let options = eframe::NativeOptions { viewport, centered: true, ..Default::default() };
     let shown = eframe::run_native(
-        branding::APP_NAME,
+        branding::app_name(),
         options,
         Box::new(move |cc| {
             look::setup(&cc.egui_ctx, theme);
@@ -254,7 +254,7 @@ impl eframe::App for Popup {
                     let options = self.printing.take();
                     match result {
                         Ok(()) => self.finish(ctx, Decision::Done, options),
-                        Err(Failure::Cancelled) => self.error = Some("Друк скасовано.".into()),
+                        Err(Failure::Cancelled) => self.error = Some(tr!("Друк скасовано.", "Printing was cancelled.").into()),
                         Err(Failure::Failed(e)) => self.error = Some(e),
                     }
                 }
@@ -290,20 +290,20 @@ impl eframe::App for Popup {
                 self.show_preview(ui);
                 ui.add_space(8.0);
                 ui.vertical(|ui| {
-                    ui.label(RichText::new("Виявлено документ формату А6").strong().size(16.0));
+                    ui.label(RichText::new(tr!("Виявлено документ формату А6", "A6 document detected")).strong().size(16.0));
                     let name = self.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                    let pages = if self.sheets.len() > 1 { format!(", сторінок: {}", self.sheets.len()) } else { String::new() };
+                    let pages = if self.sheets.len() > 1 { trf!(", сторінок: {}", ", pages: {}", self.sheets.len()) } else { String::new() };
                     ui.add(egui::Label::new(RichText::new(name + &pages).weak()).truncate());
                     ui.add_space(8.0);
                     if self.printing.is_some() {
                         ui.horizontal(|ui| {
                             ui.spinner();
-                            ui.label("Друк...");
+                            ui.label(tr!("Друк...", "Printing..."));
                         });
                         return;
                     }
                     if self.choosing {
-                        ui.label("Відразу роздрукувати на принтері:");
+                        ui.label(tr!("Відразу роздрукувати на принтері:", "Print it right away on:"));
                         if printer_box(ui, "a6", &self.printers, &mut self.printer, 250.0) {
                             self.tray = None;
                         }
@@ -313,8 +313,8 @@ impl eframe::App for Popup {
                             tray_box(ui, known.as_deref(), &mut self.tray);
                         }
                     } else {
-                        ui.label(format!("Відразу роздрукувати на «{}»?", self.printer));
-                        if ui.link("Інший принтер...").clicked() {
+                        ui.label(trf!("Відразу роздрукувати на «{}»?", "Print it right away on “{}”?", self.printer));
+                        if ui.link(tr!("Інший принтер...", "Another printer...")).clicked() {
                             self.choosing = true;
                         }
                     }
@@ -323,9 +323,9 @@ impl eframe::App for Popup {
                     }
                     ui.add_space(10.0);
                     ui.set_max_width(250.0);
-                    let button = look::primary(ui, "Так, друкувати (Enter)");
+                    let button = look::primary(ui, tr!("Так, друкувати (Enter)", "Yes, print (Enter)"));
                     yes = look::wide(ui, !self.printer.is_empty(), 30.0, button).clicked();
-                    no = look::wide(ui, true, 28.0, egui::Button::new("Ні, відкрити у переглядачі (Esc)")).clicked();
+                    no = look::wide(ui, true, 28.0, egui::Button::new(tr!("Ні, відкрити у переглядачі (Esc)", "No, open in the viewer (Esc)"))).clicked();
                 });
             });
         });
@@ -360,7 +360,9 @@ impl Handler for Leaving {
         false
     }
 
-    fn activate(&self) {}
+    fn activate(&self) -> Result<(), &'static str> {
+        Ok(())
+    }
 }
 
 /// Повідомляє зовнішнім програмам: документ відкрито, надруковано, закрито.

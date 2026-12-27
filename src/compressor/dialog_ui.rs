@@ -145,8 +145,8 @@ impl Dialog {
         let mut answer = None;
         egui::Modal::new(egui::Id::unique("shrink")).frame(look::modal(ctx)).show(ctx, |ui| {
             ui.set_width(460.0);
-            ui.heading("Зберегти зі зменшеним розміром");
-            ui.label(RichText::new(format!("Зараз: {}, сторінок: {}", size_text(self.size), self.pages.len())).weak());
+            ui.heading(tr!("Зберегти зі зменшеним розміром", "Save with a smaller size"));
+            ui.label(RichText::new(trf!("Зараз: {}, сторінок: {}", "Now: {}, pages: {}", size_text(self.size), self.pages.len())).weak());
             ui.add_space(8.0);
             answer = if self.saving.is_some() {
                 self.progress_view(ui)
@@ -171,45 +171,45 @@ impl Dialog {
         // Частки взято із замірів: майже весь час займає саме стиснення.
         let part = |p: &Progress| p.done as f32 / p.total.max(1) as f32;
         let (step, text, share) = match &task.progress {
-            None => (1, "Підготовка...".into(), 0.0),
+            None => (1, tr!("Підготовка...", "Preparing...").into(), 0.0),
             Some(p) => match p.stage {
-                Stage::Search => (1, format!("Пошук зображень: сторінка {} з {}", p.done, p.total), part(p) * 0.08),
-                Stage::Encode => (2, format!("Стиснення зображень: {} з {}", p.done, p.total), 0.08 + part(p) * 0.82),
-                Stage::Write if p.total > 0 => (3, format!("Запис частини {}, усього приблизно {}", p.done + 1, p.total), 0.9 + part(p) * 0.1),
-                Stage::Write => (3, "Запис і перевірка файлу...".into(), 0.95),
+                Stage::Search => (1, trf!("Пошук зображень: сторінка {} з {}", "Looking for images: page {} of {}", p.done, p.total), part(p) * 0.08),
+                Stage::Encode => (2, trf!("Стиснення зображень: {} з {}", "Compressing images: {} of {}", p.done, p.total), 0.08 + part(p) * 0.82),
+                Stage::Write if p.total > 0 => (3, trf!("Запис частини {}, усього приблизно {}", "Writing part {}, about {} in total", p.done + 1, p.total), 0.9 + part(p) * 0.1),
+                Stage::Write => (3, tr!("Запис і перевірка файлу...", "Writing and checking the file...").into(), 0.95),
             },
         };
-        ui.label(RichText::new(format!("Крок {step} з 3. {text}")).strong());
+        ui.label(RichText::new(trf!("Крок {step} з 3. {text}", "Step {step} of 3. {text}")).strong());
         ui.add(egui::ProgressBar::new(share).show_percentage().animate(true));
         if let Some(p) = task.progress.filter(|p| p.before > 0) {
-            ui.label(format!("Уже оброблено: {} стало {}", size_text(p.before), size_text(p.after)));
+            ui.label(trf!("Уже оброблено: {} стало {}", "Processed so far: {} became {}", size_text(p.before), size_text(p.after)));
         }
         let spent = task.started.elapsed();
-        let mut time = format!("Минуло {}", time_text(spent));
+        let mut time = trf!("Минуло {}", "Elapsed: {}", time_text(spent));
         if share > 0.15 && spent > Duration::from_secs(2) {
-            time += &format!(", залишилося приблизно {}", time_text(spent.mul_f32((1.0 - share) / share)));
+            time += &trf!(", залишилося приблизно {}", ", about {} left", time_text(spent.mul_f32((1.0 - share) / share)));
         }
         ui.label(RichText::new(time).weak());
         ui.ctx().request_repaint_after(Duration::from_millis(200));
         ui.add_space(12.0);
-        ui.button("Скасувати").clicked().then_some(Answer::Close)
+        ui.button(tr!("Скасувати", "Cancel")).clicked().then_some(Answer::Close)
     }
 
     fn split_view(&mut self, ui: &mut Ui, parts: usize) -> Option<Answer> {
-        ui.label(format!(
-            "Документ містить {} стор. Втиснути його в один файл {:.2} МБ так, щоб текст лишився читабельним, неможливо.",
+        ui.label(trf!(
+            "Документ містить {} стор. Втиснути його в один файл {:.2} МБ так, щоб текст лишився читабельним, неможливо.", "The document has {} pages. It cannot be squeezed into one {:.2} MB file with the text still readable.",
             self.pages.len(),
             self.limit_mb
         ));
         ui.add_space(6.0);
-        ui.label(format!("Можна зберегти його кількома файлами по ≤ {:.2} МБ (приблизно {parts}).", self.limit_mb));
+        ui.label(trf!("Можна зберегти його кількома файлами по ≤ {:.2} МБ (приблизно {parts}).", "It can be saved as several files of ≤ {:.2} MB (about {parts}).", self.limit_mb));
         ui.add_space(12.0);
         let mut answer = None;
         ui.horizontal(|ui| {
-            if { let main = look::primary(ui, "Зберегти частинами..."); ui.add(main) }.clicked() {
+            if { let main = look::primary(ui, tr!("Зберегти частинами...", "Save in parts...")); ui.add(main) }.clicked() {
                 answer = Some(Answer::Save { goal: Goal::Parts(self.limit()), whiten: self.whiten });
             }
-            if ui.button("Назад").clicked() {
+            if ui.button(tr!("Назад", "Back")).clicked() {
                 self.split = None;
             }
         });
@@ -219,22 +219,22 @@ impl Dialog {
     fn choice_view(&mut self, ui: &mut Ui) -> Option<Answer> {
         let forecast = self.forecast.filter(|(_, whiten)| *whiten == self.whiten).map(|(f, _)| f);
         let expected = |size: fn(&Forecast) -> u64| match &forecast {
-            Some(f) if size(f) >= self.size => "без зменшення".to_owned(),
+            Some(f) if size(f) >= self.size => tr!("без зменшення", "no reduction").to_owned(),
             Some(f) => format!("≈ {}", size_text(size(f))),
-            None => "оцінка...".to_owned(),
+            None => tr!("оцінка...", "estimating...").to_owned(),
         };
         let texts = [expected(|f| f.high), expected(|f| f.medium), expected(|f| f.small)];
         let limit = self.limit();
         let mail = match &forecast {
-            _ if self.size <= limit => "уже вміщається".into(),
-            None => "оцінка...".into(),
-            Some(f) if f.smallest <= limit => "вміститься".to_owned(),
-            Some(f) => format!("частинами, ≈ {}", (f.parts / limit.max(1) + 1).max(2)),
+            _ if self.size <= limit => tr!("уже вміщається", "already fits").into(),
+            None => tr!("оцінка...", "estimating...").into(),
+            Some(f) if f.smallest <= limit => tr!("вміститься", "will fit").to_owned(),
+            Some(f) => trf!("частинами, ≈ {}", "in parts, ≈ {}", (f.parts / limit.max(1) + 1).max(2)),
         };
         egui::Grid::new("presets").num_columns(2).spacing([16.0, 6.0]).show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.radio_value(&mut self.preset, Preset::Mail, "Для пошти, не більше");
-                let field = egui::DragValue::new(&mut self.limit_mb).range(0.2..=100.0).speed(0.05).max_decimals(2).suffix(" МБ");
+                ui.radio_value(&mut self.preset, Preset::Mail, tr!("Для пошти, не більше", "For email, at most"));
+                let field = egui::DragValue::new(&mut self.limit_mb).range(0.2..=100.0).speed(0.05).max_decimals(2).suffix(tr!(" МБ", " MB"));
                 if ui.add(field).changed() {
                     self.preset = Preset::Mail;
                 }
@@ -242,9 +242,9 @@ impl Dialog {
             ui.label(RichText::new(mail).weak());
             ui.end_row();
             let rows = [
-                (Preset::High, "Висока якість (200 DPI)"),
-                (Preset::Medium, "Середня якість (150 DPI)"),
-                (Preset::Small, "Найменший розмір"),
+                (Preset::High, tr!("Висока якість (200 DPI)", "High quality (200 DPI)")),
+                (Preset::Medium, tr!("Середня якість (150 DPI)", "Medium quality (150 DPI)")),
+                (Preset::Small, tr!("Найменший розмір", "Smallest size")),
             ];
             for ((preset, name), size) in rows.into_iter().zip(texts) {
                 ui.radio_value(&mut self.preset, preset, name);
@@ -254,26 +254,26 @@ impl Dialog {
         });
         if let Some(task) = &self.forecasting {
             let (text, share) = match &task.progress {
-                Some(p) if p.stage == Stage::Search => (format!("Оцінюю розмір: переглядаю сторінки, {} з {}", p.done, p.total), 0.4 * p.done as f32 / p.total.max(1) as f32),
-                Some(p) => (format!("Оцінюю розмір: пробне стиснення, {} з {}", p.done, p.total), 0.4 + 0.6 * p.done as f32 / p.total.max(1) as f32),
-                None => ("Оцінюю розмір...".into(), 0.0),
+                Some(p) if p.stage == Stage::Search => (trf!("Оцінюю розмір: переглядаю сторінки, {} з {}", "Estimating the size: looking through pages, {} of {}", p.done, p.total), 0.4 * p.done as f32 / p.total.max(1) as f32),
+                Some(p) => (trf!("Оцінюю розмір: пробне стиснення, {} з {}", "Estimating the size: trial compression, {} of {}", p.done, p.total), 0.4 + 0.6 * p.done as f32 / p.total.max(1) as f32),
+                None => (tr!("Оцінюю розмір...", "Estimating the size...").into(), 0.0),
             };
             ui.add(egui::ProgressBar::new(share).text(text));
         }
         ui.add_space(6.0);
-        let hint = "Сірий чи жовтуватий папір стає білим: файл менший, текст чіткіший. Фотографії не змінюються.";
-        ui.checkbox(&mut self.whiten, "Відбілювати фон скану").on_hover_text(hint);
+        let hint = tr!("Сірий чи жовтуватий папір стає білим: файл менший, текст чіткіший. Фотографії не змінюються.", "Grey or yellowish paper becomes white: the file is smaller and the text is clearer. Photos are not changed.");
+        ui.checkbox(&mut self.whiten, tr!("Відбілювати фон скану", "Whiten the scan background")).on_hover_text(hint);
         if self.signed {
-            ui.colored_label(ui.visuals().warn_fg_color, "У зменшеній копії цифровий підпис не збережеться.");
+            ui.colored_label(ui.visuals().warn_fg_color, tr!("У зменшеній копії цифровий підпис не збережеться.", "The digital signature will not be kept in the smaller copy."));
         }
         if let Some(error) = &self.error {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
-        ui.label(RichText::new("Відкритий документ не зміниться: зменшена копія - окремий файл.").weak());
+        ui.label(RichText::new(tr!("Відкритий документ не зміниться: зменшена копія - окремий файл.", "The open document will not change: the smaller copy is a separate file.")).weak());
         ui.add_space(12.0);
         let mut answer = None;
         ui.horizontal(|ui| {
-            if { let main = look::primary(ui, "Зберегти..."); ui.add(main) }.clicked() {
+            if { let main = look::primary(ui, tr!("Зберегти...", "Save...")); ui.add(main) }.clicked() {
                 let goal = match self.preset {
                     Preset::Mail => Goal::Limit(limit),
                     Preset::High => Goal::Level(HIGH),
@@ -282,7 +282,7 @@ impl Dialog {
                 };
                 answer = Some(Answer::Save { goal, whiten: self.whiten });
             }
-            if ui.button("Скасувати").clicked() {
+            if ui.button(tr!("Скасувати", "Cancel")).clicked() {
                 answer = Some(Answer::Close);
             }
         });
@@ -292,7 +292,7 @@ impl Dialog {
 
 fn time_text(time: Duration) -> String {
     match time.as_secs() {
-        s @ 0..60 => format!("{} с", s.max(1)),
-        s => format!("{} хв {} с", s / 60, s % 60),
+        s @ 0..60 => trf!("{} с", "{} s", s.max(1)),
+        s => trf!("{} хв {} с", "{} min {} s", s / 60, s % 60),
     }
 }

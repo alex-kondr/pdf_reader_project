@@ -48,7 +48,8 @@ pub trait Handler: Send + Sync + 'static {
     fn open_file(&self, path: &str) -> Result<Value, &'static str>;
     /// `false`, якщо такого документа в цьому процесі немає.
     fn close_document(&self, doc_id: &str) -> bool;
-    fn activate(&self);
+    /// Код помилки, якщо застосунок уже закривається.
+    fn activate(&self) -> Result<(), &'static str>;
 }
 
 pub fn now_ms() -> u64 {
@@ -126,8 +127,8 @@ impl Node {
 
     pub fn status(&self) -> &'static str {
         match self.state.lock().unwrap().role {
-            Role::Connecting => "очікування",
-            Role::Broker | Role::Peer(_) => "активний",
+            Role::Connecting => tr!("очікування", "waiting"),
+            Role::Broker | Role::Peer(_) => tr!("активний", "active"),
         }
     }
 
@@ -362,10 +363,7 @@ impl Node {
                 Some(_) => Err("unknown_doc_id"),
                 None => Err("missing_doc_id"),
             },
-            "ACTIVATE" => {
-                self.handler.activate();
-                Ok(json!({}))
-            }
+            "ACTIVATE" => self.handler.activate().map(|()| json!({})),
             _ => Err("unknown_cmd"),
         };
         let (mut reply, ok) = match result {
@@ -394,7 +392,7 @@ pub fn request(pipe: &Pipe, command: &Value) -> Option<Value> {
     }
 }
 /// Чекає на завершення процесу; зниклого раніше чекати нема чого.
-fn wait_exit(pid: u32) -> bool {
+pub fn wait_exit(pid: u32) -> bool {
     // SAFETY: дескриптор закривається тут же.
     unsafe {
         OpenProcess(PROCESS_SYNCHRONIZE, false, pid).map_or(true, |process| {

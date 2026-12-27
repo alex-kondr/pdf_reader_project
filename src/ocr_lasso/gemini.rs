@@ -24,19 +24,19 @@ impl Gemini {
     fn request(&self, host: &str, image: &Snapshot) -> Result<String, String> {
         let valid = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_');
         if self.model.is_empty() || !self.model.chars().all(valid) {
-            return Err(format!("Неправильна назва моделі Gemini: {}", self.model));
+            return Err(trf!("Неправильна назва моделі Gemini: {}", "Invalid Gemini model name: {}", self.model));
         }
         let mut jpeg = Vec::new();
         let size = image.size.map(|v| u16::try_from(v).unwrap_or(u16::MAX));
         Encoder::new(&mut jpeg, 85)
             .encode(&image.rgba, size[0], size[1], ColorType::Rgba)
-            .map_err(|e| format!("Не вдалося стиснути фрагмент: {e}"))?;
+            .map_err(|e| trf!("Не вдалося стиснути фрагмент: {e}", "Could not compress the fragment: {e}"))?;
         let body = json!({"contents": [{"parts": [
             {"inline_data": {"mime_type": "image/jpeg", "data": base64(&jpeg)}},
             {"text": PROMPT},
         ]}]});
 
-        let network = |e: ureq::Error| format!("Немає зв'язку з Gemini: {e}");
+        let network = |e: ureq::Error| trf!("Немає зв'язку з Gemini: {e}", "No connection with Gemini: {e}");
         let mut response = ureq::post(format!("{host}/v1beta/models/{}:generateContent", self.model))
             .header("x-goog-api-key", &self.key)
             .header("Content-Type", "application/json")
@@ -55,10 +55,10 @@ impl Gemini {
 fn parse(status: u16, body: &str) -> Result<String, String> {
     let value: Value = serde_json::from_str(body).unwrap_or_default();
     if status != 200 {
-        let detail = value["error"]["message"].as_str().unwrap_or("невідома помилка");
+        let detail = value["error"]["message"].as_str().unwrap_or(tr!("невідома помилка", "unknown error"));
         return Err(match status {
-            429 => "Вичерпано ліміт запитів Gemini. Спробуйте пізніше.".into(),
-            _ => format!("Gemini відхилив запит ({status}): {detail}"),
+            429 => tr!("Вичерпано ліміт запитів Gemini. Спробуйте пізніше.", "The Gemini request limit has been reached. Try again later.").into(),
+            _ => trf!("Gemini відхилив запит ({status}): {detail}", "Gemini rejected the request ({status}): {detail}"),
         });
     }
     let candidate = &value["candidates"][0];
@@ -71,7 +71,7 @@ fn parse(status: u16, body: &str) -> Result<String, String> {
         .collect();
     if text.is_empty() {
         let reason = candidate["finishReason"].as_str().or(value["promptFeedback"]["blockReason"].as_str());
-        return Err(format!("Gemini не повернув тексту ({}).", reason.unwrap_or("порожня відповідь")));
+        return Err(trf!("Gemini не повернув тексту ({}).", "Gemini returned no text ({}).", reason.unwrap_or(tr!("порожня відповідь", "empty answer"))));
     }
     Ok(text)
 }

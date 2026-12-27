@@ -29,7 +29,7 @@ pub fn load() -> Result<Vec<u8>, String> {
     let good = |data: &Vec<u8>| Face::parse(data, 0).is_ok_and(|f| f.tables().glyf.is_some());
     own.iter()
         .find_map(|p| fs::read(p).ok().filter(good))
-        .ok_or_else(|| "Не знайдено шрифту Times New Roman (C:\\Windows\\Fonts\\times.ttf).".into())
+        .ok_or_else(|| tr!("Не знайдено шрифту Times New Roman (C:\\Windows\\Fonts\\times.ttf).", "The Times New Roman font was not found (C:\\Windows\\Fonts\\times.ttf).").into())
 }
 
 /// Розкладений рядок на базовій сторінці А4.
@@ -43,12 +43,12 @@ pub struct Line {
 impl Line {
     /// `shift` - калібрування в міліметрах: праворуч і вниз.
     pub fn new(font: &[u8], text: &str, shift: [f32; 2]) -> Result<Self, String> {
-        let face = Face::parse(font, 0).map_err(|e| format!("Пошкоджений шрифт: {e}"))?;
+        let face = Face::parse(font, 0).map_err(|e| trf!("Пошкоджений шрифт: {e}", "The font is damaged: {e}"))?;
         let scale = SIZE / f32::from(face.units_per_em());
         let glyphs = text
             .chars()
             .map(|c| {
-                let id = face.glyph_index(c).ok_or_else(|| format!("У шрифті штампа немає символу «{c}»."))?;
+                let id = face.glyph_index(c).ok_or_else(|| trf!("У шрифті штампа немає символу «{c}».", "The stamp font has no character “{c}”."))?;
                 Ok((c, id, f32::from(face.glyph_hor_advance(id).unwrap_or(0)) * scale))
             })
             .collect::<Result<Vec<_>, String>>()?;
@@ -64,7 +64,7 @@ impl Line {
         let face = Face::parse(font, 0).map_err(|e| e.to_string())?;
         let mut map = GlyphRemapper::new();
         let codes: String = self.glyphs.iter().map(|g| format!("{:04X}", map.remap(g.1.0))).collect();
-        let data = subsetter::subset(font, 0, &map).map_err(|e| format!("Не вдалося вбудувати шрифт: {e:?}"))?;
+        let data = subsetter::subset(font, 0, &map).map_err(|e| trf!("Не вдалося вбудувати шрифт: {e:?}", "Could not embed the font: {e:?}"))?;
 
         let chars: Vec<(u16, char)> = self.glyphs.iter().filter_map(|g| Some((map.get(g.1.0)?, g.0))).collect();
         let font = embed(doc, &face, &map, data, chars);

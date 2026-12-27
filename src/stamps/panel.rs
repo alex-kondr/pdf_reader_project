@@ -152,7 +152,7 @@ pub struct Subject<'a> {
 }
 
 fn slot_label(slot: Option<Slot>) -> &'static str {
-    slot.map_or("Не ставити", Slot::name)
+    slot.map_or(tr!("Не ставити", "None"), Slot::name)
 }
 
 impl Panel {
@@ -303,15 +303,15 @@ impl Panel {
 
     /// Що вшити в документ; `None` - макет ще малюється. Помилка - підказка користувачеві.
     fn stamping(&self, draft: &Draft, settings: &StampSettings) -> Result<Option<Stamping>, String> {
-        let date = self.date().ok_or("Перевірте дату: потрібно ДД.ММ.РРРР.")?;
+        let date = self.date().ok_or(tr!("Перевірте дату: потрібно ДД.ММ.РРРР.", "Check the date: DD.MM.YYYY is expected."))?;
         let chosen = || self.chosen.into_iter().flatten();
         if let Some(slot) = chosen().find(|s| matches!(self.slots.get(s), Some(Status::Empty | Status::Broken(_)))) {
-            return Err(format!("Для штампа «{}» не завантажено шаблон.", slot.name()));
+            return Err(trf!("Для штампа «{}» не завантажено шаблон.", "No template is loaded for the “{}” stamp.", slot.name()));
         }
         let number = draft.number.trim().to_owned();
         let bottom = self.chosen[1];
         if bottom.is_some() && number.is_empty() {
-            return Err("Введіть вхідний номер.".into());
+            return Err(tr!("Введіть вхідний номер.", "Enter the incoming number.").into());
         }
         if !chosen().all(|s| self.is_ready(s)) {
             return Ok(None);
@@ -330,7 +330,7 @@ impl Panel {
             stamps.push(Placed { slot, text, shift, at: [spot.rect[0], spot.rect[1]] });
         }
         if stamps.is_empty() {
-            return Err("Виберіть хоча б один штамп.".into());
+            return Err(tr!("Виберіть хоча б один штамп.", "Choose at least one stamp.").into());
         }
         Ok(Some(Stamping { number: if bottom.is_some() { number } else { String::new() }, stamps }))
     }
@@ -339,13 +339,13 @@ impl Panel {
     pub fn show(&mut self, ui: &mut Ui, draft: &mut Draft, size: [f32; 2], settings: &StampSettings, keys: bool) -> Vec<Answer> {
         let mut answers = Vec::new();
         let mut new = settings.clone();
-        if look::panel_title(ui, "Штампи", "Закрити (F2 або Esc)") {
+        if look::panel_title(ui, tr!("Штампи", "Stamps"), tr!("Закрити (F2 або Esc)", "Close (F2 or Esc)")) {
             self.open = false;
         }
         ui.add_space(6.0);
         egui::Grid::new("stamp-fields").num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
-            ui.label("Вхідний номер");
-            ui.label("Дата");
+            ui.label(tr!("Вхідний номер", "Incoming number"));
+            ui.label(tr!("Дата", "Date"));
             ui.end_row();
             let field = |text| egui::TextEdit::singleline(text).desired_width(118.0).margin(egui::Margin::symmetric(9, 6));
             let number = ui.add(field(&mut draft.number));
@@ -367,15 +367,15 @@ impl Panel {
             }
         });
         if self.date().is_none() {
-            ui.colored_label(ui.visuals().error_fg_color, "Дата має бути у вигляді ДД.ММ.РРРР.");
+            ui.colored_label(ui.visuals().error_fg_color, tr!("Дата має бути у вигляді ДД.ММ.РРРР.", "The date must look like DD.MM.YYYY."));
         }
 
-        for (row, (title, slots)) in [("Верхній штамп", Slot::TOP), ("Нижній штамп", Slot::BOTTOM)].into_iter().enumerate() {
+        for (row, (title, slots)) in [(tr!("Верхній штамп", "Top stamp"), Slot::TOP), (tr!("Нижній штамп", "Bottom stamp"), Slot::BOTTOM)].into_iter().enumerate() {
             ui.add_space(8.0);
             ui.label(look::bold(title, 14.0));
             for slot in slots.into_iter().map(Some).chain([None]) {
                 let missing = slot.is_some_and(|s| matches!(self.slots.get(&s), Some(Status::Empty | Status::Broken(_))));
-                let text = if missing { format!("{} (немає шаблону)", slot_label(slot)) } else { slot_label(slot).into() };
+                let text = if missing { trf!("{} (немає шаблону)", "{} (no template)", slot_label(slot)) } else { slot_label(slot).into() };
                 look::choice(ui, &mut self.chosen[row], slot, &text);
             }
         }
@@ -384,19 +384,19 @@ impl Panel {
         new.bottom = self.chosen[1];
 
         ui.add_space(6.0);
-        if ui.button("Шаблони штампів...").clicked() {
+        if ui.button(tr!("Шаблони штампів...", "Stamp templates...")).clicked() {
             self.manager = true;
         }
         if let Some(slot) = self.chosen[1] {
-            ui.collapsing("Положення рядка з номером", |ui| {
+            ui.collapsing(tr!("Положення рядка з номером", "Position of the number line"), |ui| {
                 let shift = new.shift_mut(slot);
-                for (axis, text) in ["Праворуч, мм:", "Вниз, мм:"].into_iter().enumerate() {
+                for (axis, text) in [tr!("Праворуч, мм:", "Right, mm:"), tr!("Вниз, мм:", "Down, mm:")].into_iter().enumerate() {
                     ui.horizontal(|ui| {
                         ui.label(text);
                         ui.add(egui::DragValue::new(&mut shift[axis]).speed(0.1).range(-300.0..=300.0).max_decimals(1));
                     });
                 }
-                ui.label(RichText::new(format!("Окремо для штампа «{}».", slot.name())).weak());
+                ui.label(RichText::new(trf!("Окремо для штампа «{}».", "Only for the “{}” stamp.", slot.name())).weak());
             });
         }
 
@@ -404,28 +404,28 @@ impl Panel {
         let ready = self.stamping(draft, settings);
         let loading = self.chosen.iter().flatten().any(|s| !self.slots.contains_key(s));
         if draft.stamped {
-            ui.colored_label(ui.visuals().warn_fg_color, "⚠ Документ уже містить вхідний штамп.");
+            ui.colored_label(ui.visuals().warn_fg_color, tr!("⚠ Документ уже містить вхідний штамп.", "⚠ The document already has an incoming stamp."));
         }
         let covers = draft.covers_text();
         match self.errors.values().next() {
             Some(e) => ui.colored_label(ui.visuals().error_fg_color, e),
-            None if loading => ui.label("Завантаження шаблонів..."),
-            None if draft.spots.iter().all(Option::is_none) => ui.label("Штампів на сторінці немає."),
-            None if draft.ink.is_none() => ui.label("Пошук вільного місця..."),
-            None if covers => ui.colored_label(ui.visuals().warn_fg_color, "⚠ Штамп закриває вміст сторінки."),
-            None => ui.label("Місце вільне."),
+            None if loading => ui.label(tr!("Завантаження шаблонів...", "Loading templates...")),
+            None if draft.spots.iter().all(Option::is_none) => ui.label(tr!("Штампів на сторінці немає.", "There are no stamps on the page.")),
+            None if draft.ink.is_none() => ui.label(tr!("Пошук вільного місця...", "Looking for free space...")),
+            None if covers => ui.colored_label(ui.visuals().warn_fg_color, tr!("⚠ Штамп закриває вміст сторінки.", "⚠ The stamp covers the page content.")),
+            None => ui.label(tr!("Місце вільне.", "The place is free.")),
         };
-        ui.label(RichText::new("Штампи можна перетягнути мишею.").weak());
-        if draft.spots.iter().flatten().any(|s| s.manual) && ui.button("Знайти місце автоматично").clicked() {
+        ui.label(RichText::new(tr!("Штампи можна перетягнути мишею.", "You can drag the stamps with the mouse.")).weak());
+        if draft.spots.iter().flatten().any(|s| s.manual) && ui.button(tr!("Знайти місце автоматично", "Find a place automatically")).clicked() {
             draft.spots.iter_mut().flatten().for_each(|s| (s.manual, s.rect) = (false, s.home));
             draft.find_places(&Grid::of(size));
         }
         ui.add_space(8.0);
-        let apply = look::primary(ui, "Накласти штампи і зберегти");
+        let apply = look::primary(ui, tr!("Накласти штампи і зберегти", "Apply stamps and save"));
         if look::wide(ui, keys && ready.is_ok(), 38.0, apply).on_hover_text("Enter").clicked() {
             self.queued = Some(false);
         }
-        let copy = egui::Button::new("Зберегти копію як...");
+        let copy = egui::Button::new(tr!("Зберегти копію як...", "Save a copy as..."));
         if look::wide(ui, keys && ready.is_ok(), 32.0, copy).clicked() {
             self.queued = Some(true);
         }
@@ -453,9 +453,9 @@ impl Panel {
         let mut answer = None;
         let response = egui::Modal::new(egui::Id::unique("stamp-manager")).frame(look::modal(ctx)).show(ctx, |ui| {
             ui.set_width(560.0);
-            ui.heading("Шаблони штампів");
+            ui.heading(tr!("Шаблони штампів", "Stamp templates"));
             ui.label(
-                RichText::new("PDF зі штампом на першій сторінці. Старий файл із двома штампами теж підходить: програма візьме потрібний.")
+                RichText::new(tr!("PDF зі штампом на першій сторінці. Старий файл із двома штампами теж підходить: програма візьме потрібний.", "A PDF with the stamp on its first page. An old file with two stamps works too: the program takes the one it needs."))
                     .weak(),
             );
             for slot in Slot::ALL {
@@ -471,21 +471,21 @@ impl Panel {
                         ui.painter().image(texture.id(), at, crate::viewer::UNIT_UV, Color32::WHITE);
                     }
                     ui.vertical(|ui| {
-                        let place = if slot.is_top() { "верхній" } else { "нижній" };
+                        let place = if slot.is_top() { tr!("верхній", "top") } else { tr!("нижній", "bottom") };
                         ui.label(RichText::new(format!("{} ({place})", slot.name())).strong());
-                        let name = settings.names.get(&slot).map_or("завантажено", String::as_str);
+                        let name = settings.names.get(&slot).map_or(tr!("завантажено", "loaded"), String::as_str);
                         match status {
-                            None => ui.label("Перевірка..."),
-                            Some(Status::Empty) => ui.colored_label(ui.visuals().warn_fg_color, "⚠ Не завантажено"),
+                            None => ui.label(tr!("Перевірка...", "Checking...")),
+                            Some(Status::Empty) => ui.colored_label(ui.visuals().warn_fg_color, tr!("⚠ Не завантажено", "⚠ Not loaded")),
                             Some(Status::Broken(e)) => ui.colored_label(ui.visuals().error_fg_color, e),
                             Some(Status::Ready(_)) => ui.add(egui::Label::new(format!("✔ {name}")).truncate()),
                         };
                         let empty = matches!(status, None | Some(Status::Empty));
                         ui.horizontal(|ui| {
-                            if ui.button(if empty { "Завантажити PDF" } else { "Замінити" }).clicked() {
+                            if ui.button(if empty { tr!("Завантажити PDF", "Load a PDF") } else { tr!("Замінити", "Replace") }).clicked() {
                                 answer = Some(Answer::PickTemplate(slot));
                             }
-                            if ui.add_enabled(!empty, egui::Button::new("Видалити")).clicked() {
+                            if ui.add_enabled(!empty, egui::Button::new(tr!("Видалити", "Delete"))).clicked() {
                                 answer = Some(Answer::DeleteTemplate(slot));
                             }
                         });
@@ -496,7 +496,7 @@ impl Panel {
             if let Some(e) = &self.install_error {
                 ui.colored_label(ui.visuals().error_fg_color, e);
             }
-            ui.button("Закрити").clicked()
+            ui.button(tr!("Закрити", "Close")).clicked()
         });
         if response.inner || ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             (self.manager, self.install_error) = (false, None);

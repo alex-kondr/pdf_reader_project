@@ -14,7 +14,7 @@ use super::{
     stamping::{Badge, StampReply, StampRequest},
     wire::{self, Doing, Extra, Handed, Order, Report},
 };
-use crate::{config, stamps::{self, Stamping}};
+use crate::{config, lang::{self, Language}, stamps::{self, Stamping}};
 use std::{
     collections::{BTreeMap, HashMap},
     fs::{self, File},
@@ -33,8 +33,12 @@ use windows::Win32::{Foundation::HANDLE, System::Threading::GetCurrentProcess};
 /// Викликається в потоці рушія.
 type Finished = Box<dyn FnOnce(Result<(), String>) + Send>;
 
-const CRASHED: &str = "Файл пошкоджено: рушій PDF аварійно зупинився під час роботи з ним.";
-const NOT_STARTED: &str = "Не вдалося запустити рушій PDF. Перезапустіть програму.";
+fn crashed() -> &'static str {
+    tr!("Файл пошкоджено: рушій PDF аварійно зупинився під час роботи з ним.", "The file is damaged: the PDF engine crashed while working with it.")
+}
+fn not_started() -> &'static str {
+    tr!("Не вдалося запустити рушій PDF. Перезапустіть програму.", "Could not start the PDF engine. Restart the program.")
+}
 
 /// Стільки рушій може думати над документом, який уже закривають.
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -285,7 +289,7 @@ impl State {
         };
         let mut p = self.pending.get_mut(&seq);
         if !p.as_ref().map_or_else(|| Grant::default().allows(ask), |p| p.grant.allows(ask)) {
-            return Answer::Failed(None, "доступ заборонено".into());
+            return Answer::Failed(None, tr!("доступ заборонено", "access denied").into());
         }
         // Дескриптор застосунку не дав би замінити файл самого документа.
         let kept = p.as_ref().and_then(|p| match &p.command {
@@ -297,7 +301,7 @@ impl State {
             && to == target
             && kept.path.as_deref().is_some_and(|p| same_path(p, target))
         {
-            kept.main = Err(CRASHED.into());
+            kept.main = Err(crashed().into());
         }
         let result = files::perform(ask);
         if result.is_ok()
@@ -326,7 +330,7 @@ impl State {
             EngineEvent::OpenFailed { id, error } => {
                 self.docs.remove(id);
                 if matches!(pending, Some(Command::Restore { .. })) {
-                    *error = OpenError::Failed(CRASHED.into());
+                    *error = OpenError::Failed(crashed().into());
                 }
             }
             EngineEvent::Closed { id } => drop(self.docs.remove(id)),
@@ -434,7 +438,7 @@ fn open_input(input: &Input, own: bool) -> Result<File, String> {
     match file {
         Ok(Reply::File(file)) => Ok(file),
         Ok(_) => Err(String::new()),
-        Err(e) => Err(format!("Не вдалося прочитати файл: {e}")),
+        Err(e) => Err(trf!("Не вдалося прочитати файл: {e}", "Could not read the file: {e}")),
     }
 }
 
@@ -472,6 +476,7 @@ fn fail(command: Command, text: &str, on_event: &impl Fn(EngineEvent)) {
 enum Call {
     Command(Command),
     Wanted { seen: u64, wanted: Vec<RenderRequest> },
+    Speak(Language),
     Stop,
 }
 
@@ -596,6 +601,11 @@ impl Engine {
         print.is_some_and(|p| p.play(&drawing))
     }
 
+    /// Мова повідомлень про помилки.
+    pub fn speak(&self, language: Language) {
+        let _ = self.calls.send(Call::Speak(language));
+    }
+
     /// Замінює чергу рендеру; перший елемент має найвищий пріоритет.
     pub fn set_wanted(&self, wanted: Vec<RenderRequest>) {
         let _ = self.calls.send(Call::Wanted { seen: self.seen.load(Ordering::Acquire), wanted });
@@ -627,6 +637,9 @@ fn forward(state: &Mutex<State>, calls: &Receiver<Call>) {
                     state.wanted.clone_from(&wanted);
                     let _ = state.send(0, Order::Wanted { seen, wanted });
                 }
+            }
+            Ok(Call::Speak(language)) => {
+                let _ = state.send(0, Order::Speak(language));
             }
             Err(RecvTimeoutError::Timeout) => state.watch(),
             Ok(Call::Stop) | Err(RecvTimeoutError::Disconnected) => {
@@ -708,6 +721,7 @@ fn supervise(state: &Mutex<State>, dll: &std::path::Path, seen: &AtomicU64, on_e
                     stamps: stamps::dir(),
                     owner: std::process::id(),
                     rendered: seen.load(Ordering::Acquire),
+                    language: lang::current(),
                 };
                 {
                     let mut state = state.lock().unwrap();
@@ -738,7 +752,7 @@ fn supervise(state: &Mutex<State>, dll: &std::path::Path, seen: &AtomicU64, on_e
             // Ізоляція тут не працює. Жодного документа рушій іще не читав, тож це не через них.
             log_crash(&locked, code, &format!("без ізоляції: {error}"));
             locked.isolation = Isolation::Off(match code {
-                Some(code) => format!("{error} (код {code:#x})"),
+                Some(code) => trf!("{error} (код {code:#x})", "{error} (code {code:#x})"),
                 None => error,
             });
             (locked.link, locked.doing) = (None, None);
@@ -748,7 +762,7 @@ fn supervise(state: &Mutex<State>, dll: &std::path::Path, seen: &AtomicU64, on_e
         log_crash(&locked, code, &error);
         let (lost, render) = locked.crash();
         drop(locked);
-        lost.into_iter().for_each(|p| fail(p.command, CRASHED, &on_event));
+        lost.into_iter().for_each(|p| fail(p.command, crashed(), &on_event));
         if let Some(request) = render {
             on_event(EngineEvent::Rendered(RenderedImage { request, rgba: Vec::new() }));
         }
@@ -758,9 +772,9 @@ fn supervise(state: &Mutex<State>, dll: &std::path::Path, seen: &AtomicU64, on_e
             let lost = std::mem::take(&mut locked.pending);
             let closed = std::mem::take(&mut locked.docs);
             drop(locked);
-            lost.into_values().filter(|p| !matches!(p.command, Command::Open { .. } | Command::Restore { .. })).for_each(|p| fail(p.command, NOT_STARTED, &on_event));
+            lost.into_values().filter(|p| !matches!(p.command, Command::Open { .. } | Command::Restore { .. })).for_each(|p| fail(p.command, not_started(), &on_event));
             for id in closed.into_keys() {
-                on_event(EngineEvent::OpenFailed { id, error: OpenError::Failed(NOT_STARTED.into()) });
+                on_event(EngineEvent::OpenFailed { id, error: OpenError::Failed(not_started().into()) });
             }
             thread::sleep(Duration::from_secs(2));
         }
@@ -826,7 +840,7 @@ fn listen(state: &Mutex<State>, input: Box<dyn std::io::Read>, seen: &AtomicU64,
                 drop(locked);
                 let Command::Clean { target, done, .. } = p.command else { return NONSENSE.into() };
                 let result = result.and_then(|()| {
-                    fs::rename(files::temporary(&target), &target).map_err(|e| format!("Не вдалося записати файл: {e}"))
+                    fs::rename(files::temporary(&target), &target).map_err(|e| trf!("Не вдалося записати файл: {e}", "Could not write the file: {e}"))
                 });
                 if result.is_err() {
                     p.grant.clear();

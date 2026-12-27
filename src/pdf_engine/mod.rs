@@ -32,6 +32,7 @@ use serde::{Deserialize, Serialize};
 use shrink::{Shrink, Step};
 use sniffer::FileKind;
 use stamping::{StampReply, Stamps};
+use crate::lang;
 use crate::threats::{self, Findings, Scanner, antivirus};
 use sha2::{Digest, Sha256};
 use text_layer::{PageText, PtRect, RawChar};
@@ -276,8 +277,9 @@ pub fn work() {
 
 /// Виконує завдання з `input`, доки застосунок не закриє канал.
 fn serve(mut input: impl Read + Send + 'static, output: impl Write + Send + 'static) {
-    let Ok((_, Order::Start { dll, stamps, owner, rendered })) = wire::read::<Numbered<Order>>(&mut input) else { return };
+    let Ok((_, Order::Start { dll, stamps, owner, rendered, language })) = wire::read::<Numbered<Order>>(&mut input) else { return };
     let _ = files::OWNER.set(owner);
+    lang::set(language);
     let out: Arc<Mutex<Box<dyn Write + Send>>> = Arc::new(Mutex::new(Box::new(output)));
     let shared = Shared::default();
     shared.0.lock().unwrap().rendered = rendered;
@@ -295,6 +297,10 @@ fn serve(mut input: impl Read + Send + 'static, output: impl Write + Send + 'sta
                 match order {
                     Order::Answer(a) => {
                         let _ = answer.send(a);
+                        continue;
+                    }
+                    Order::Speak(language) => {
+                        lang::set(language);
                         continue;
                     }
                     Order::Cancel { token } => {
@@ -337,10 +343,10 @@ fn send(out: &Out, report: &Report) {
 
 fn clean(mut from: File, mut to: File) -> Result<(), String> {
     let mut pdf = Vec::new();
-    from.read_to_end(&mut pdf).map_err(|e| format!("Не вдалося прочитати тимчасовий файл: {e}"))?;
+    from.read_to_end(&mut pdf).map_err(|e| trf!("Не вдалося прочитати тимчасовий файл: {e}", "Could not read the temporary file: {e}"))?;
     let copy = std::panic::catch_unwind(|| threats::clean(&pdf))
-        .unwrap_or_else(|_| Err("Не вдалося створити безпечну копію: файл пошкоджено.".into()))?;
-    to.write_all(&copy).and_then(|()| to.sync_all()).map_err(|e| format!("Не вдалося записати файл: {e}"))
+        .unwrap_or_else(|_| Err(tr!("Не вдалося створити безпечну копію: файл пошкоджено.", "Could not create a safe copy: the file is damaged.").into()))?;
+    to.write_all(&copy).and_then(|()| to.sync_all()).map_err(|e| trf!("Не вдалося записати файл: {e}", "Could not write the file: {e}"))
 }
 
 fn run(pdfium: Result<Pdfium, String>, mut stamps: Stamps, shared: &Shared, out: &Out) {
@@ -412,7 +418,7 @@ fn run(pdfium: Result<Pdfium, String>, mut stamps: Stamps, shared: &Shared, out:
                                 doc.attach(api, extra);
                                 Ok(doc)
                             }),
-                            Err(e) => Err(OpenError::Failed(format!("Не вдалося завантажити pdfium.dll. {e}"))),
+                            Err(e) => Err(OpenError::Failed(trf!("Не вдалося завантажити pdfium.dll. {e}", "Could not load pdfium.dll. {e}"))),
                         };
                         on_event(match result {
                             Ok(doc) => {
@@ -458,7 +464,7 @@ fn run(pdfium: Result<Pdfium, String>, mut stamps: Stamps, shared: &Shared, out:
                     Order::Export { id, pages, target, badge } => {
                         let result = match (docs.get_mut(&id), &pdfium) {
                             (Some(doc), Ok(api)) => doc.export(api, &pages, &target, badge.as_ref()),
-                            _ => Err("Документ закрито.".into()),
+                            _ => Err(tr!("Документ закрито.", "The document is closed.").into()),
                         };
                         report(Report::Exported(seq, result));
                     }
@@ -507,7 +513,7 @@ fn run(pdfium: Result<Pdfium, String>, mut stamps: Stamps, shared: &Shared, out:
                         return;
                     }
                     // Ці розбирає потік, що читає завдання.
-                    Order::Start { .. } | Order::Wanted { .. } | Order::Cancel { .. } | Order::Answer(_) | Order::LookUp { .. } => {}
+                    Order::Start { .. } | Order::Wanted { .. } | Order::Cancel { .. } | Order::Speak(_) | Order::Answer(_) | Order::LookUp { .. } => {}
                 }
                 report(Report::Done(seq));
             }
@@ -678,7 +684,7 @@ const LOADED_PAGES: usize = 6;
 const A4: PageSize = [595.2, 841.92];
 
 fn read_failed(e: std::io::Error) -> OpenError {
-    OpenError::Failed(format!("Не вдалося прочитати файл: {e}"))
+    OpenError::Failed(trf!("Не вдалося прочитати файл: {e}", "Could not read the file: {e}"))
 }
 
 /// # Safety
@@ -738,8 +744,8 @@ impl SourceSet {
         for (number, name, file) in files {
             let opened = file.and_then(|file| {
                 OpenDocument::open(api, file.take(), None).map_err(|e| match e {
-                    OpenError::Password { .. } => "файл захищено паролем.".into(),
-                    OpenError::Unsupported(_) => "файл не схожий на PDF.".into(),
+                    OpenError::Password { .. } => tr!("файл захищено паролем.", "the file is password protected.").into(),
+                    OpenError::Unsupported(_) => tr!("файл не схожий на PDF.", "the file does not look like a PDF.").into(),
                     OpenError::Failed(e) => e,
                 })
             });
@@ -817,7 +823,7 @@ impl OpenDocument {
             other => return Err(OpenError::Unsupported(other)),
         }
         let len = c_ulong::try_from(file_size)
-            .map_err(|_| OpenError::Failed("Файли понад 4 ГБ не підтримуються.".into()))?;
+            .map_err(|_| OpenError::Failed(tr!("Файли понад 4 ГБ не підтримуються.", "Files over 4 GB are not supported.").into()))?;
         let c_password = CString::new(password.unwrap_or_default())
             .map_err(|_| OpenError::Password { wrong: true })?;
 
@@ -831,8 +837,8 @@ impl OpenDocument {
             doc.close(api);
             return Err(match code {
                 ffi::ERR_PASSWORD => OpenError::Password { wrong: password.is_some() },
-                ffi::ERR_SECURITY => OpenError::Failed("Непідтримуваний тип шифрування PDF.".into()),
-                _ => OpenError::Failed("Файл пошкоджено або це не PDF.".into()),
+                ffi::ERR_SECURITY => OpenError::Failed(tr!("Непідтримуваний тип шифрування PDF.", "Unsupported type of PDF encryption.").into()),
+                _ => OpenError::Failed(tr!("Файл пошкоджено або це не PDF.", "The file is damaged or is not a PDF.").into()),
             });
         }
 
@@ -845,7 +851,7 @@ impl OpenDocument {
         let count = unsafe { (api.FPDF_GetPageCount)(handle) };
         if count <= 0 {
             doc.close(api);
-            return Err(OpenError::Failed("У документі немає жодної сторінки.".into()));
+            return Err(OpenError::Failed(tr!("У документі немає жодної сторінки.", "There are no pages in the document.").into()));
         }
         doc.sizes = (0..count)
             .map(|i| {
@@ -887,7 +893,7 @@ impl OpenDocument {
                 let size = (api.FPDFAttachment_GetName)(attachment, name.as_mut_ptr(), size_of_val(&name) as c_ulong) as usize;
                 let name = String::from_utf16_lossy(&name[..(size / 2).saturating_sub(1).min(511)]);
                 found.attachment = true;
-                found.names.push(if name.is_empty() { "без назви".into() } else { name });
+                found.names.push(if name.is_empty() { tr!("без назви", "unnamed").into() } else { name });
             }
         }
         found
@@ -1180,6 +1186,29 @@ mod tests {
         let ink = (65..255).flat_map(|y| (842 - 142..842 - 112).map(move |x| (y * 842 + x) * 4));
         assert!(ink.filter(|i| turned[*i] < 100).count() > 50, "поворот має бути за годинниковою стрілкою");
         doc.close(&api);
+    }
+
+    /// Про пошкоджений файл пише ізольований процес, тож мова має дійти й до нього.
+    #[test]
+    fn errors_come_in_the_chosen_language() {
+        let _guard = PDFIUM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let broken = std::env::temp_dir().join(format!("pdfws-broken-{}.pdf", std::process::id()));
+        std::fs::write(&broken, "%PDF-1.4 ...").unwrap();
+        let (tx, events) = channel();
+        let engine = Engine::start(Path::new(env!("CARGO_MANIFEST_DIR")).join("libs/pdfium.dll"), move |e| drop(tx.send(e)));
+        let error = |id: &str| {
+            engine.open(id.into(), Input { path: broken.clone(), temporary: false }, None);
+            loop {
+                if let EngineEvent::OpenFailed { error: OpenError::Failed(e), .. } = events.recv_timeout(std::time::Duration::from_secs(30)).unwrap() {
+                    return e;
+                }
+            }
+        };
+        assert_eq!(error("uk"), "Файл пошкоджено або це не PDF.");
+        engine.speak(lang::Language::English);
+        assert_eq!(error("en"), "The file is damaged or is not a PDF.");
+        engine.stop();
+        let _ = std::fs::remove_file(broken);
     }
 
     #[test]

@@ -279,7 +279,7 @@ impl Shrink {
                     }
                 }
                 Ok(None) => break,
-                Err(()) => return Step::Finished(Outcome::Failed("Не вдалося обробити зображення.".into())),
+                Err(()) => return Step::Finished(Outcome::Failed(tr!("Не вдалося обробити зображення.", "Could not process the images.").into())),
             }
         }
         if let Goal::Limit(limit) = self.request.goal
@@ -468,7 +468,7 @@ impl Shrink {
     fn finish(&self, api: &Pdfium, doc: &mut SourceSet, report: &dyn Fn(Progress)) -> Result<Outcome, String> {
         let target = &self.request.target;
         if doc.path.as_deref().is_some_and(|p| save::same_path(p, target)) {
-            return Err("Цей файл зараз відкрито. Оберіть іншу назву.".into());
+            return Err(tr!("Цей файл зараз відкрито. Оберіть іншу назву.", "This file is open right now. Choose another name.").into());
         }
         if let Goal::Parts(limit) = self.request.goal {
             return self.split(api, doc, limit, report);
@@ -585,7 +585,7 @@ impl Shrink {
             let _ = files::remove(path);
             draft = OpenDocument::open_with(api, file, doc.password.as_deref().filter(|_| locked), false)
                 .map(Draft::Copy)
-                .map_err(|_| "Не вдалося скласти сторінки.")?;
+                .map_err(|_| tr!("Не вдалося скласти сторінки.", "Could not assemble the pages."))?;
         }
         let mut images = Vec::new();
         let mut places: HashMap<usize, usize> = HashMap::new();
@@ -600,7 +600,7 @@ impl Shrink {
         }
         if replace_images(api, draft.handle(), &images, &spots).is_none() {
             draft.close(api);
-            return Err("Не вдалося замінити зображення.".into());
+            return Err(tr!("Не вдалося замінити зображення.", "Could not replace the images.").into());
         }
         let _ = files::remove(path);
         doc.write_draft(api, draft, path, pages.len(), locked)?;

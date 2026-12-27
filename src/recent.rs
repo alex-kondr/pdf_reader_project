@@ -105,7 +105,7 @@ pub fn when(opened: Moment, now: Moment) -> String {
     let [year, month, date, hour, minute, _] = opened;
     match day(now) - day(opened) {
         0 => format!("{hour}:{minute:02}"),
-        1 => "учора".into(),
+        1 => tr!("учора", "yesterday").into(),
         _ => format!("{date:02}.{month:02}.{year}"),
     }
 }

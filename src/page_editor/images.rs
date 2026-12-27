@@ -35,7 +35,7 @@ struct Picture {
 }
 
 pub fn to_pdf(source: &Path, output: &Path) -> Result<(), String> {
-    let decode = |e: windows::core::Error| format!("не вдалося прочитати зображення ({}).", e.message().trim());
+    let decode = |e: windows::core::Error| trf!("не вдалося прочитати зображення ({}).", "could not read the image ({}).", e.message().trim());
     // SAFETY: COM потоку ініціалізовано, усі об'єкти живуть у межах функції.
     unsafe {
         let factory: IWICImagingFactory =

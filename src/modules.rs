@@ -62,36 +62,36 @@ const UNREGISTER: &str = "--unregister";
 impl Module {
     fn title(self) -> &'static str {
         match self {
-            Self::Scan => "Модуль сканування (NAPS2)",
-            Self::Kep => "Підпис КЕП («ІІТ Користувач ЦСК-1»)",
-            Self::Context => "Пошук за змістом (модель MiniLM)",
+            Self::Scan => tr!("Модуль сканування (NAPS2)", "Scanning module (NAPS2)"),
+            Self::Kep => tr!("Підпис КЕП («ІІТ Користувач ЦСК-1»)", "Electronic signature (“ІІТ Користувач ЦСК-1”)"),
+            Self::Context => tr!("Пошук за змістом (модель MiniLM)", "Search by meaning (MiniLM model)"),
         }
     }
 
     fn about(self) -> &'static str {
         match self {
-            Self::Scan => "TWAIN, двостороннє сканування й мережеві сканери. Без модуля працюють сканери з драйвером WIA.",
-            Self::Kep => "Безкоштовна програма АТ «ІІТ» з бібліотекою для перевірки й накладання підпису.",
-            Self::Context => "Знаходить потрібне місце, навіть якщо в документі інші слова. Працює без інтернету.",
+            Self::Scan => tr!("TWAIN, двостороннє сканування й мережеві сканери. Без модуля працюють сканери з драйвером WIA.", "TWAIN, two-sided scanning and network scanners. Without the module, scanners with a WIA driver work."),
+            Self::Kep => tr!("Безкоштовна програма АТ «ІІТ» з бібліотекою для перевірки й накладання підпису.", "A free program by JSC “IIT” with a library for verifying and creating signatures."),
+            Self::Context => tr!("Знаходить потрібне місце, навіть якщо в документі інші слова. Працює без інтернету.", "Finds the right place even if the document uses other words. Works without the internet."),
         }
     }
 
     fn button(self) -> String {
         match self {
-            Self::Scan => format!("Завантажити модуль ({} МБ)", naps2::SIZE_MB),
-            Self::Kep => "Завантажити й встановити (13 МБ)".into(),
-            Self::Context => format!("Завантажити модуль ({} МБ)", context::SIZE_MB),
+            Self::Scan => trf!("Завантажити модуль ({} МБ)", "Download the module ({} MB)", naps2::SIZE_MB),
+            Self::Kep => tr!("Завантажити й встановити (13 МБ)", "Download and install (13 MB)").into(),
+            Self::Context => trf!("Завантажити модуль ({} МБ)", "Download the module ({} MB)", context::SIZE_MB),
         }
     }
 
     fn hint(self) -> &'static str {
         match self {
-            Self::Scan => "Завантажується з офіційної сторінки NAPS2 на GitHub, контрольна сума перевіряється.",
+            Self::Scan => tr!("Завантажується з офіційної сторінки NAPS2 на GitHub, контрольна сума перевіряється.", "Downloaded from the official NAPS2 page on GitHub, the checksum is verified."),
             Self::Kep => {
-                "Завантажується з iit.com.ua, цифровий підпис АТ «ІІТ» перевіряється.\n\
-                 Далі відкриється вікно встановлення від ІІТ: Windows попросить дозвіл адміністратора."
+                tr!("Завантажується з iit.com.ua, цифровий підпис АТ «ІІТ» перевіряється.\n\
+                 Далі відкриється вікно встановлення від ІІТ: Windows попросить дозвіл адміністратора.", "Downloaded from iit.com.ua, the digital signature of JSC “IIT” is verified.\nThen the IIT installer opens: Windows will ask for administrator permission.")
             }
-            Self::Context => "Завантажується з huggingface.co і pypi.org, контрольні суми перевіряються. Документи нікуди не надсилаються.",
+            Self::Context => tr!("Завантажується з huggingface.co і pypi.org, контрольні суми перевіряються. Документи нікуди не надсилаються.", "Downloaded from huggingface.co and pypi.org, the checksums are verified. Your documents are not sent anywhere."),
         }
     }
 
@@ -108,7 +108,7 @@ impl Module {
             Self::Scan => naps2::install(cancel, progress),
             Self::Context => context::install(cancel, progress),
             Self::Kep => {
-                let fail = |e: String| format!("Не вдалося завантажити програму ІІТ: {e}.");
+                let fail = |e: String| trf!("Не вдалося завантажити програму ІІТ: {e}.", "Could not download the IIT program: {e}.");
                 let dir = env::temp_dir().join(format!("pdfws-kep-{}", std::process::id()));
                 fs::create_dir_all(&dir).map_err(|e| fail(e.to_string()))?;
                 let file = dir.join("EUInstall.exe");
@@ -124,13 +124,13 @@ impl Module {
 fn run_kep_installer(file: &Path) -> Result<(), String> {
     // Поки файл відкрито без дозволу на запис, його не підмінять між перевіркою і запуском.
     const SHARE_READ: u32 = 1;
-    let guard = File::options().read(true).share_mode(SHARE_READ).open(file).map_err(|e| format!("Не вдалося відкрити інсталятор: {e}."))?;
+    let guard = File::options().read(true).share_mode(SHARE_READ).open(file).map_err(|e| trf!("Не вдалося відкрити інсталятор: {e}.", "Could not open the installer: {e}."))?;
     if publisher(file).as_deref() != Some(KEP_PUBLISHER) {
-        return Err("Інсталятор не має чинного цифрового підпису АТ «ІІТ», тому його не запущено.".into());
+        return Err(tr!("Інсталятор не має чинного цифрового підпису АТ «ІІТ», тому його не запущено.", "The installer has no valid digital signature of JSC “IIT”, so it was not started.").into());
     }
     run_and_wait(file)?;
     drop(guard);
-    if client::is_available() { Ok(()) } else { Err("Встановлення програми ІІТ не завершено.".into()) }
+    if client::is_available() { Ok(()) } else { Err(tr!("Встановлення програми ІІТ не завершено.", "The installation of the IIT program was not finished.").into()) }
 }
 
 /// Код організації, чинним сертифікатом якої підписано файл. `None` - підпису немає або він недійсний.
@@ -192,9 +192,9 @@ fn run_and_wait(file: &Path) -> Result<(), String> {
     unsafe {
         ShellExecuteExW(&mut info).map_err(|e| {
             if e.code() == ERROR_CANCELLED.to_hresult() {
-                "Встановлення програми ІІТ скасовано.".to_owned()
+                tr!("Встановлення програми ІІТ скасовано.", "The installation of the IIT program was cancelled.").to_owned()
             } else {
-                format!("Не вдалося запустити інсталятор ІІТ: {}.", e.message())
+                trf!("Не вдалося запустити інсталятор ІІТ: {}.", "Could not start the IIT installer: {}.", e.message())
             }
         })?;
         if !info.hProcess.is_invalid() {
@@ -282,14 +282,14 @@ impl Modules {
             // Далі працює чужий інсталятор: його скасовують у його ж вікні.
             Some(r) if module == Module::Kep && r.total > 0 && r.done >= r.total => {
                 ui.spinner();
-                ui.label("Завершіть встановлення у вікні ІІТ...");
+                ui.label(tr!("Завершіть встановлення у вікні ІІТ...", "Finish the installation in the IIT window..."));
             }
             Some(r) => {
                 let share = if r.total > 0 { r.done as f32 / r.total as f32 } else { 0.0 };
                 // Поруч має вміститися кнопка, зокрема й у вузькій панелі пошуку.
                 let width = (ui.available_width() - 100.0).clamp(80.0, 260.0);
                 ui.add(egui::ProgressBar::new(share).desired_width(width).show_percentage());
-                if ui.button("Скасувати").clicked() {
+                if ui.button(tr!("Скасувати", "Cancel")).clicked() {
                     r.cancel.store(true, Ordering::Relaxed);
                 }
             }

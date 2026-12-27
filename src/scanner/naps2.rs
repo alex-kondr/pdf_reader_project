@@ -47,17 +47,17 @@ pub fn install(cancel: &AtomicBool, progress: impl FnMut(u64, u64)) -> Result<()
 /// Встановлює модуль з уже завантаженого архіву.
 pub fn install_archive(archive: &Path) -> Result<(), String> {
     if !download::matches(archive, SHA256).map_err(fail)? {
-        return Err(fail("контрольна сума архіву не збігається".into()));
+        return Err(fail(tr!("контрольна сума архіву не збігається", "the archive checksum does not match").into()));
     }
     unpack(archive, &folder(&config::user_dir())).map_err(fail)
 }
 
 fn fail(e: String) -> String {
-    format!("Не вдалося встановити модуль сканування: {e}.")
+    trf!("Не вдалося встановити модуль сканування: {e}.", "Could not install the scanning module: {e}.")
 }
 
 fn install_from(url: &str, sha256: &str, target: &Path, cancel: &AtomicBool, progress: impl FnMut(u64, u64)) -> Result<(), String> {
-    let parent = target.parent().ok_or("неправильна папка")?;
+    let parent = target.parent().ok_or(tr!("неправильна папка", "invalid folder"))?;
     fs::create_dir_all(parent).map_err(|e| fail(e.to_string()))?;
     let archive = parent.join(format!("{}.zip.tmp", std::process::id()));
     let done = download::file(url, &archive, Some(sha256), cancel, progress).and_then(|()| unpack(&archive, target));

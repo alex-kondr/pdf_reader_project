@@ -148,7 +148,7 @@ fn recognize(engine: &mut Tesseract, parts: Vec<Part>, mode: Mode) -> Outcome {
             return Ok(copied);
         }
         if mode == Mode::Table {
-            return Err("Таблиці тут не знайдено.".into());
+            return Err(tr!("Таблиці тут не знайдено.", "No table found here.").into());
         }
     }
     join(parts, |image| engine.recognize(&to_gray(image)))

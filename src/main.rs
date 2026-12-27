@@ -1,8 +1,12 @@
 #![windows_subsystem = "windows"]
 
+#[macro_use]
+mod lang;
+
 mod a6_interceptor;
 mod app;
 mod branding;
+mod changes;
 mod com;
 mod compressor;
 mod config;
@@ -134,11 +138,12 @@ fn main() {
     // Поточна папка - це часто «Завантаження»: підкладених там DLL програма не шукатиме.
     let _ = unsafe { SetDllDirectoryW(windows::core::w!("")) };
     let own: Vec<_> = std::env::args_os().skip(1).collect();
-    if own.first().is_some_and(|a| a == scanner::wia::FLAG) {
-        return scanner::wia::work(&own[1..]);
-    }
     if own.first().is_some_and(|a| a == pdf_engine::sandbox::FLAG) {
         return pdf_engine::work();
+    }
+    lang::set(Settings::load().language);
+    if own.first().is_some_and(|a| a == scanner::wia::FLAG) {
+        return scanner::wia::work(&own[1..]);
     }
     if let Some(code) = modules::command(&own) {
         std::process::exit(code);
@@ -146,7 +151,7 @@ fn main() {
     let presence = updater::Presence::announce();
     let settings = Settings::load();
     let mut args = own;
-    let restored = args.extract_if(.., |a| a == updater::RESTORED_FLAG).count() > 0;
+    let restored = args.extract_if(.., |a| a.to_string_lossy().starts_with(updater::RESTORED_FLAG)).last();
     let internal = args.extract_if(.., |a| a == documents::OPEN_FLAG).count() > 0;
     let mut paths: Vec<PathBuf> =
         args.into_iter().map(|p| std::path::absolute(&p).unwrap_or_else(|_| p.into())).collect();
@@ -158,10 +163,15 @@ fn main() {
         return;
     }
 
-    let session = if restored { updater::Session::take() } else { Default::default() };
+    let mut lock = None;
+    if let Some(flag) = &restored {
+        let tabs = settings.window_mode == WindowMode::Tabs;
+        lock = updater::wait_for_previous(&flag.to_string_lossy(), || if tabs { win_pipe::try_broker_lock(&settings.pipe_name).map(Some) } else { Some(None) }).flatten();
+    }
+    let session = if restored.is_some() { updater::Session::take() } else { Default::default() };
     let lock = match settings.window_mode {
-        // Якщо інший екземпляр устиг запуститися раніше, документи сеансу відкриє він.
-        WindowMode::Tabs => match single_instance(&settings.pipe_name, &[&paths[..], &session.paths()].concat()) {
+        WindowMode::Tabs if restored.is_some() => lock,
+        WindowMode::Tabs => match single_instance(&settings.pipe_name, &paths) {
             Startup::Forwarded => return,
             Startup::Run(lock) => lock,
         },
@@ -178,10 +188,13 @@ fn main() {
     for path in &paths {
         docs.open(path);
     }
-    let restored = app::Restored::open(&docs, session);
+    // Окремі вікна не мають точно перекривати одне одного, тож місце лише для вкладок.
+    let own = settings.window.place.filter(|_| settings.window_mode == WindowMode::Tabs && !settings.window.maximized);
+    let place = session.window.or(own);
+    let restored = app::Restored::open(&docs, session, restored.is_some());
 
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title(branding::APP_NAME)
+        .with_title(branding::app_name())
         .with_min_inner_size([480.0, 320.0])
         .with_maximized(settings.window.maximized);
     if let Ok(icon) = eframe::icon_data::from_png_bytes(branding::ICON) {
@@ -200,20 +213,23 @@ fn main() {
     }
     let options = eframe::NativeOptions { viewport: viewport.with_inner_size(size), ..Default::default() };
     let result = eframe::run_native(
-        branding::APP_NAME,
+        branding::app_name(),
         options,
         Box::new(move |cc| {
             if let Ok(handle) = cc.window_handle()
                 && let RawWindowHandle::Win32(h) = handle.as_raw()
             {
                 docs.attach_window(cc.egui_ctx.clone(), h.hwnd.get());
+                if let Some(place) = place {
+                    docs.place_window(place);
+                }
             }
             Ok(Box::new(app::App::new(&cc.egui_ctx, docs, messages, settings, presence, restored)))
         }),
     );
     if let Err(e) = result {
-        let text = windows::core::HSTRING::from(format!("Не вдалося створити вікно (потрібен OpenGL 2.0+).\n\n{e}"));
-        unsafe { MessageBoxW(None, &text, &windows::core::HSTRING::from(branding::APP_NAME), MB_OK | MB_ICONERROR) };
+        let text = windows::core::HSTRING::from(trf!("Не вдалося створити вікно (потрібен OpenGL 2.0+).\n\n{e}", "Could not create the window (OpenGL 2.0+ is required).\n\n{e}"));
+        unsafe { MessageBoxW(None, &text, &windows::core::HSTRING::from(branding::app_name()), MB_OK | MB_ICONERROR) };
     }
 }
 

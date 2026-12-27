@@ -88,7 +88,7 @@ fn names() -> Result<Vec<String>, ComError> {
 
 fn scan(profile: &Profile, dir: &Path) -> Result<(), ComError> {
     let Some((_, info)) = scanners()?.into_iter().find(|(name, _)| *name == profile.device) else {
-        say("Сканер не знайдено. Перевірте, чи його ввімкнено.");
+        say(tr!("Сканер не знайдено. Перевірте, чи його ввімкнено.", "The scanner was not found. Check that it is turned on."));
         return Ok(());
     };
     let device = object(&info.call("Connect", vec![])?)?;
@@ -135,15 +135,15 @@ fn scan(profile: &Profile, dir: &Path) -> Result<(), ComError> {
 
 fn explain(e: &ComError) -> String {
     match e.code.0 as u32 {
-        0x8021_0002 => "Папір застряг у сканері.".into(),
-        0x8021_0003 => "В автоподатчику немає паперу.".into(),
-        0x8021_0004 => "Папір подано неправильно.".into(),
-        0x8021_0005 | 0x8021_0015 => "Сканер вимкнено або не під'єднано.".into(),
-        0x8021_0006 => "Сканер зайнятий.".into(),
-        0x8021_0007 => "Сканер ще прогрівається. Спробуйте за хвилину.".into(),
-        0x8021_0008 => "Сканер потребує уваги: перевірте його дисплей.".into(),
-        0x8021_0016 => "Відкрито кришку сканера.".into(),
-        _ => format!("Сканер повідомив про помилку: {e}"),
+        0x8021_0002 => tr!("Папір застряг у сканері.", "Paper is jammed in the scanner.").into(),
+        0x8021_0003 => tr!("В автоподатчику немає паперу.", "There is no paper in the feeder.").into(),
+        0x8021_0004 => tr!("Папір подано неправильно.", "The paper is fed incorrectly.").into(),
+        0x8021_0005 | 0x8021_0015 => tr!("Сканер вимкнено або не під'єднано.", "The scanner is turned off or not connected.").into(),
+        0x8021_0006 => tr!("Сканер зайнятий.", "The scanner is busy.").into(),
+        0x8021_0007 => tr!("Сканер ще прогрівається. Спробуйте за хвилину.", "The scanner is still warming up. Try again in a minute.").into(),
+        0x8021_0008 => tr!("Сканер потребує уваги: перевірте його дисплей.", "The scanner needs attention: check its display.").into(),
+        0x8021_0016 => tr!("Відкрито кришку сканера.", "The scanner cover is open.").into(),
+        _ => trf!("Сканер повідомив про помилку: {e}", "The scanner reported an error: {e}"),
     }
 }
 

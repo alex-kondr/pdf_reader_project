@@ -12,9 +12,13 @@ use std::{
 };
 use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
 
-const BLOCKED: &str = "файл Word звертається до зовнішньої адреси або сам запускає вміст, тому його не відкрито. \
-    Так поводяться віруси. Якщо довіряєте відправнику, попросіть надіслати документ у PDF.";
-const BROKEN: &str = "пошкоджений файл Word.";
+fn blocked() -> &'static str {
+    tr!("файл Word звертається до зовнішньої адреси або сам запускає вміст, тому його не відкрито. \
+    Так поводяться віруси. Якщо довіряєте відправнику, попросіть надіслати документ у PDF.", "the Word file contacts an external address or runs content by itself, so it was not opened. Viruses behave this way. If you trust the sender, ask for the document as a PDF.")
+}
+fn broken_file() -> &'static str {
+    tr!("пошкоджений файл Word.", "the Word file is damaged.")
+}
 /// Адреса, за якою нічого немає.
 const NOWHERE: &str = "file:///C:/blocked";
 
@@ -23,9 +27,9 @@ pub fn prepare(path: &Path, kind: FileKind, copy: &Path) -> Result<bool, String>
     let result = if kind == FileKind::Docx {
         without_external(path, copy)
     } else {
-        let bytes = fs::read(path).map_err(|e| format!("не вдалося прочитати файл ({e})."))?;
+        let bytes = fs::read(path).map_err(|e| trf!("не вдалося прочитати файл ({e}).", "could not read the file ({e})."))?;
         let risky = if bytes.starts_with(b"{\\rtf") { risky_rtf(&bytes) } else { risky_doc(&bytes) };
-        if risky { Err(BLOCKED.into()) } else { Ok(false) }
+        if risky { Err(blocked().into()) } else { Ok(false) }
     };
     if !matches!(result, Ok(true)) {
         let _ = fs::remove_file(copy);
@@ -35,8 +39,8 @@ pub fn prepare(path: &Path, kind: FileKind, copy: &Path) -> Result<bool, String>
 
 fn without_external(path: &Path, copy: &Path) -> Result<bool, String> {
     const MAX_PART: u64 = 64 << 20;
-    let broken = |_| BROKEN.to_owned();
-    let failed = |e: std::io::Error| format!("не вдалося створити тимчасовий файл ({e}).");
+    let broken = |_| broken_file().to_owned();
+    let failed = |e: std::io::Error| trf!("не вдалося створити тимчасовий файл ({e}).", "could not create a temporary file ({e}).");
     let mut archive = ZipArchive::new(File::open(path).map_err(|e| e.to_string())?).map_err(broken)?;
     let mut out = ZipWriter::new(File::create_new(copy).map_err(failed)?);
     let mut changed = false;
@@ -50,13 +54,13 @@ fn without_external(path: &Path, copy: &Path) -> Result<bool, String> {
             continue;
         }
         let mut xml = Vec::new();
-        part.by_ref().take(MAX_PART + 1).read_to_end(&mut xml).map_err(|_| BROKEN)?;
+        part.by_ref().take(MAX_PART + 1).read_to_end(&mut xml).map_err(|_| broken_file())?;
         if xml.len() as u64 > MAX_PART {
-            return Err(BROKEN.into());
+            return Err(broken_file().into());
         }
         if text {
             if risky_fields(&xml) {
-                return Err(BLOCKED.into());
+                return Err(blocked().into());
             }
             drop(part);
             out.raw_copy_file(archive.by_index_raw(i).map_err(broken)?).map_err(broken)?;
@@ -75,9 +79,9 @@ fn without_external(path: &Path, copy: &Path) -> Result<bool, String> {
 /// Замінює зовнішні адреси у файлі зв'язків. Звичайні гіперпосилання лишаються: Word сам їх не відкриває.
 fn fix_links(xml: &[u8]) -> Result<Option<Vec<u8>>, String> {
     // Незвичне кодування чи власні сутності могли б сховати адресу від нас, але не від Word.
-    let text = std::str::from_utf8(xml).map_err(|_| BLOCKED)?;
+    let text = std::str::from_utf8(xml).map_err(|_| blocked())?;
     if text.contains('\0') || text.contains("<!DOCTYPE") || text.contains("<!ENTITY") {
-        return Err(BLOCKED.into());
+        return Err(blocked().into());
     }
     let mut out = String::with_capacity(text.len());
     let (mut rest, mut changed) = (text, false);
@@ -89,7 +93,7 @@ fn fix_links(xml: &[u8]) -> Result<Option<Vec<u8>>, String> {
         let kind = value("Type").unwrap_or_default().to_ascii_lowercase();
         // Вкладений документ іншого формату Word розбирає як окремий файл, з власними посиланнями.
         if kind.ends_with("/afchunk") {
-            return Err(BLOCKED.into());
+            return Err(blocked().into());
         }
         let outside = value("TargetMode").is_some_and(|m| !m.eq_ignore_ascii_case("internal"));
         match attribute(tag, "Target") {

@@ -1,10 +1,11 @@
 //! Головне вікно: вкладки, панель інструментів, рядок стану, діалоги.
 
 use crate::{
-    branding,
+    branding, changes,
     context,
+    lang::{self, Language},
     compressor::dialog_ui::{self as shrink_ui, Dialog as ShrinkDialog},
-    config::{self, DropMode, KepAutoSave, KepSettings, StampSettings, Settings, Theme, WindowGeometry, WindowMode},
+    config::{self, DropMode, KepAutoSave, KepSettings, OpenZoom, StampSettings, Settings, Theme, WindowGeometry, WindowMode},
     documents::{Documents, SignJob, UiMessage, is_a6, spawn_window},
     file_types,
     kep_crypto::{
@@ -95,6 +96,8 @@ struct Tab {
     search: Search,
     /// Масштаб до розміщення штампів чи відмітки КЕП: тоді сторінку показано цілою.
     zoom_before: Option<Zoom>,
+    /// Масштаб минулого кадру: інший означає, що його змінив користувач.
+    zoom_seen: Option<Zoom>,
 }
 
 impl Tab {
@@ -148,6 +151,8 @@ enum ToastState {
     /// `table` - рядки й колонки, якщо скопійовано таблицю.
     Copied { text: String, table: Option<(usize, usize)> },
     Message(String),
+    /// Щойно встановлено нову версію.
+    Updated,
     Printing { done: usize, total: usize, cancel: Arc<AtomicBool> },
 }
 
@@ -198,22 +203,28 @@ struct ScanNote {
 /// Документи, які повертаються після оновлення.
 #[derive(Default)]
 pub struct Restored {
-    /// Документ і сторінка, на якій його лишили.
-    pages: HashMap<DocId, usize>,
+    /// Документ, сторінка й місце на ній, де його лишили.
+    pages: HashMap<DocId, (usize, Option<viewer::Spot>)>,
     active: Option<DocId>,
     error: Option<String>,
+    settings: bool,
+    /// Скільки документів відкриється, перш ніж повернутися на початковий екран.
+    home_after: Option<usize>,
+    /// Програму щойно перезапущено після оновлення.
+    updated: bool,
 }
 
 impl Restored {
-    pub fn open(docs: &Documents, session: Session) -> Self {
-        let mut restored = Self { error: session.error, ..Self::default() };
+    pub fn open(docs: &Documents, session: Session, updated: bool) -> Self {
+        let mut restored = Self { updated: updated && session.error.is_none(), error: session.error, settings: session.settings, ..Self::default() };
         for (i, (path, page)) in session.documents.into_iter().enumerate() {
             // Незбережений скан чи перенесений файл уже не відкрити.
             if path.is_file() {
                 let id = docs.open(&path);
                 restored.active.take_if(|_| i == session.active);
                 restored.active.get_or_insert(id.clone());
-                restored.pages.insert(id, page);
+                restored.home_after = (session.active == HOME).then_some(restored.pages.len() + 1);
+                restored.pages.insert(id, (page, session.spots.get(i).copied().flatten()));
             }
         }
         restored
@@ -231,6 +242,7 @@ pub struct App {
     window_title: String,
     page_input: Option<String>,
     show_settings: bool,
+    show_changes: bool,
     settings_button: egui::Rect,
     thumbs_area: egui::Rect,
     prompt: Option<Prompt>,
@@ -243,6 +255,8 @@ pub struct App {
     adding: HashMap<u64, (DocId, Option<Page>)>,
     notice: Option<String>,
     geometry: WindowGeometry,
+    /// Коли записати розмір вікна й масштаб: за мить після останньої зміни, а не лише під час виходу.
+    save_look_at: Option<f64>,
     lasso_tool: bool,
     toast: Option<Toast>,
     last_token: u64,
@@ -270,6 +284,8 @@ pub struct App {
     restored: Restored,
     /// Після закриття вікна запустити нову версію.
     restart: bool,
+    /// Нову версію вже запущено, вона чекає на закриття цього вікна.
+    restarted: bool,
     /// Програма є в списку «Відкрити за допомогою».
     registered: bool,
 }
@@ -299,6 +315,7 @@ impl App {
             cache: TextureCache::new(settings.texture_cache_mb),
             thumb_cache: TextureCache::new(THUMB_CACHE_MB),
             geometry: settings.window,
+            save_look_at: None,
             stamps: StampPanel::new(&settings.stamps),
             signer: SignPanel::new(),
             updating_authorities: false,
@@ -314,16 +331,18 @@ impl App {
             new_scan: None,
             scan_note: None,
             updater: Updater::start(presence, move || repaint.request_repaint()),
-            notice: restored.error.take().map(|e| format!("Оновлення не встановлено: {e}.")),
+            notice: restored.error.take().map(|e| trf!("Оновлення не встановлено: {e}.", "The update was not installed: {e}.")),
+            show_settings: restored.settings,
+            show_changes: false,
             restored,
             restart: false,
+            restarted: false,
             registered: false,
             settings,
             tabs: Vec::new(),
             active: 0,
             window_title: String::new(),
             page_input: None,
-            show_settings: false,
             settings_button: egui::Rect::NOTHING,
             thumbs_area: egui::Rect::NOTHING,
             prompt: None,
@@ -364,16 +383,18 @@ impl App {
                 }
                 UiMessage::Converting(id) => {
                     if let Some(tab) = self.tab_mut(&id) {
-                        tab.state = TabState::Loading("Перетворення на PDF...");
+                        tab.state = TabState::Loading(tr!("Перетворення на PDF...", "Converting to PDF..."));
                     }
                 }
                 UiMessage::Opened { id, info, converted } => {
                     let page = self.restored.pages.remove(&id);
+                    let zoom = self.settings.zoom();
                     if let Some(tab) = self.tab_mut(&id) {
                         (tab.file_size, tab.signed, tab.converted) = (info.file_size, info.signed, converted);
                         let mut view = View::new(info.sizes);
-                        if let Some(page) = page {
-                            view.go_to(page.min(view.page_count() - 1));
+                        view.zoom = zoom;
+                        if let Some((page, spot)) = page {
+                            view.start_from(page, spot);
                         }
                         tab.state = TabState::Open(Box::new(view));
                     }
@@ -385,7 +406,7 @@ impl App {
                 }
                 UiMessage::Checking(id) => {
                     if let Some(tab) = self.tab_mut(&id) {
-                        tab.state = TabState::Loading("Перевірка КЕП...");
+                        tab.state = TabState::Loading(tr!("Перевірка КЕП...", "Checking the signature..."));
                     }
                 }
                 UiMessage::OriginalNeeded(id) => {
@@ -405,7 +426,7 @@ impl App {
                     }
                 }
                 UiMessage::Cleaned(Ok(path)) => {
-                    self.show_message(ctx, "Безпечну копію збережено й відкрито.", 5.0);
+                    self.show_message(ctx, tr!("Безпечну копію збережено й відкрито.", "The safe copy has been saved and opened."), 5.0);
                     self.open_paths(vec![path]);
                 }
                 UiMessage::Cleaned(Err(e)) => self.show_message(ctx, &e, 12.0),
@@ -415,7 +436,7 @@ impl App {
                 UiMessage::Signed(result) => self.finish_signing(ctx, result),
                 UiMessage::AuthoritiesUpdated(result) => {
                     self.updating_authorities = false;
-                    let text = result.err().unwrap_or_else(|| "Сертифікати надавачів оновлено.".into());
+                    let text = result.err().unwrap_or_else(|| tr!("Сертифікати надавачів оновлено.", "Provider certificates have been updated.").into());
                     self.show_message(ctx, &text, 5.0);
                 }
                 UiMessage::Scanners { driver, result } => self.scanners.found(driver, result),
@@ -458,7 +479,7 @@ impl App {
                             OpenError::Password { wrong } => {
                                 TabState::Password { input: String::new(), wrong, focus: true }
                             }
-                            OpenError::Unsupported(_) if threats::is_program(&tab.path) => TabState::Failed(PROGRAM.into()),
+                            OpenError::Unsupported(_) if threats::is_program(&tab.path) => TabState::Failed(program().into()),
                             OpenError::Unsupported(kind) => TabState::Failed(unsupported_text(kind).into()),
                             OpenError::Failed(text) => TabState::Failed(text),
                         };
@@ -505,8 +526,8 @@ impl App {
                 UiMessage::Printed { token, result } => {
                     self.toast.take_if(|t| t.token == token);
                     match result {
-                        Ok(()) => self.show_message(ctx, "Надіслано на друк.", 3.0),
-                        Err(Failure::Cancelled) => self.show_message(ctx, "Друк скасовано.", 3.0),
+                        Ok(()) => self.show_message(ctx, tr!("Надіслано на друк.", "Sent to the printer."), 3.0),
+                        Err(Failure::Cancelled) => self.show_message(ctx, tr!("Друк скасовано.", "Printing was cancelled."), 3.0),
                         Err(Failure::Failed(e)) => self.show_message(ctx, &e, 12.0),
                     }
                 }
@@ -533,16 +554,20 @@ impl App {
             self.restored.active = None;
             self.select(i);
         }
+        if self.restored.home_after.take_if(|n| self.tabs.len() >= *n).is_some() {
+            self.restored.active = None;
+            self.select(HOME);
+        }
     }
 
-    /// Закриває вікно, щоб відкрити його вже в новій версії. Про незбережені зміни спитає `guard_window`.
+    /// Закриває вікно, щоб відкрити його вже в новій версії (`guard_window`). Про незбережені зміни спитає `guard_window`.
     fn restart_updated(&mut self) {
         if self.scanning.is_some() || self.new_scan.is_some() {
-            self.notice = Some("Дочекайтеся кінця сканування або скасуйте його.".into());
+            self.notice = Some(tr!("Дочекайтеся кінця сканування або скасуйте його.", "Wait until scanning is finished, or cancel it.").into());
         } else if self.updater.is_only_window() {
             (self.restart, self.closing_window) = (true, true);
         } else {
-            self.notice = Some("Закрийте інші вікна програми. Оновлення встановиться, коли закриється останнє.".into());
+            self.notice = Some(tr!("Закрийте інші вікна програми. Оновлення встановиться, коли закриється останнє.", "Close the other windows of the program. The update will be installed when the last one closes.").into());
         }
     }
 
@@ -551,7 +576,11 @@ impl App {
         let open = || self.tabs.iter().enumerate().filter_map(|(i, t)| Some((i, t, t.view()?)));
         Session {
             documents: open().map(|(_, t, v)| (t.path.clone(), v.current_page())).collect(),
-            active: open().position(|(i, ..)| i == self.active).unwrap_or(0),
+            spots: open().map(|(.., v)| v.spot()).collect(),
+            window: self.docs.window_place(),
+            settings: self.show_settings,
+            // `usize::MAX` - було видно початковий екран.
+            active: open().position(|(i, ..)| i == self.active).unwrap_or(HOME),
             error: None,
         }
     }
@@ -564,9 +593,9 @@ impl App {
         let position = position.or_else(|| ctx.pointer_latest_pos()).unwrap_or(ctx.content_rect().center());
         let retry = matches!(source, Source::Area { .. }).then(|| (id.clone(), pages.clone(), source.clone()));
         let state = ToastState::Working(match mode {
-            Mode::Ai => "Розпізнавання через Gemini...",
-            Mode::Table => "Розпізнавання таблиці...",
-            _ => "Отримання тексту...",
+            Mode::Ai => tr!("Розпізнавання через Gemini...", "Recognizing with Gemini..."),
+            Mode::Table => tr!("Розпізнавання таблиці...", "Recognizing the table..."),
+            _ => tr!("Отримання тексту...", "Getting the text..."),
         });
         self.toast = Some(Toast { token: self.last_token, position, state, until: f64::MAX, retry, skipped: 0 });
         self.docs.extract(&id, pages, source, self.last_token, mode);
@@ -577,13 +606,13 @@ impl App {
         let now = ctx.input(|i| i.time);
         (toast.state, toast.until) = match result {
             Ok(Copied { text, .. }) if text.is_empty() => {
-                (ToastState::Message("Тексту не знайдено. Буфер обміну не змінено.".into()), now + 4.0)
+                (ToastState::Message(tr!("Тексту не знайдено. Буфер обміну не змінено.", "No text found. The clipboard was not changed.").into()), now + 4.0)
             }
             Ok(Copied { text, table: Some(table) }) => {
                 // Word бере HTML, а «Блокнот» - текст із табуляціями.
                 match arboard::Clipboard::new().and_then(|mut c| c.set_html(table.html, Some(text.clone()))) {
                     Ok(()) => (ToastState::Copied { text, table: Some((table.rows, table.cols)) }, now + 4.0),
-                    Err(e) => (ToastState::Message(format!("Не вдалося скопіювати таблицю: {e}")), now + 6.0),
+                    Err(e) => (ToastState::Message(trf!("Не вдалося скопіювати таблицю: {e}", "Could not copy the table: {e}")), now + 6.0),
                 }
             }
             Ok(Copied { text, table: None }) => {
@@ -596,9 +625,12 @@ impl App {
     }
 
     fn show_message(&mut self, ctx: &egui::Context, text: &str, seconds: f64) {
+        self.show_toast_for(ctx, ToastState::Message(text.into()), seconds);
+    }
+
+    fn show_toast_for(&mut self, ctx: &egui::Context, state: ToastState, seconds: f64) {
         self.last_token += 1;
         let (position, now) = (ctx.pointer_latest_pos().unwrap_or(ctx.content_rect().center()), ctx.input(|i| i.time));
-        let state = ToastState::Message(text.into());
         self.toast = Some(Toast { token: self.last_token, position, state, until: now + seconds, retry: None, skipped: 0 });
     }
 
@@ -639,7 +671,7 @@ impl App {
                 }
                 Action::NoText => self.show_message(
                     ctx,
-                    "На цій сторінці немає тексту для виділення.\nОбведіть фрагмент правою кнопкою миші.",
+                    tr!("На цій сторінці немає тексту для виділення.\nОбведіть фрагмент правою кнопкою миші.", "There is no text to select on this page.\nOutline a fragment with the right mouse button."),
                     4.0,
                 ),
             }
@@ -671,18 +703,18 @@ impl App {
                     ToastState::Copied { text, table } => {
                         match table {
                             Some((rows, cols)) => {
-                                ui.label(format!("Скопійовано таблицю {rows} × {cols}. Вставте її у Word: Ctrl+V."))
+                                ui.label(trf!("Скопійовано таблицю {rows} × {cols}. Вставте її у Word: Ctrl+V.", "Table {rows} × {cols} copied. Paste it into Word: Ctrl+V."))
                             }
-                            None => ui.label(format!("Скопійовано: «{}»", preview(text))),
+                            None => ui.label(trf!("Скопійовано: «{}»", "Copied: “{}”", preview(text))),
                         };
                         if toast.retry.is_some() {
                             ui.horizontal(|ui| {
                                 let other = if table.is_some() {
-                                    ("Текст", "Скопіювати цей фрагмент звичайним текстом", Mode::Text)
+                                    (tr!("Текст", "Text"), tr!("Скопіювати цей фрагмент звичайним текстом", "Copy this fragment as plain text"), Mode::Text)
                                 } else {
-                                    ("Таблиця", "Скопіювати цей фрагмент таблицею для Word", Mode::Table)
+                                    (tr!("Таблиця", "Table"), tr!("Скопіювати цей фрагмент таблицею для Word", "Copy this fragment as a table for Word"), Mode::Table)
                                 };
-                                let ai = ("ШІ", "Розпізнати цей фрагмент через Gemini (буде надіслано в Google)", Mode::Ai);
+                                let ai = (tr!("ШІ", "AI"), tr!("Розпізнати цей фрагмент через Gemini (буде надіслано в Google)", "Recognize this fragment with Gemini (it will be sent to Google)"), Mode::Ai);
                                 for (name, hint, mode) in [other, ai] {
                                     if ui.small_button(name).on_hover_text(hint).clicked() {
                                         again = Some(mode);
@@ -691,21 +723,27 @@ impl App {
                             });
                         }
                         if toast.skipped > 0 {
-                            let text = format!("Не розпізнано сторінок із пошкодженим шрифтом: {}", toast.skipped);
+                            let text = trf!("Не розпізнано сторінок із пошкодженим шрифтом: {}", "Pages with a damaged font that were not recognized: {}", toast.skipped);
                             ui.colored_label(ui.visuals().warn_fg_color, text);
                         }
                     }
                     ToastState::Message(text) => {
                         ui.label(text);
                     }
+                    ToastState::Updated => {
+                        ui.horizontal(|ui| {
+                            ui.label(trf!("Оновлено до версії {}.", "Updated to version {}.", branding::VERSION));
+                            self.show_changes |= ui.small_button(tr!("Що нового", "What's new")).clicked();
+                        });
+                    }
                     ToastState::Printing { done, total, cancel } => {
                         ui.horizontal(|ui| {
                             ui.spinner();
                             ui.label(match total {
-                                0 => "Підготовка до друку...".into(),
-                                _ => format!("Друк: сторінка {} з {total}", (done + 1).min(*total)),
+                                0 => tr!("Підготовка до друку...", "Preparing to print...").into(),
+                                _ => trf!("Друк: сторінка {} з {total}", "Printing: page {} of {total}", (done + 1).min(*total)),
                             });
-                            if ui.small_button("Скасувати").clicked() {
+                            if ui.small_button(tr!("Скасувати", "Cancel")).clicked() {
                                 cancel.store(true, Ordering::Relaxed);
                             }
                         });
@@ -789,7 +827,7 @@ impl App {
         for path in paths {
             if self.settings.window_mode == WindowMode::SeparateWindows && !empty {
                 if let Err(e) = spawn_window(&path) {
-                    self.notice = Some(format!("Не вдалося відкрити нове вікно: {e}"));
+                    self.notice = Some(trf!("Не вдалося відкрити нове вікно: {e}", "Could not open a new window: {e}"));
                 }
             } else {
                 self.docs.open(&path);
@@ -803,7 +841,7 @@ impl App {
             id,
             path,
             file_size: 0,
-            state: TabState::Loading("Відкриття..."),
+            state: TabState::Loading(tr!("Відкриття...", "Opening...")),
             painted: false,
             ready_sent: false,
             thumbs: Thumbs::default(),
@@ -818,12 +856,13 @@ impl App {
             stamps: StampDraft::default(),
             search: Search::default(),
             zoom_before: None,
+            zoom_seen: None,
         });
         self.select(self.tabs.len() - 1);
     }
 
     fn open_dialog(&mut self, frame: &eframe::Frame) {
-        let picked = pick_files(frame, "Відкрити документ");
+        let picked = pick_files(frame, tr!("Відкрити документ", "Open a document"));
         self.open_paths(picked);
     }
 
@@ -859,7 +898,7 @@ impl App {
                     done
                 });
                 if deleted == Some(false) {
-                    self.show_message(ctx, "У документі має лишитися хоча б одна сторінка.", 4.0);
+                    self.show_message(ctx, tr!("У документі має лишитися хоча б одна сторінка.", "At least one page must remain in the document."), 4.0);
                 }
             }
             PageAction::MoveTo(gap) => {
@@ -877,7 +916,7 @@ impl App {
             }
             PageAction::AddFiles => {
                 let gap = targets.last().map_or(0, |p| p + 1);
-                let files = pick_files(frame, "Додати файли");
+                let files = pick_files(frame, tr!("Додати файли", "Add files"));
                 self.add_files(ctx, gap, files);
             }
             PageAction::Extract => {
@@ -887,10 +926,10 @@ impl App {
                     (Some(a), _) => (a + 1).to_string(),
                     _ => return,
                 };
-                let name = format!("{} (стор. {numbers}).pdf", stem(&tab.path));
+                let name = trf!("{} (стор. {numbers}).pdf", "{} (p. {numbers}).pdf", stem(&tab.path));
                 let id = tab.id.clone();
-                if let Some(target) = pick_target(frame, "Зберегти вибрані сторінки", &tab.path, &name) {
-                    self.start_working(ctx, "Збереження сторінок...");
+                if let Some(target) = pick_target(frame, tr!("Зберегти вибрані сторінки", "Save the selected pages"), &tab.path, &name) {
+                    self.start_working(ctx, tr!("Збереження сторінок...", "Saving pages..."));
                     self.docs.save(&id, pages, target, true, None);
                 }
             }
@@ -911,7 +950,7 @@ impl App {
         // Поки файли перетворюються, сторінки можуть переставити, тому запам'ятовуємо аркуш, а не номер.
         let after = gap.checked_sub(1).map(|i| view.page(i.min(view.page_count() - 1)));
         let id = tab.id.clone();
-        self.start_working(ctx, "Додавання файлів...");
+        self.start_working(ctx, tr!("Додавання файлів...", "Adding files..."));
         self.adding.insert(self.last_token, (id.clone(), after));
         self.docs.attach(&id, files, self.last_token);
     }
@@ -927,7 +966,7 @@ impl App {
         self.toast.take_if(|t| t.token == token);
         let Some((_, after)) = self.adding.remove(&token) else { return };
         if !errors.is_empty() {
-            self.show_message(ctx, &format!("Не вдалося додати:\n{}", errors.join("\n")), 12.0);
+            self.show_message(ctx, &trf!("Не вдалося додати:\n{}", "Could not add:\n{}", errors.join("\n")), 12.0);
         }
         let Some(tab) = self.tab_mut(id).filter(|_| !sources.is_empty()) else { return };
         let TabState::Open(view) = &mut tab.state else { return };
@@ -944,7 +983,7 @@ impl App {
     /// Запускає сканування за профілем; сторінки підуть у відкритий документ або в новий.
     fn start_scan(&mut self, ctx: &egui::Context, profile: &Profile, place: Place) {
         if self.scanning.is_some() {
-            return self.show_message(ctx, "Сканування вже триває.", 3.0);
+            return self.show_message(ctx, tr!("Сканування вже триває.", "Scanning is already in progress."), 3.0);
         }
         let target = self.tabs.get(self.active).filter(|t| place != Place::NewDocument && !t.saving).and_then(|t| {
             let view = t.view()?;
@@ -988,7 +1027,7 @@ impl App {
     fn change_scan_settings(&mut self, new: ScanSettings) {
         self.settings.scan = new.clone();
         if let Err(e) = Settings::update(|s| s.scan = new) {
-            self.notice = Some(format!("Не вдалося зберегти налаштування: {e}"));
+            self.notice = Some(trf!("Не вдалося зберегти налаштування: {e}", "Could not save the settings: {e}"));
         }
     }
 
@@ -996,7 +1035,7 @@ impl App {
         let Some(scanning) = self.scanning.take_if(|s| s.token == token) else { return };
         let scan = match result {
             Ok(Some(scan)) => scan,
-            Ok(None) => return self.show_message(ctx, "Сканування скасовано.", 3.0),
+            Ok(None) => return self.show_message(ctx, tr!("Сканування скасовано.", "Scanning was cancelled."), 3.0),
             Err(e) => return self.show_message(ctx, &e, 15.0),
         };
         // Документ могли закрити або саме зберігають: тоді скан стає новим документом, але не губиться.
@@ -1020,7 +1059,7 @@ impl App {
         errors: Vec<String>,
     ) {
         let Some((source, sizes)) = sources.into_iter().next() else {
-            return self.show_message(ctx, &format!("Не вдалося додати скан:\n{}", errors.join("\n")), 15.0);
+            return self.show_message(ctx, &trf!("Не вдалося додати скан:\n{}", "Could not add the scan:\n{}", errors.join("\n")), 15.0);
         };
         let Some(tab) = self.tab_mut(id) else { return };
         let TabState::Open(view) = &mut tab.state else { return };
@@ -1057,7 +1096,7 @@ impl App {
 
     fn report_scan(&mut self, ctx: &egui::Context, note: ScanNote) {
         if note.blank.is_empty() && note.error.is_none() {
-            return self.show_message(ctx, &format!("Відскановано сторінок: {}", note.added), 3.0);
+            return self.show_message(ctx, &trf!("Відскановано сторінок: {}", "Pages scanned: {}", note.added), 3.0);
         }
         self.scan_note = Some(note);
     }
@@ -1070,7 +1109,7 @@ impl App {
             let (tint, icon) = if warn { (c.warn, icons::WARN) } else { (c.info, icons::SCAN) };
             look::banner(ui, name, tint, icon, &text, |ui| {
                 for (i, button) in buttons.iter().enumerate() {
-                    let pressed = if button.is_empty() { look::close(ui, tint.text, "Сховати") } else { ui.button(*button) };
+                    let pressed = if button.is_empty() { look::close(ui, tint.text, tr!("Сховати", "Hide")) } else { ui.button(*button) };
                     if pressed.clicked() {
                         clicked = Some(i);
                     }
@@ -1081,25 +1120,26 @@ impl App {
         if let Some(scanning) = &self.scanning {
             let stopping = scanning.cancel.load(Ordering::Relaxed);
             let text = match scanning.pages {
-                _ if stopping => "Сканування зупиняється...".into(),
-                0 => format!("{}: сканування...", scanning.name),
-                n => format!("{}: відскановано сторінок: {n}", scanning.name),
+                _ if stopping => tr!("Сканування зупиняється...", "Stopping the scan...").into(),
+                0 => trf!("{}: сканування...", "{}: scanning...", scanning.name),
+                n => trf!("{}: відскановано сторінок: {n}", "{}: pages scanned: {n}", scanning.name),
             };
-            if show(ui, "scanning", false, text, if stopping { &[] } else { &["Скасувати"] }).is_some() {
+            let cancel = [tr!("Скасувати", "Cancel")];
+            if show(ui, "scanning", false, text, if stopping { &[] } else { &cancel }).is_some() {
                 scanning.cancel.store(true, Ordering::Relaxed);
             }
         }
         let active = self.tabs.get(self.active).map(|t| &t.id);
         let Some(note) = self.scan_note.as_ref().filter(|n| Some(&n.id) == active) else { return };
-        let mut text = format!("Відскановано сторінок: {}.", note.added);
+        let mut text = trf!("Відскановано сторінок: {}.", "Pages scanned: {}.", note.added);
         if !note.blank.is_empty() {
-            text += &format!(" Пропущено порожніх: {}.", note.blank.len());
+            text += &trf!(" Пропущено порожніх: {}.", " Blank pages skipped: {}.", note.blank.len());
         }
         if let Some(e) = &note.error {
             text = format!("{e} {text}");
         }
         // Порожня назва - хрестик.
-        let buttons: &[&str] = if note.blank.is_empty() { &[""] } else { &["", "Повернути пропущені"] };
+        let buttons: &[&str] = if note.blank.is_empty() { &[""] } else { &["", tr!("Повернути пропущені", "Restore skipped pages")] };
         let clicked = show(ui, "scan-note", note.error.is_some(), text, buttons);
         if clicked == Some(1)
             && let Some(note) = self.scan_note.take()
@@ -1121,14 +1161,14 @@ impl App {
             let ready = !profile.device.is_empty();
             let key = if i == 0 { " (F9)" } else { "" };
             let hint = if ready {
-                format!("Сканувати{key}: {}, {}", profile.device, profile.driver.label())
+                trf!("Сканувати{key}: {}, {}", "Scan{key}: {}, {}", profile.device, profile.driver.label())
             } else {
-                "Вибрати сканер для цієї кнопки".into()
+                tr!("Вибрати сканер для цієї кнопки", "Choose a scanner for this button").into()
             };
             let button = ui.add_enabled_ui(free, |ui| look::rail(ui, icons::SCAN, &title, compact, false)).inner.on_hover_text(hint);
             let corner = egui::Rect::from_min_size(button.rect.right_top() - egui::vec2(24.0, 0.0), egui::vec2(24.0, 24.0));
-            let more = ui.interact(corner, button.id.with("more"), egui::Sense::click()).on_hover_text("Куди сканувати, налаштування");
-            more.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Меню сканера"));
+            let more = ui.interact(corner, button.id.with("more"), egui::Sense::click()).on_hover_text(tr!("Куди сканувати, налаштування", "Where to scan to, settings"));
+            more.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tr!("Меню сканера", "Scanner menu")));
             let c = look::colors(ui);
             if !compact || button.contains_pointer() || more.hovered() {
                 if more.hovered() {
@@ -1141,9 +1181,9 @@ impl App {
             }
             let menu = |ui: &mut Ui| {
                 let places = [
-                    (Place::End, "Додати в кінець документа"),
-                    (Place::AfterCurrent, "Вставити після поточної сторінки"),
-                    (Place::NewDocument, "Сканувати в новий документ"),
+                    (Place::End, tr!("Додати в кінець документа", "Add to the end of the document")),
+                    (Place::AfterCurrent, tr!("Вставити після поточної сторінки", "Insert after the current page")),
+                    (Place::NewDocument, tr!("Сканувати в новий документ", "Scan to a new document")),
                 ];
                 for (place, text) in places {
                     if ui.add_enabled(free && ready, egui::Button::new(text)).clicked() {
@@ -1152,14 +1192,14 @@ impl App {
                     }
                 }
                 ui.separator();
-                if ui.button("Налаштувати...").clicked() {
+                if ui.button(tr!("Налаштувати...", "Set up...")).clicked() {
                     self.open_scanners(ui.ctx(), i);
                     ui.close();
                 }
             };
             egui::Popup::menu(&more).show(menu);
         }
-        if profiles.is_empty() && look::rail(ui, icons::SCAN, "Сканувати", compact, false).clicked() {
+        if profiles.is_empty() && look::rail(ui, icons::SCAN, tr!("Сканувати", "Scan"), compact, false).clicked() {
             self.open_scanners(ui.ctx(), 0);
         }
     }
@@ -1169,7 +1209,7 @@ impl App {
         let Some(tab) = self.tabs.get(index).filter(|t| !t.saving && t.view().is_some()) else { return false };
         let target = if choose || tab.converted {
             let name = tab.save_name();
-            pick_target(frame, "Зберегти як", &tab.path, &name)
+            pick_target(frame, tr!("Зберегти як", "Save as"), &tab.path, &name)
         } else if tab.is_dirty() {
             Some(tab.path.clone())
         } else {
@@ -1189,7 +1229,7 @@ impl App {
         let Some(pages) = tab.view().map(|v| v.model().pages().clone()) else { return };
         tab.saving = true;
         // Файли, які ще готуються, вже не потраплять у цей документ під старими номерами.
-        self.start_working(ctx, "Збереження...");
+        self.start_working(ctx, tr!("Збереження...", "Saving..."));
         self.docs.save(id, pages, target, false, None);
     }
 
@@ -1265,7 +1305,7 @@ impl App {
     fn change_stamp_settings(&mut self, change: impl Fn(&mut StampSettings)) {
         change(&mut self.settings.stamps);
         if let Err(e) = Settings::update(|s| change(&mut s.stamps)) {
-            self.notice = Some(format!("Не вдалося зберегти налаштування: {e}"));
+            self.notice = Some(trf!("Не вдалося зберегти налаштування: {e}", "Could not save the settings: {e}"));
         }
     }
 
@@ -1296,7 +1336,7 @@ impl App {
                 (s.incoming_shift, s.incoming_email_shift) = (new.incoming_shift, new.incoming_email_shift);
             }),
             stamp_ui::Answer::PickTemplate(slot) => {
-                let title = format!("Шаблон штампа «{}»", slot.name());
+                let title = trf!("Шаблон штампа «{}»", "Template of the “{}” stamp", slot.name());
                 let picked = rfd::FileDialog::new().set_parent(frame).set_title(title).add_filter("PDF", &["pdf"]).pick_file();
                 if let Some(file) = picked {
                     self.stamps.forget(slot, None);
@@ -1310,7 +1350,7 @@ impl App {
     fn change_kep_settings(&mut self, change: impl Fn(&mut KepSettings)) {
         change(&mut self.settings.kep);
         if let Err(e) = Settings::update(|s| change(&mut s.kep)) {
-            self.notice = Some(format!("Не вдалося зберегти налаштування: {e}"));
+            self.notice = Some(trf!("Не вдалося зберегти налаштування: {e}", "Could not save the settings: {e}"));
         }
     }
 
@@ -1341,7 +1381,7 @@ impl App {
         if auto_save {
             match auto_pair::report_names(&path).into_iter().find(|p| !p.exists()) {
                 Some(target) => self.start_save(ctx, id, target),
-                None => self.show_message(ctx, "PDF із протоколом поруч уже є, тому новий не записано.", 5.0),
+                None => self.show_message(ctx, tr!("PDF із протоколом поруч уже є, тому новий не записано.", "A PDF with the report already exists next to the file, so no new one was written."), 5.0),
             }
         }
     }
@@ -1361,20 +1401,20 @@ impl App {
         let Some((findings, malware)) = &tab.threat else { return };
         let c = look::colors(ui);
         let tint = if *malware || findings.is_dangerous() { c.bad } else { c.warn };
-        let answer = if *malware { "АНТИВІРУС УПІЗНАВ ВІРУС. " } else { "" };
+        let answer = if *malware { tr!("АНТИВІРУС УПІЗНАВ ВІРУС. ", "YOUR ANTIVIRUS RECOGNIZED A VIRUS. ") } else { "" };
         let text = format!("{answer}{}", findings.text());
         let (mut hide, mut copy) = (false, false);
         look::banner(ui, "threat", tint, icons::WARN, &text, |ui| {
-            hide = ui.button("Сховати").clicked();
-            let hint = "Новий PDF без скриптів, команд і вкладених файлів. Сторінки лишаються, вбудований підпис - ні.";
-            copy = ui.button("Зберегти безпечну копію").on_hover_text(hint).clicked();
+            hide = ui.button(tr!("Сховати", "Hide")).clicked();
+            let hint = tr!("Новий PDF без скриптів, команд і вкладених файлів. Сторінки лишаються, вбудований підпис - ні.", "A new PDF without scripts, commands and attached files. The pages stay, an embedded signature does not.");
+            copy = ui.button(tr!("Зберегти безпечну копію", "Save a safe copy")).on_hover_text(hint).clicked();
         });
         if hide {
             tab.threat = None;
         }
         if copy && let Some(pages) = tab.view().map(|v| v.model().pages().clone()) {
-            let (id, name) = (tab.id.clone(), format!("{} (безпечна копія).pdf", stem(&tab.path)));
-            if let Some(target) = pick_target(frame, "Зберегти безпечну копію", &tab.path, &name) {
+            let (id, name) = (tab.id.clone(), trf!("{} (безпечна копія).pdf", "{} (safe copy).pdf", stem(&tab.path)));
+            if let Some(target) = pick_target(frame, tr!("Зберегти безпечну копію", "Save a safe copy"), &tab.path, &name) {
                 self.docs.save_clean(&id, pages, target);
             }
         }
@@ -1397,7 +1437,7 @@ impl App {
         let report = tab.report_page();
         let mut go = false;
         look::banner(ui, "kep", tint, icon, text, |ui| {
-            go = report.is_some() && ui.button("Протокол").on_hover_text("Перейти до сторінки протоколу").clicked();
+            go = report.is_some() && ui.button(tr!("Протокол", "Report")).on_hover_text(tr!("Перейти до сторінки протоколу", "Go to the report page")).clicked();
         });
         if let (true, Some(page), Some(view)) = (go, report, self.view_mut()) {
             view.go_to(page);
@@ -1406,7 +1446,7 @@ impl App {
 
     /// Вибір документа, якого стосується окремий підпис.
     fn pick_original(&mut self, frame: &eframe::Frame, id: &DocId, sign: &Path) {
-        let dialog = rfd::FileDialog::new().set_parent(frame).set_title("Оберіть файл-оригінал для цього підпису .p7s");
+        let dialog = rfd::FileDialog::new().set_parent(frame).set_title(tr!("Оберіть файл-оригінал для цього підпису .p7s", "Choose the original file for this .p7s signature"));
         let picked = sign.parent().map_or(dialog.clone(), |dir| dialog.set_directory(dir)).pick_file();
         if let Some(original) = picked {
             self.docs.unpack(id.clone(), Some(original));
@@ -1535,9 +1575,9 @@ impl App {
     fn pick_key(&mut self, frame: &eframe::Frame) {
         let mut dialog = rfd::FileDialog::new()
             .set_parent(frame)
-            .set_title("Файл особистого ключа")
-            .add_filter("Ключі", &["dat", "zs2", "jks", "pfx", "p12", "pk8"])
-            .add_filter("Усі файли", &["*"]);
+            .set_title(tr!("Файл особистого ключа", "Private key file"))
+            .add_filter(tr!("Ключі", "Keys"), &["dat", "zs2", "jks", "pfx", "p12", "pk8"])
+            .add_filter(tr!("Усі файли", "All files"), &["*"]);
         if let Some(dir) = Path::new(&self.settings.kep.key_path).parent().filter(|d| d.is_dir()) {
             dialog = dialog.set_directory(dir);
         }
@@ -1578,7 +1618,7 @@ impl App {
             Ok(path) => {
                 self.close_signer();
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
-                self.show_message(ctx, &format!("Підписано. Поруч із документом створено:\n{name}"), 8.0);
+                self.show_message(ctx, &trf!("Підписано. Поруч із документом створено:\n{name}", "Signed. Created next to the document:\n{name}"), 8.0);
             }
             Err(e) if self.signer.doc().is_some() => self.signer.failed(e),
             Err(e) => self.show_message(ctx, &e.text, 12.0),
@@ -1587,7 +1627,7 @@ impl App {
 
     fn delete_template(&mut self, slot: Slot) {
         let error = std::fs::remove_file(slot.path()).err().filter(|e| e.kind() != std::io::ErrorKind::NotFound);
-        self.stamps.forget(slot, error.map(|e| format!("Не вдалося видалити шаблон: {e}")));
+        self.stamps.forget(slot, error.map(|e| trf!("Не вдалося видалити шаблон: {e}", "Could not delete the template: {e}")));
         self.change_stamp_settings(|s| {
             s.names.remove(&slot);
         });
@@ -1598,19 +1638,19 @@ impl App {
     fn apply_stamps(&mut self, ctx: &egui::Context, frame: &eframe::Frame, stamping: Stamping, copy: bool) {
         let Some(tab) = self.tabs.get(self.active).filter(|t| !t.saving && t.view().is_some()) else { return };
         let target = if copy || tab.converted {
-            let name = if copy && !tab.converted { format!("{} (зі штампом).pdf", stem(&tab.path)) } else { tab.save_name() };
-            pick_target(frame, "Зберегти зі штампами", &tab.path, &name)
+            let name = if copy && !tab.converted { trf!("{} (зі штампом).pdf", "{} (stamped).pdf", stem(&tab.path)) } else { tab.save_name() };
+            pick_target(frame, tr!("Зберегти зі штампами", "Save with stamps"), &tab.path, &name)
         } else {
             Some(tab.path.clone())
         };
         let Some(target) = target else { return };
         let mut warnings = Vec::new();
         if tab.stamps.is_stamped() {
-            warnings.push("Документ уже містить вхідний штамп. Буде додано ще один.");
+            warnings.push(tr!("Документ уже містить вхідний штамп. Буде додано ще один.", "The document already has an incoming stamp. One more will be added."));
         }
         if tab.signed && tab.is_dirty() {
             // Самі штампи лише дописуються в кінець файлу, а правки сторінок переписують його.
-            warnings.push("У файлі є цифровий підпис. Через змінені сторінки він стане недійсним.");
+            warnings.push(tr!("У файлі є цифровий підпис. Через змінені сторінки він стане недійсним.", "The file has a digital signature. Changing the pages will make it invalid."));
         }
         let id = tab.id.clone();
         if warnings.is_empty() {
@@ -1627,13 +1667,13 @@ impl App {
         // Документ без власного файлу далі живе в щойно збереженому.
         let copy = copy && !tab.converted;
         tab.saving = true;
-        self.start_working(ctx, "Накладання штампів...");
+        self.start_working(ctx, tr!("Накладання штампів...", "Applying stamps..."));
         self.docs.save(id, pages, target, copy, Some(stamping));
     }
 
     fn finish_save(&mut self, ctx: &egui::Context, id: &DocId, path: PathBuf, info: Option<DocInfo>, stamped: bool) {
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        let done = if stamped { "Штампи накладено" } else { "Збережено" };
+        let done = if stamped { tr!("Штампи накладено", "Stamps applied") } else { tr!("Збережено", "Saved") };
         self.show_message(ctx, &format!("{done}: {name}"), 3.0);
         if stamped {
             self.stamps.open = false;
@@ -1672,7 +1712,7 @@ impl App {
 
     /// Чи закриває документ вікно, якому належать клавіші.
     fn has_dialog(&self) -> bool {
-        self.prompt.is_some() || self.shrink.is_some() || self.print.is_some() || self.stamps.manager || self.scanners.open
+        self.prompt.is_some() || self.shrink.is_some() || self.print.is_some() || self.stamps.manager || self.scanners.open || self.show_changes
     }
 
     fn open_shrink(&mut self) {
@@ -1695,9 +1735,9 @@ impl App {
         let mut target = PathBuf::new();
         if goal != Goal::Forecast {
             // Частини дістануть номери самі, тому їхня спільна назва - без «(стиснутий)».
-            let suffix = if matches!(goal, Goal::Parts(_)) { "" } else { " (стиснутий)" };
+            let suffix = if matches!(goal, Goal::Parts(_)) { "" } else { tr!(" (стиснутий)", " (compressed)") };
             let name = format!("{}{suffix}.pdf", stem(&tab.path));
-            match pick_target(frame, "Зберегти зі зменшеним розміром", &tab.path, &name) {
+            match pick_target(frame, tr!("Зберегти зі зменшеним розміром", "Save with a smaller size"), &tab.path, &name) {
                 Some(path) => target = path,
                 None => return,
             }
@@ -1725,12 +1765,12 @@ impl App {
                 let name = |p: &Path| p.file_name().unwrap_or_default().to_string_lossy().into_owned();
                 let mut text: Vec<String> =
                     files.iter().take(6).map(|(path, size)| format!("{} - {}", name(path), size_text(*size))).collect();
-                text.insert(0, if files.len() > 1 { format!("Збережено частин: {}", files.len()) } else { "Збережено:".into() });
+                text.insert(0, if files.len() > 1 { trf!("Збережено частин: {}", "Parts saved: {}", files.len()) } else { tr!("Збережено:", "Saved:").into() });
                 if files.len() > 6 {
                     text.push("...".into());
                 }
                 if oversized > 0 {
-                    text.push(format!("Сторінок, які самі більші за ліміт: {oversized}"));
+                    text.push(trf!("Сторінок, які самі більші за ліміт: {oversized}", "Pages that exceed the limit on their own: {oversized}"));
                 }
                 self.show_message(ctx, &text.join("\n"), 8.0);
             }
@@ -1779,8 +1819,8 @@ impl App {
         match prompt {
             Prompt::Unsaved(id) => {
                 let Some(i) = self.tabs.iter().position(|t| t.id == id) else { return };
-                let text = format!("Зберегти зміни у «{}»?", self.tabs[i].title());
-                match ask(ctx, "Документ змінено", &text, &["Зберегти", "Не зберігати", "Скасувати"]) {
+                let text = trf!("Зберегти зміни у «{}»?", "Save changes to “{}”?", self.tabs[i].title());
+                match ask(ctx, tr!("Документ змінено", "The document was changed"), &text, &[tr!("Зберегти", "Save"), tr!("Не зберігати", "Don't save"), tr!("Скасувати", "Cancel")]) {
                     Some(0) => {
                         self.tabs[i].close_after_save = !self.closing_window;
                         if !self.save(ctx, frame, i, false) {
@@ -1801,10 +1841,10 @@ impl App {
             Prompt::Drop(files) => {
                 let names: Vec<_> =
                     files.iter().take(5).map(|f| f.file_name().unwrap_or_default().to_string_lossy()).collect();
-                let more = if files.len() > 5 { format!("\n... і ще {}", files.len() - 5) } else { String::new() };
+                let more = if files.len() > 5 { trf!("\n... і ще {}", "\n... and {} more", files.len() - 5) } else { String::new() };
                 let text = names.join("\n") + &more;
-                let buttons = ["Додати в кінець поточного PDF", "Відкрити як новий документ", "Скасувати"];
-                match ask(ctx, "Що зробити з файлами?", &text, &buttons) {
+                let buttons = [tr!("Додати в кінець поточного PDF", "Add to the end of the current PDF"), tr!("Відкрити як новий документ", "Open as a new document"), tr!("Скасувати", "Cancel")];
+                match ask(ctx, tr!("Що зробити з файлами?", "What should be done with the files?"), &text, &buttons) {
                     Some(0) => self.add_files(ctx, usize::MAX, files),
                     Some(1) => self.open_paths(files),
                     Some(_) => {}
@@ -1812,8 +1852,8 @@ impl App {
                 }
             }
             Prompt::Signed(id, target) => {
-                let text = "У файлі є цифровий підпис. Після збереження змін він стане недійсним.";
-                match ask(ctx, "Підпис буде втрачено", text, &["Усе одно зберегти", "Скасувати"]) {
+                let text = tr!("У файлі є цифровий підпис. Після збереження змін він стане недійсним.", "The file has a digital signature. It will become invalid once the changes are saved.");
+                match ask(ctx, tr!("Підпис буде втрачено", "The signature will be lost"), text, &[tr!("Усе одно зберегти", "Save anyway"), tr!("Скасувати", "Cancel")]) {
                     Some(0) => self.start_save(ctx, &id, target),
                     Some(_) => {
                         self.closing_window = false;
@@ -1825,7 +1865,7 @@ impl App {
                 }
             }
             Prompt::Stamp { id, target, stamping, copy, text } => {
-                match ask(ctx, "Накласти штампи?", &text, &["Накласти", "Скасувати"]) {
+                match ask(ctx, tr!("Накласти штампи?", "Apply stamps?"), &text, &[tr!("Накласти", "Apply"), tr!("Скасувати", "Cancel")]) {
                     Some(0) => self.start_stamping(ctx, &id, target, stamping, copy),
                     Some(_) => {}
                     None => self.prompt = Some(Prompt::Stamp { id, target, stamping, copy, text }),
@@ -1854,8 +1894,14 @@ impl App {
                     self.prompt = Some(Prompt::Unsaved(self.tabs[i].id.clone()));
                 }
                 None => {
-                    // Намір перезапуститися має дожити до on_exit.
-                    self.closing_window = self.restart;
+                    self.closing_window = false;
+                    if std::mem::take(&mut self.restart) {
+                        if let Err(e) = self.updater.restart(&self.session()) {
+                            self.notice = Some(e);
+                            return;
+                        }
+                        self.restarted = true;
+                    }
                     ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
             }
@@ -2063,17 +2109,17 @@ impl App {
         ui.spacing_mut().item_spacing.y = 4.0;
         ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
             ui.add_space(6.0);
-            let settings = look::rail(ui, icons::SETTINGS, "Налаштування", compact, self.show_settings);
+            let settings = look::rail(ui, icons::SETTINGS, tr!("Налаштування", "Settings"), compact, self.show_settings);
             self.settings_button = settings.rect;
             if settings.clicked() {
                 self.toggle_settings(ui.ctx());
             }
             let (icon, hint, theme) = if ui.visuals().dark_mode {
-                (icons::SUN, "Світле оформлення", Theme::Light)
+                (icons::SUN, tr!("Світле оформлення", "Light appearance"), Theme::Light)
             } else {
-                (icons::MOON, "Темне оформлення", Theme::Dark)
+                (icons::MOON, tr!("Темне оформлення", "Dark appearance"), Theme::Dark)
             };
-            let label = if compact { hint } else { "Тема" };
+            let label = if compact { hint } else { tr!("Тема", "Theme") };
             if look::rail(ui, icon, label, compact, false).on_hover_text(hint).clicked() {
                 self.change_theme(ui.ctx(), theme);
             }
@@ -2090,52 +2136,52 @@ impl App {
         if let UpdateState::Ready(ready) = self.updater.state() {
             let at = egui::Align2::CENTER_TOP.align_size_within_rect(look::rail_size(compact), ui.available_rect_before_wrap());
             ui.painter().rect_filled(at, 10, look::colors(ui).good.back);
-            let notes = if ready.notes.is_empty() { "Документи відкриються на тих самих сторінках." } else { &ready.notes };
-            let hint = format!("Готова версія {}. Натисніть, щоб перезапустити.\n{notes}", ready.version);
-            if look::rail(ui, icons::RIGHT_TURN, "Оновити", compact, false).on_hover_text(hint).clicked() {
+            let notes = if ready.notes.is_empty() { tr!("Документи відкриються на тих самих сторінках.", "Your documents will reopen on the same pages.") } else { &ready.notes };
+            let hint = trf!("Готова версія {}. Натисніть, щоб перезапустити.\n{notes}", "Version {} is ready. Click to restart.\n{notes}", ready.version);
+            if look::rail(ui, icons::RIGHT_TURN, tr!("Оновити", "Update"), compact, false).on_hover_text(hint).clicked() {
                 self.restart_updated();
             }
         }
         let home = self.tabs.get(self.active).is_none();
-        if look::rail(ui, icons::HOME, "Початок", compact, home).clicked() {
+        if look::rail(ui, icons::HOME, tr!("Початок", "Home"), compact, home).clicked() {
             self.select(HOME);
         }
-        if look::rail(ui, icons::OPEN, "Відкрити", compact, false).on_hover_text("Ctrl+O").clicked() {
+        if look::rail(ui, icons::OPEN, tr!("Відкрити", "Open"), compact, false).on_hover_text("Ctrl+O").clicked() {
             self.open_dialog(frame);
         }
         self.scan_buttons(ui, compact);
         let tab = self.tabs.get(self.active).filter(|t| t.view().is_some());
         let (open, saving) = (tab.is_some(), tab.is_some_and(|t| t.saving));
         ui.add_enabled_ui(open, |ui| {
-            let button = look::rail(ui, icons::PAGES, "Сторінки", compact, open && self.settings.thumbnails);
-            if button.on_hover_text("Панель мініатюр (F4)").clicked() {
+            let button = look::rail(ui, icons::PAGES, tr!("Сторінки", "Pages"), compact, open && self.settings.thumbnails);
+            if button.on_hover_text(tr!("Панель мініатюр (F4)", "Thumbnail panel (F4)")).clicked() {
                 self.toggle_thumbnails();
             }
         });
         ui.add_enabled_ui(open && !saving, |ui| {
-            let button = look::rail(ui, icons::STAMP, "Штампи", compact, open && self.stamps.open);
-            if button.on_hover_text("Вхідний номер і штампи (F2)").clicked() {
+            let button = look::rail(ui, icons::STAMP, tr!("Штампи", "Stamps"), compact, open && self.stamps.open);
+            if button.on_hover_text(tr!("Вхідний номер і штампи (F2)", "Incoming number and stamps (F2)")).clicked() {
                 if self.stamps.open { self.stamps.open = false } else { self.open_stamps() }
             }
             let signing = self.signer.doc().is_some();
-            if look::rail(ui, icons::SIGN, "Підписати", compact, signing).on_hover_text("Підписати документ власним КЕП").clicked() {
+            if look::rail(ui, icons::SIGN, tr!("Підписати", "Sign"), compact, signing).on_hover_text(tr!("Підписати документ власним КЕП", "Sign the document with your electronic signature")).clicked() {
                 if signing { self.close_signer() } else { self.open_signer() }
             }
         });
         ui.add_enabled_ui(open, |ui| {
-            let hint = "Розпізнати й скопіювати обведений фрагмент.\n\
+            let hint = tr!("Розпізнати й скопіювати обведений фрагмент.\n\
                         Без кнопки: права кнопка миші або Shift + ліва.\n\
-                        З Alt - через Gemini, для рукописного тексту.";
-            if look::rail(ui, icons::TEXT, "Ласо", compact, open && self.lasso_tool).on_hover_text(hint).clicked() {
+                        З Alt - через Gemini, для рукописного тексту.", "Recognize and copy the outlined fragment.\nWithout this button: right mouse button, or Shift + left.\nWith Alt: through Gemini, for handwriting.");
+            if look::rail(ui, icons::TEXT, tr!("Ласо", "Lasso"), compact, open && self.lasso_tool).on_hover_text(hint).clicked() {
                 self.lasso_tool = !self.lasso_tool;
             }
         });
         ui.add_enabled_ui(open && !saving, |ui| {
-            let hint = "Зберегти копію зі зменшеним розміром, наприклад для пошти";
-            if look::rail(ui, icons::SHRINK, "Стиснути", compact, false).on_hover_text(hint).clicked() {
+            let hint = tr!("Зберегти копію зі зменшеним розміром, наприклад для пошти", "Save a smaller copy, for example to send by email");
+            if look::rail(ui, icons::SHRINK, tr!("Стиснути", "Compress"), compact, false).on_hover_text(hint).clicked() {
                 self.open_shrink();
             }
-            if look::rail(ui, icons::PRINT, "Друк", compact, false).on_hover_text("Ctrl+P").clicked() {
+            if look::rail(ui, icons::PRINT, tr!("Друк", "Print"), compact, false).on_hover_text("Ctrl+P").clicked() {
                 self.open_print(ui.ctx());
             }
         });
@@ -2168,9 +2214,9 @@ impl App {
         ui.spacing_mut().item_spacing.x = 4.0;
         ui.horizontal(|ui| {
             let text = |t| wide.then_some(t);
-            let save = ui.add_enabled_ui(changed && !saving, |ui| look::tool(ui, icons::SAVE, text("Зберегти"), "Зберегти (Ctrl+S)"));
-            let hint = "Зберегти як (Ctrl+Shift+S)";
-            let save_as = ui.add_enabled_ui(!saving, |ui| look::tool(ui, icons::SAVE_AS, text("Зберегти як"), hint));
+            let save = ui.add_enabled_ui(changed && !saving, |ui| look::tool(ui, icons::SAVE, text(tr!("Зберегти", "Save")), tr!("Зберегти (Ctrl+S)", "Save (Ctrl+S)")));
+            let hint = tr!("Зберегти як (Ctrl+Shift+S)", "Save as (Ctrl+Shift+S)");
+            let save_as = ui.add_enabled_ui(!saving, |ui| look::tool(ui, icons::SAVE_AS, text(tr!("Зберегти як", "Save as")), hint));
             if save.inner.clicked() || save_as.inner.clicked() {
                 save_to = Some(save_as.inner.clicked());
             }
@@ -2205,7 +2251,7 @@ impl App {
     /// Номер сторінки й масштаб.
     fn navigation(&mut self, ui: &mut Ui) {
         let searching = self.tabs.get(self.active).is_some_and(|t| t.search.open);
-        let find = look::tool(ui, icons::SEARCH, None, "Пошук у документі (Ctrl+F)");
+        let find = look::tool(ui, icons::SEARCH, None, tr!("Пошук у документі (Ctrl+F)", "Search the document (Ctrl+F)"));
         if searching {
             ui.painter().rect_stroke(find.rect.shrink(1.0), 8, egui::Stroke::new(1.5, look::colors(ui).accent_text), egui::StrokeKind::Inside);
         }
@@ -2217,7 +2263,7 @@ impl App {
         let Some(view) = self.view_mut() else { return };
         let (current, count) = (view.current_page(), view.page_count());
         ui.spacing_mut().item_spacing.x = 4.0;
-        let back = ui.add_enabled_ui(current > 0, |ui| look::tool(ui, icons::LEFT, None, "Попередня сторінка"));
+        let back = ui.add_enabled_ui(current > 0, |ui| look::tool(ui, icons::LEFT, None, tr!("Попередня сторінка", "Previous page")));
         if back.inner.clicked() {
             view.go_to(current - 1);
         }
@@ -2233,26 +2279,26 @@ impl App {
         } else {
             page_input = edit.has_focus().then_some(text);
         }
-        ui.label(format!("з {count}"));
-        let next = ui.add_enabled_ui(current + 1 < count, |ui| look::tool(ui, icons::RIGHT, None, "Наступна сторінка"));
+        ui.label(trf!("з {count}", "of {count}"));
+        let next = ui.add_enabled_ui(current + 1 < count, |ui| look::tool(ui, icons::RIGHT, None, tr!("Наступна сторінка", "Next page")));
         if next.inner.clicked() {
             view.go_to(current + 1);
         }
         ui.separator();
-        if look::tool(ui, icons::MINUS, None, "Зменшити (Ctrl+-)").clicked() {
+        if look::tool(ui, icons::MINUS, None, tr!("Зменшити (Ctrl+-)", "Zoom out (Ctrl+-)")).clicked() {
             view.zoom_by(1.0 / 1.2);
         }
         let percent = egui::Button::new(format!("{:.0}%", view.zoom_factor() * 100.0)).min_size(egui::vec2(58.0, 28.0));
-        let zoom = ui.add(percent).on_hover_text("Вибрати масштаб");
+        let zoom = ui.add(percent).on_hover_text(tr!("Вибрати масштаб", "Choose the zoom"));
         egui::Popup::menu(&zoom).show(|ui| {
-            for (zoom, text) in [(Zoom::FitWidth, "По ширині вікна"), (Zoom::FitPage, "Уся сторінка"), (Zoom::Custom(1.0), "100% (Ctrl+0)")] {
+            for (zoom, text) in [(Zoom::FitWidth, tr!("По ширині вікна", "Fit width")), (Zoom::FitPage, tr!("Уся сторінка", "Whole page")), (Zoom::Custom(1.0), "100% (Ctrl+0)")] {
                 if ui.selectable_label(view.zoom == zoom, text).clicked() {
                     view.zoom = zoom;
                     ui.close();
                 }
             }
         });
-        if look::tool(ui, icons::PLUS, None, "Збільшити (Ctrl++)").clicked() {
+        if look::tool(ui, icons::PLUS, None, tr!("Збільшити (Ctrl++)", "Zoom in (Ctrl++)")).clicked() {
             view.zoom_by(1.2);
         }
         self.page_input = page_input;
@@ -2283,7 +2329,7 @@ impl App {
                     ui.painter().galley(egui::pos2(rect.min.x + 14.0, rect.center().y - galley.size().y / 2.0), galley, color);
                     let corner = egui::Rect::from_center_size(egui::pos2(rect.max.x - 18.0, rect.center().y), egui::vec2(22.0, 22.0));
                     let cross = ui.scope_builder(egui::UiBuilder::new().max_rect(corner).id_salt(("close", i)), |ui| {
-                        look::close(ui, color, "Закрити (Ctrl+W)")
+                        look::close(ui, color, tr!("Закрити (Ctrl+W)", "Close (Ctrl+W)"))
                     });
                     if cross.inner.clicked() || label.middle_clicked() {
                         close = Some(i);
@@ -2292,7 +2338,7 @@ impl App {
                     }
                 }
                 ui.add_space(4.0);
-                open = look::tool(ui, icons::PLUS, None, "Відкрити ще документ (Ctrl+O)").clicked();
+                open = look::tool(ui, icons::PLUS, None, tr!("Відкрити ще документ (Ctrl+O)", "Open another document (Ctrl+O)")).clicked();
             });
         });
         if let Some(i) = select {
@@ -2318,7 +2364,7 @@ impl App {
                     ui.label(RichText::new(text).color(weak).size(12.5));
                 }
                 if tab.is_dirty() {
-                    ui.label(RichText::new("Змінено, не збережено").color(weak).size(12.5));
+                    ui.label(RichText::new(tr!("Змінено, не збережено", "Changed, not saved")).color(weak).size(12.5));
                 }
             }
             if let Some(notice) = &self.notice {
@@ -2337,12 +2383,14 @@ impl App {
             start::Answer::Scan if self.settings.scan.profiles.is_empty() => self.open_scanners(ui.ctx(), 0),
             start::Answer::Scan => self.scan_with(ui.ctx(), 0),
             start::Answer::Check => {
-                let dialog = rfd::FileDialog::new().set_parent(frame).set_title("Перевірити підпис");
-                let files = dialog.add_filter("Файли з КЕП", &["p7s", "asice", "asics"]).add_filter("Усі файли", &["*"]).pick_files();
+                let dialog = rfd::FileDialog::new().set_parent(frame).set_title(tr!("Перевірити підпис", "Verify a signature"));
+                let files = dialog.add_filter(tr!("Файли з КЕП", "Signed files"), &["p7s", "asice", "asics"]).add_filter(tr!("Усі файли", "All files"), &["*"]).pick_files();
                 self.open_paths(files.unwrap_or_default());
             }
+            start::Answer::Changes => self.show_changes = true,
+            start::Answer::Speak(language) => self.change_language(language),
             start::Answer::Print => {
-                let Some(path) = documents_dialog(frame, "Що надрукувати").pick_file() else { return };
+                let Some(path) = documents_dialog(frame, tr!("Що надрукувати", "What to print")).pick_file() else { return };
                 let id = self.docs.open(&path);
                 self.print_when_open = Some(id.clone());
                 // Документ міг бути вже відкритим: тоді повідомлення про відкриття не буде.
@@ -2354,7 +2402,7 @@ impl App {
             start::Answer::Recent(path) if path.is_file() => self.open_paths([path]),
             start::Answer::Recent(path) => {
                 self.recent.remove(&path);
-                self.show_message(ui.ctx(), "Цього файлу вже немає на місці, тому його прибрано зі списку.", 5.0);
+                self.show_message(ui.ctx(), tr!("Цього файлу вже немає на місці, тому його прибрано зі списку.", "This file is no longer there, so it was removed from the list."), 5.0);
             }
         }
     }
@@ -2370,7 +2418,18 @@ impl App {
             self.settings.theme = theme;
             ctx.set_theme(theme);
             if let Err(e) = Settings::update(|s| s.theme = theme) {
-                self.notice = Some(format!("Не вдалося зберегти налаштування: {e}"));
+                self.notice = Some(trf!("Не вдалося зберегти налаштування: {e}", "Could not save the settings: {e}"));
+            }
+        }
+    }
+
+    fn change_language(&mut self, language: Language) {
+        if language != self.settings.language {
+            self.settings.language = language;
+            lang::set(language);
+            self.docs.speak(language);
+            if let Err(e) = Settings::update(|s| s.language = language) {
+                self.notice = Some(trf!("Не вдалося зберегти налаштування: {e}", "Could not save the settings: {e}"));
             }
         }
     }
@@ -2379,133 +2438,156 @@ impl App {
         let mut open = self.show_settings;
         let mut mode = self.settings.window_mode;
         let mut drop_mode = self.settings.drop_mode;
+        let mut open_zoom = self.settings.open_zoom;
         let (mut save_key, mut delete_key) = (false, false);
         let (mut intercept, mut a6_printer) = (self.settings.auto_intercept_a6, self.settings.a6_printer.clone());
         let (mut auto_save, mut update) = (self.settings.kep.auto_save_mode, false);
-        let (mut auto_update, mut check, mut restart) = (self.settings.auto_update, false, false);
+        let (mut auto_update, mut check, mut restart, mut changes) = (self.settings.auto_update, false, false, false);
         let mut remember = self.settings.remember_recent;
         let (mut remember_text, mut forget_text) = (self.settings.remember_text, false);
         let (mut register, mut unregister, mut defaults) = (false, false, false);
         let release = self.updater.state();
         let height = (ctx.content_rect().height() - 110.0).min(620.0);
         let width = (ctx.content_rect().width() - 60.0).min(480.0);
-        let (mut theme, mut orders) = (self.settings.theme, [None, None, None]);
+        let (mut theme, mut language, mut orders) = (self.settings.theme, self.settings.language, [None, None, None]);
         // Список принтерів відкривається поза вікном: клацання в ньому не закриває налаштування.
         let popup = egui::Popup::is_any_open(ctx);
-        let window = egui::Window::new("Налаштування").open(&mut open).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| egui::ScrollArea::vertical().max_height(height).min_scrolled_height(height).show(ui, |ui| {
+        let window = egui::Window::new(tr!("Налаштування", "Settings")).id(egui::Id::unique("settings")).open(&mut open).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| egui::ScrollArea::vertical().max_height(height).min_scrolled_height(height).show(ui, |ui| {
             ui.set_width(width);
-            ui.label(look::bold("Як відкривати документи", 14.0));
-            ui.radio_value(&mut mode, WindowMode::Tabs, "Вкладки в одному вікні");
-            ui.radio_value(&mut mode, WindowMode::SeparateWindows, "Окреме вікно для кожного документа");
-            ui.label(RichText::new("Діє для документів, відкритих після зміни.").weak());
+            ui.label(look::bold("Мова / Language", 14.0));
+            ui.horizontal(|ui| Language::ALL.map(|l| ui.radio_value(&mut language, l, l.name())));
             ui.separator();
-            ui.label(look::bold("Оформлення", 14.0));
+            ui.label(look::bold(tr!("Як відкривати документи", "How to open documents"), 14.0));
+            ui.radio_value(&mut mode, WindowMode::Tabs, tr!("Вкладки в одному вікні", "Tabs in one window"));
+            ui.radio_value(&mut mode, WindowMode::SeparateWindows, tr!("Окреме вікно для кожного документа", "A separate window for each document"));
+            ui.label(RichText::new(tr!("Діє для документів, відкритих після зміни.", "Applies to documents opened after the change.")).weak());
+            let zooms = [
+                (OpenZoom::Last, tr!("Який був востаннє", "The last one used")),
+                (OpenZoom::Auto, tr!("По ширині, до 140%", "Fit width, up to 140%")),
+                (OpenZoom::FitWidth, tr!("По ширині вікна", "Fit width")),
+                (OpenZoom::FitPage, tr!("Уся сторінка", "Whole page")),
+                (OpenZoom::Actual, "100%"),
+            ];
             ui.horizontal(|ui| {
-                ui.radio_value(&mut theme, Theme::System, "Як у Windows");
-                ui.radio_value(&mut theme, Theme::Light, "Світле");
-                ui.radio_value(&mut theme, Theme::Dark, "Темне");
+                ui.label(tr!("Масштаб:", "Zoom:")).on_hover_text(tr!("Вікно й масштаб залежать лише від вас: побажань, записаних у PDF, програма не виконує.", "The window and the zoom depend only on you: the program ignores the wishes written in a PDF."));
+                let chosen = zooms.iter().find(|(z, _)| *z == open_zoom).map_or("", |(_, t)| *t);
+                egui::ComboBox::from_id_salt("open-zoom").selected_text(chosen).show_ui(ui, |ui| {
+                    for (zoom, text) in zooms {
+                        ui.selectable_value(&mut open_zoom, zoom, text);
+                    }
+                });
             });
-            ui.checkbox(&mut remember, "Показувати останні документи на початковому екрані");
             ui.separator();
-            ui.label(look::bold("Додаткові модулі", 14.0));
+            ui.label(look::bold(tr!("Оформлення", "Appearance"), 14.0));
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut theme, Theme::System, tr!("Як у Windows", "Same as Windows"));
+                ui.radio_value(&mut theme, Theme::Light, tr!("Світле", "Light"));
+                ui.radio_value(&mut theme, Theme::Dark, tr!("Темне", "Dark"));
+            });
+            ui.checkbox(&mut remember, tr!("Показувати останні документи на початковому екрані", "Show recent documents on the start screen"));
+            ui.separator();
+            ui.label(look::bold(tr!("Додаткові модулі", "Additional modules"), 14.0));
             orders = Module::ALL.map(|m| self.modules.show(ui, m));
             ui.separator();
-            ui.label(look::bold("Пошук у сканах", 14.0));
-            ui.checkbox(&mut remember_text, "Пам'ятати розпізнаний текст, щоб наступного разу шукати миттєво");
-            let hint = "Текст лежить лише на цьому комп'ютері й зашифрований для вашого облікового запису Windows. \
-                        Чим ви не користувалися пів року, те видаляється саме.";
+            ui.label(look::bold(tr!("Пошук у сканах", "Search in scans"), 14.0));
+            ui.checkbox(&mut remember_text, tr!("Пам'ятати розпізнаний текст, щоб наступного разу шукати миттєво", "Remember recognized text so that the next search is instant"));
+            let hint = tr!("Текст лежить лише на цьому комп'ютері й зашифрований для вашого облікового запису Windows. \
+                        Чим ви не користувалися пів року, те видаляється саме.", "The text stays on this computer only and is encrypted for your Windows account. Anything you have not used for six months is deleted automatically.");
             ui.label(RichText::new(hint).weak());
             if self.stored_text > 0 {
-                forget_text = ui.button(format!("Видалити збережений текст ({})", size_text(self.stored_text))).clicked();
+                forget_text = ui.button(trf!("Видалити збережений текст ({})", "Delete the saved text ({})", size_text(self.stored_text))).clicked();
             }
             ui.separator();
-            ui.label(look::bold("Файли, перетягнуті на відкритий документ", 14.0));
-            ui.radio_value(&mut drop_mode, DropMode::Ask, "Питати щоразу");
-            ui.radio_value(&mut drop_mode, DropMode::Append, "Додавати в кінець документа");
-            ui.radio_value(&mut drop_mode, DropMode::Open, "Відкривати як нові документи");
+            ui.label(look::bold(tr!("Файли, перетягнуті на відкритий документ", "Files dropped on an open document"), 14.0));
+            ui.radio_value(&mut drop_mode, DropMode::Ask, tr!("Питати щоразу", "Ask every time"));
+            ui.radio_value(&mut drop_mode, DropMode::Append, tr!("Додавати в кінець документа", "Add to the end of the document"));
+            ui.radio_value(&mut drop_mode, DropMode::Open, tr!("Відкривати як нові документи", "Open as new documents"));
             ui.separator();
-            ui.label(look::bold("Конверти А6", 14.0));
-            ui.checkbox(&mut intercept, "Одразу пропонувати друк, якщо відкрито документ А6");
+            ui.label(look::bold(tr!("Конверти А6", "A6 envelopes"), 14.0));
+            ui.checkbox(&mut intercept, tr!("Одразу пропонувати друк, якщо відкрито документ А6", "Offer to print right away when an A6 document is opened"));
             ui.horizontal(|ui| {
-                ui.label("Принтер:");
+                ui.label(tr!("Принтер:", "Printer:"));
                 print_ui::printer_box(ui, "a6-printer", &self.printers, &mut a6_printer, 260.0);
             });
             ui.separator();
-            ui.label(look::bold("Електронний підпис (КЕП)", 14.0));
-            ui.label("Документ із підписаного файлу:");
-            ui.radio_value(&mut auto_save, KepAutoSave::MemoryOnly, "Не записувати на диск, доки не збережу");
-            ui.radio_value(&mut auto_save, KepAutoSave::AutoSaveAlongside, "Одразу зберігати поруч PDF із протоколом");
+            ui.label(look::bold(tr!("Електронний підпис (КЕП)", "Electronic signature"), 14.0));
+            ui.label(tr!("Документ із підписаного файлу:", "The document from a signed file:"));
+            ui.radio_value(&mut auto_save, KepAutoSave::MemoryOnly, tr!("Не записувати на диск, доки не збережу", "Do not write to disk until I save it"));
+            ui.radio_value(&mut auto_save, KepAutoSave::AutoSaveAlongside, tr!("Одразу зберігати поруч PDF із протоколом", "Save a PDF with the report next to it right away"));
             ui.horizontal(|ui| {
-                let button = egui::Button::new("Оновити сертифікати надавачів");
-                let hint = "Завантажити свіжі списки з iit.com.ua. Потрібно, якщо підпис нового надавача не перевіряється.";
+                let button = egui::Button::new(tr!("Оновити сертифікати надавачів", "Update provider certificates"));
+                let hint = tr!("Завантажити свіжі списки з iit.com.ua. Потрібно, якщо підпис нового надавача не перевіряється.", "Download fresh lists from iit.com.ua. Needed when a signature from a new provider cannot be verified.");
                 update = ui.add_enabled(!self.updating_authorities, button).on_hover_text(hint).clicked();
                 if self.updating_authorities {
                     ui.spinner();
                 }
             });
             ui.separator();
-            ui.label(look::bold("ШІ-OCR рукописного тексту (Gemini)", 14.0));
-            ui.label(if self.has_gemini_key { "Ключ API збережено." } else { "Ключ API не додано." });
+            ui.label(look::bold(tr!("ШІ-OCR рукописного тексту (Gemini)", "AI recognition of handwriting (Gemini)"), 14.0));
+            ui.label(if self.has_gemini_key { tr!("Ключ API збережено.", "The API key is saved.") } else { tr!("Ключ API не додано.", "No API key added.") });
             ui.horizontal(|ui| {
-                let hint = "Ключ API";
+                let hint = tr!("Ключ API", "API key");
                 ui.add(egui::TextEdit::singleline(&mut self.gemini_input).password(true).hint_text(hint).desired_width(200.0));
                 let input = !self.gemini_input.trim().is_empty();
-                save_key = ui.add_enabled(input, egui::Button::new("Зберегти")).clicked();
-                delete_key = ui.add_enabled(self.has_gemini_key, egui::Button::new("Видалити")).clicked();
+                save_key = ui.add_enabled(input, egui::Button::new(tr!("Зберегти", "Save"))).clicked();
+                delete_key = ui.add_enabled(self.has_gemini_key, egui::Button::new(tr!("Видалити", "Delete"))).clicked();
             });
-            ui.label(RichText::new("У Google надсилаються лише фрагменти, які ви розпізнаєте через ШІ.").weak());
+            ui.label(RichText::new(tr!("У Google надсилаються лише фрагменти, які ви розпізнаєте через ШІ.", "Only the fragments you recognize with AI are sent to Google.")).weak());
             ui.separator();
-            ui.label(look::bold("Захист від шкідливих файлів", 14.0));
-            ui.label("Скрипти (JavaScript) і запуск програм із PDF, макроси Word: завжди вимкнено.");
+            ui.label(look::bold(tr!("Захист від шкідливих файлів", "Protection against malicious files"), 14.0));
+            ui.label(tr!("Скрипти (JavaScript) і запуск програм із PDF, макроси Word: завжди вимкнено.", "Scripts (JavaScript) and programs started from a PDF, Word macros: always off."));
             match self.docs.isolation() {
                 Isolation::Starting => {}
                 Isolation::On => {
-                    let hint = "PDF читає окремий процес без прав: він не бачить ваших файлів, не має доступу до мережі й не може запускати програм.";
-                    ui.label("Ізоляція: увімкнено.").on_hover_text(hint);
+                    let hint = tr!("PDF читає окремий процес без прав: він не бачить ваших файлів, не має доступу до мережі й не може запускати програм.", "PDF files are read by a separate process without permissions: it cannot see your files, has no network access and cannot start programs.");
+                    ui.label(tr!("Ізоляція: увімкнено.", "Isolation: on.")).on_hover_text(hint);
                 }
                 Isolation::Off(reason) => {
-                    let text = "Ізоляція: недоступна на цьому комп'ютері. Не відкривайте файлів, яким не довіряєте.";
+                    let text = tr!("Ізоляція: недоступна на цьому комп'ютері. Не відкривайте файлів, яким не довіряєте.", "Isolation: not available on this computer. Do not open files you do not trust.");
                     ui.colored_label(ui.visuals().error_fg_color, text).on_hover_text(reason);
                 }
             }
             ui.separator();
-            ui.label(look::bold("Файли .pdf, .p7s і .asice у Windows", 14.0));
+            ui.label(look::bold(tr!("Файли .pdf, .p7s і .asice у Windows", ".pdf, .p7s and .asice files in Windows"), 14.0));
             if self.registered {
-                ui.label("Програма є у списку «Відкрити за допомогою».");
+                ui.label(tr!("Програма є у списку «Відкрити за допомогою».", "The program is in the “Open with” list."));
                 ui.horizontal(|ui| {
-                    let hint = "Відкрити параметри Windows, де програму можна вибрати типовою";
-                    defaults = ui.button("Зробити типовою...").on_hover_text(hint).clicked();
-                    unregister = ui.button("Прибрати зі списку").clicked();
+                    let hint = tr!("Відкрити параметри Windows, де програму можна вибрати типовою", "Open the Windows settings where the program can be made the default");
+                    defaults = ui.button(tr!("Зробити типовою...", "Make default...")).on_hover_text(hint).clicked();
+                    unregister = ui.button(tr!("Прибрати зі списку", "Remove from the list")).clicked();
                 });
             } else {
-                register = ui.button("Додати до «Відкрити за допомогою»").clicked();
+                register = ui.button(tr!("Додати до «Відкрити за допомогою»", "Add to “Open with”")).clicked();
             }
             ui.separator();
-            ui.label(look::bold("Оновлення програми", 14.0));
-            ui.label(format!("{} {}", branding::APP_NAME, branding::VERSION)).on_hover_text(branding::TAGLINE);
-            ui.checkbox(&mut auto_update, "Завантажувати нові версії у фоні й встановлювати під час закриття");
+            ui.label(look::bold(tr!("Оновлення програми", "Program updates"), 14.0));
+            ui.horizontal(|ui| {
+                ui.label(format!("{} {}", branding::app_name(), branding::VERSION)).on_hover_text(branding::tagline());
+                changes = ui.button(tr!("Що нового", "What's new")).clicked();
+            });
+            ui.checkbox(&mut auto_update, tr!("Завантажувати нові версії у фоні й встановлювати під час закриття", "Download new versions in the background and install them on closing"));
             ui.horizontal(|ui| {
                 let busy = matches!(release, UpdateState::Checking | UpdateState::Downloading { .. });
                 if let UpdateState::Ready(ready) = &release {
-                    restart = ui.button(format!("Перезапустити з версією {}", ready.version)).clicked();
+                    restart = ui.button(trf!("Перезапустити з версією {}", "Restart with version {}", ready.version)).clicked();
                 } else {
-                    check = ui.add_enabled(!busy, egui::Button::new("Перевірити зараз")).clicked();
+                    check = ui.add_enabled(!busy, egui::Button::new(tr!("Перевірити зараз", "Check now"))).clicked();
                 }
                 match &release {
                     UpdateState::Checking => drop(ui.spinner()),
                     UpdateState::Downloading { version, percent } => {
-                        ui.label(format!("Завантаження версії {version}: {percent}%"));
+                        ui.label(trf!("Завантаження версії {version}: {percent}%", "Downloading version {version}: {percent}%"));
                     }
-                    UpdateState::Latest => drop(ui.label("Новіших версій немає.")),
+                    UpdateState::Latest => drop(ui.label(tr!("Новіших версій немає.", "You have the latest version."))),
                     UpdateState::Idle | UpdateState::Ready(_) | UpdateState::Failed(_) => {}
                 }
             });
             if let UpdateState::Failed(e) = &release {
-                ui.colored_label(ui.visuals().warn_fg_color, format!("⚠ Не вдалося: {e}."));
+                ui.colored_label(ui.visuals().warn_fg_color, trf!("⚠ Не вдалося: {e}.", "⚠ Failed: {e}."));
             }
             ui.separator();
-            let hint = "Через цей канал інші програми просять відкрити документ і дізнаються, коли його закрито.";
-            let channel = format!("Зв'язок з іншими програмами: {} ({})", self.docs.ipc_status(), self.settings.pipe_name);
+            let hint = tr!("Через цей канал інші програми просять відкрити документ і дізнаються, коли його закрито.", "Other programs use this channel to ask for a document to be opened and to learn when it is closed.");
+            let channel = trf!("Зв'язок з іншими програмами: {} ({})", "Connection with other programs: {} ({})", self.docs.ipc_status(), self.settings.pipe_name);
             ui.label(RichText::new(channel).weak()).on_hover_text(hint);
         }));
         // Клацання повз вікно закриває його. Кнопка «Налаштування» сама перемикає стан.
@@ -2514,7 +2596,8 @@ impl App {
             !w.response.rect.contains(p) && !self.settings_button.contains(p)
         });
         let escape = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
-        self.show_settings = open && (popup || !outside && !escape);
+        self.show_settings = open && (popup || !outside && !escape) && !changes;
+        self.show_changes |= changes;
         if (intercept, &a6_printer) != (self.settings.auto_intercept_a6, &self.settings.a6_printer) {
             if a6_printer != self.settings.a6_printer {
                 self.settings.a6_tray = None;
@@ -2525,11 +2608,18 @@ impl App {
                 (s.auto_intercept_a6, s.a6_printer, s.a6_tray) = (new.auto_intercept_a6, new.a6_printer, new.a6_tray);
             });
             if let Err(e) = saved {
-                self.notice = Some(format!("Не вдалося зберегти налаштування: {e}"));
+                self.notice = Some(trf!("Не вдалося зберегти налаштування: {e}", "Could not save the settings: {e}"));
             }
         }
         orders.into_iter().flatten().for_each(|o| self.docs.install_module(o));
         self.change_theme(ctx, theme);
+        self.change_language(language);
+        if open_zoom != self.settings.open_zoom {
+            self.settings.open_zoom = open_zoom;
+            if let Err(e) = Settings::update(|s| s.open_zoom = open_zoom) {
+                self.notice = Some(trf!("Не вдалося зберегти налаштування: {e}", "Could not save the settings: {e}"));
+            }
+        }
         if auto_save != self.settings.kep.auto_save_mode {
             self.change_kep_settings(|s| s.auto_save_mode = auto_save);
         }
@@ -2539,7 +2629,7 @@ impl App {
                 self.recent.clear();
             }
             if let Err(e) = Settings::update(|s| s.remember_recent = remember) {
-                self.notice = Some(format!("Не вдалося зберегти налаштування: {e}"));
+                self.notice = Some(trf!("Не вдалося зберегти налаштування: {e}", "Could not save the settings: {e}"));
             }
         }
         if remember_text != self.settings.remember_text {
@@ -2547,25 +2637,25 @@ impl App {
             self.docs.texts.switch(remember_text);
             forget_text |= !remember_text;
             if let Err(e) = Settings::update(|s| s.remember_text = remember_text) {
-                self.notice = Some(format!("Не вдалося зберегти налаштування: {e}"));
+                self.notice = Some(trf!("Не вдалося зберегти налаштування: {e}", "Could not save the settings: {e}"));
             }
         }
         if forget_text {
             if let Err(e) = self.docs.texts.clear() {
-                self.notice = Some(format!("Не вдалося видалити збережений текст: {e}"));
+                self.notice = Some(trf!("Не вдалося видалити збережений текст: {e}", "Could not delete the saved text: {e}"));
             }
             self.stored_text = self.docs.texts.size();
         }
         if auto_update != self.settings.auto_update {
             self.settings.auto_update = auto_update;
             if let Err(e) = Settings::update(|s| s.auto_update = auto_update) {
-                self.notice = Some(format!("Не вдалося зберегти налаштування: {e}"));
+                self.notice = Some(trf!("Не вдалося зберегти налаштування: {e}", "Could not save the settings: {e}"));
             }
         }
         if register || unregister {
             let result = if register { file_types::register() } else { file_types::unregister() };
             if let Err(e) = result {
-                self.notice = Some(format!("Не вдалося змінити реєстр Windows: {e}"));
+                self.notice = Some(trf!("Не вдалося змінити реєстр Windows: {e}", "Could not change the Windows registry: {e}"));
             }
             self.registered = file_types::is_registered();
         }
@@ -2586,20 +2676,20 @@ impl App {
         if drop_mode != self.settings.drop_mode {
             self.settings.drop_mode = drop_mode;
             if let Err(e) = Settings::update(|s| s.drop_mode = drop_mode) {
-                self.notice = Some(format!("Не вдалося зберегти налаштування: {e}"));
+                self.notice = Some(trf!("Не вдалося зберегти налаштування: {e}", "Could not save the settings: {e}"));
             }
         }
         if save_key || delete_key {
             let key = if save_key { std::mem::take(&mut self.gemini_input) } else { String::new() };
             if let Err(e) = config::save_gemini_key(&key) {
-                self.notice = Some(format!("Не вдалося зберегти ключ: {e}"));
+                self.notice = Some(trf!("Не вдалося зберегти ключ: {e}", "Could not save the key: {e}"));
             }
             self.has_gemini_key = config::gemini_key().is_some();
         }
         if mode != self.settings.window_mode {
             self.settings.window_mode = mode;
             if let Err(e) = Settings::update(|s| s.window_mode = mode) {
-                self.notice = Some(format!("Не вдалося зберегти налаштування: {e}"));
+                self.notice = Some(trf!("Не вдалося зберегти налаштування: {e}", "Could not save the settings: {e}"));
             }
         }
     }
@@ -2618,42 +2708,42 @@ impl App {
                 pick = std::mem::take(ask);
                 ui.vertical_centered(|ui| {
                     ui.add_space(ui.available_height() * 0.35);
-                    ui.heading("Потрібен файл-оригінал");
-                    ui.label("Це окремий підпис: самого документа в ньому немає, і поруч його не знайдено.");
+                    ui.heading(tr!("Потрібен файл-оригінал", "The original file is needed"));
+                    ui.label(tr!("Це окремий підпис: самого документа в ньому немає, і поруч його не знайдено.", "This is a detached signature: it does not contain the document, and the document was not found next to it."));
                     ui.add_space(8.0);
-                    pick |= ui.button("Вибрати файл-оригінал...").clicked();
-                    close = ui.button("Закрити").clicked();
+                    pick |= ui.button(tr!("Вибрати файл-оригінал...", "Choose the original file...")).clicked();
+                    close = ui.button(tr!("Закрити", "Close")).clicked();
                 });
             }
             TabState::Failed(text) => {
                 ui.vertical_centered(|ui| {
                     ui.add_space(ui.available_height() * 0.35);
-                    ui.heading("Не вдалося відкрити документ");
+                    ui.heading(tr!("Не вдалося відкрити документ", "Could not open the document"));
                     ui.label(&*text);
                     ui.add_space(8.0);
-                    close = ui.button("Закрити").clicked();
+                    close = ui.button(tr!("Закрити", "Close")).clicked();
                 });
             }
             TabState::Password { input, wrong, focus } => {
                 let mut submit = false;
                 ui.vertical_centered(|ui| {
                     ui.add_space(ui.available_height() * 0.3);
-                    ui.heading("Документ захищено паролем");
+                    ui.heading(tr!("Документ захищено паролем", "The document is password protected"));
                     if *wrong {
-                        ui.colored_label(ui.visuals().error_fg_color, "Невірний пароль. Спробуйте ще раз.");
+                        ui.colored_label(ui.visuals().error_fg_color, tr!("Невірний пароль. Спробуйте ще раз.", "Wrong password. Try again."));
                     }
-                    let edit = ui.add(egui::TextEdit::singleline(input).password(true).hint_text("Пароль"));
+                    let edit = ui.add(egui::TextEdit::singleline(input).password(true).hint_text(tr!("Пароль", "Password")));
                     if std::mem::take(focus) {
                         edit.request_focus();
                     }
                     let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                     ui.add_space(8.0);
-                    submit = ui.button("Відкрити").clicked() || enter;
-                    close = ui.button("Скасувати").clicked();
+                    submit = ui.button(tr!("Відкрити", "Open")).clicked() || enter;
+                    close = ui.button(tr!("Скасувати", "Cancel")).clicked();
                 });
                 if submit {
                     self.docs.retry_with_password(&tab.id, std::mem::take(input));
-                    tab.state = TabState::Loading("Відкриття...");
+                    tab.state = TabState::Loading(tr!("Відкриття...", "Opening..."));
                 }
             }
             TabState::Open(view) => {
@@ -2682,13 +2772,41 @@ impl App {
             .collect()
     }
 
+    /// Запам'ятовує розмір вікна й вибраний масштаб.
+    fn keep_look(&mut self, ctx: &egui::Context, before: WindowGeometry) {
+        let now = ctx.input(|i| i.time);
+        let mut changed = self.geometry != before;
+        if let Some(tab) = self.tabs.get_mut(self.active)
+            && tab.zoom_before.is_none()
+            && let TabState::Open(view) = &tab.state
+        {
+            if tab.zoom_seen.is_some_and(|z| z != view.zoom) {
+                self.settings.last_zoom = view.zoom;
+                changed = true;
+            }
+            tab.zoom_seen = Some(view.zoom);
+        }
+        if changed {
+            self.save_look_at = Some(now + 1.0);
+        }
+        if self.save_look_at.is_some_and(|at| now >= at) {
+            self.save_look_at = None;
+            let (geometry, zoom) = (self.geometry, self.settings.last_zoom);
+            // Невдача не варта повідомлення: розмір запишеться ще раз під час виходу.
+            let _ = Settings::update(|s| (s.window, s.last_zoom) = (geometry, zoom));
+        } else if let Some(at) = self.save_look_at {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64((at - now).max(0.02)));
+        }
+    }
+
     fn update_title(&mut self, ctx: &egui::Context) {
+        let name = format!("{} {}", branding::app_name(), branding::VERSION);
         let title = self
             .tabs
             .get(self.active)
-            .map_or_else(|| branding::APP_NAME.into(), |t| {
+            .map_or_else(|| name.clone(), |t| {
                 let mark = if t.is_dirty() { "* " } else { "" };
-                format!("{mark}{} - {}", t.title(), branding::APP_NAME)
+                format!("{mark}{} - {}", t.title(), name)
             });
         if title != self.window_title {
             ctx.send_viewport_cmd(ViewportCommand::Title(title.clone()));
@@ -2744,6 +2862,7 @@ impl eframe::App for App {
         if hovering {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
+        let before = self.geometry;
         ctx.input(|i| {
             let v = i.viewport();
             self.geometry.maximized = v.maximized.unwrap_or(false);
@@ -2751,6 +2870,9 @@ impl eframe::App for App {
                 (self.geometry.width, self.geometry.height) = (r.width(), r.height());
             }
         });
+        // Розгорнуте чи згорнуте вікно лишає попереднє місце.
+        self.geometry.place = self.docs.window_place().or(self.geometry.place);
+        self.keep_look(&ctx, before);
 
         let dark = ui.visuals().dark_mode;
         let c = look::of(dark);
@@ -2819,6 +2941,9 @@ impl eframe::App for App {
         if self.show_settings {
             self.settings_window(&ctx);
         }
+        if self.show_changes {
+            changes::window(&ctx, &mut self.show_changes);
+        }
         self.show_shrink(&ctx, frame);
         self.show_print(&ctx);
         let answers = self.scanners.show(&ctx, &self.settings.scan, &mut self.modules, self.scanning.is_some());
@@ -2829,6 +2954,9 @@ impl eframe::App for App {
         self.show_prompt(&ctx, frame);
 
         self.view_actions(&ctx);
+        if std::mem::take(&mut self.restored.updated) {
+            self.show_toast_for(&ctx, ToastState::Updated, 8.0);
+        }
         self.show_toast(&ctx);
 
         wanted.extend(self.background_requests(false));
@@ -2844,21 +2972,24 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.docs.shutdown();
         let geometry = self.geometry;
-        let settings = Settings::update(|s| s.window = geometry);
-        let session = self.restart.then(|| self.session());
-        if session.is_some() || settings.is_ok_and(|s| s.auto_update) {
-            self.updater.finish(session);
+        let zoom = self.settings.last_zoom;
+        let settings = Settings::update(|s| (s.window, s.last_zoom) = (geometry, zoom));
+        // Нову версію або вже запущено, або її тихо встановлюємо до наступного запуску.
+        if !self.restarted && settings.is_ok_and(|s| s.auto_update) {
+            let _ = self.updater.finish();
         }
     }
 }
 
-const PROGRAM: &str = "Це не документ, а програма або скрипт. Тут його не запущено.\n\
-    Якщо файл надійшов поштою, не відкривайте його подвійним клацанням: так поширюють віруси.";
+fn program() -> &'static str {
+    tr!("Це не документ, а програма або скрипт. Тут його не запущено.\n\
+    Якщо файл надійшов поштою, не відкривайте його подвійним клацанням: так поширюють віруси.", "This is not a document but a program or a script. It has not been started here.\nIf the file came by email, do not open it with a double click: this is how viruses spread.")
+}
 
 fn unsupported_text(kind: FileKind) -> &'static str {
     match kind {
-        FileKind::Cms | FileKind::Asic => "Файл пошкоджено або це не електронний підпис.",
-        _ => "Непідтримуваний тип файлу.",
+        FileKind::Cms | FileKind::Asic => tr!("Файл пошкоджено або це не електронний підпис.", "The file is damaged or is not an electronic signature."),
+        _ => tr!("Непідтримуваний тип файлу.", "Unsupported file type."),
     }
 }
 
@@ -2869,7 +3000,7 @@ fn stem(path: &Path) -> String {
 /// Де запропонувати зберегти новий скан.
 fn scan_path() -> PathBuf {
     let [year, month, day, hour, minute, second] = now();
-    let name = format!("Скан {year}-{month:02}-{day:02} {hour:02}-{minute:02}-{second:02}.pdf");
+    let name = trf!("Скан {year}-{month:02}-{day:02} {hour:02}-{minute:02}-{second:02}.pdf", "Scan {year}-{month:02}-{day:02} {hour:02}-{minute:02}-{second:02}.pdf");
     config::documents_dir().join(name)
 }
 
@@ -2882,10 +3013,10 @@ fn documents_dialog(frame: &eframe::Frame, title: &str) -> rfd::FileDialog {
         .set_parent(frame)
         .set_title(title)
         .add_filter(
-            "Документи",
+            tr!("Документи", "Documents"),
             &["pdf", "docx", "doc", "rtf", "jpg", "jpeg", "png", "bmp", "webp", "tif", "tiff", "p7s", "asice", "asics"],
         )
-        .add_filter("Усі файли", &["*"])
+        .add_filter(tr!("Усі файли", "All files"), &["*"])
 }
 
 fn pick_target(frame: &eframe::Frame, title: &str, near: &Path, name: &str) -> Option<PathBuf> {
@@ -2902,7 +3033,7 @@ fn format_name(size: [f32; 2]) -> String {
         }
     }
     let suffix = if is_a6(size) { " (≈A6)" } else { "" };
-    format!("{w:.0} × {h:.0} мм{suffix}")
+    trf!("{w:.0} × {h:.0} мм{suffix}", "{w:.0} × {h:.0} mm{suffix}")
 }
 
 /// Початок тексту одним рядком для плашки.
@@ -2914,7 +3045,7 @@ fn preview(text: &str) -> String {
 
 pub fn size_text(bytes: u64) -> String {
     let kb = bytes as f64 / 1024.0;
-    if kb < 1024.0 { format!("{kb:.0} КБ") } else { format!("{:.1} МБ", kb / 1024.0) }
+    if kb < 1024.0 { trf!("{kb:.0} КБ", "{kb:.0} KB") } else { trf!("{:.1} МБ", "{:.1} MB", kb / 1024.0) }
 }
 
 /// Сусідня вкладка по колу; з початкового екрана - перша або остання.

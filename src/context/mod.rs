@@ -84,7 +84,7 @@ pub fn is_installed() -> bool {
 }
 
 fn fail(e: impl std::fmt::Display) -> String {
-    format!("Не вдалося встановити модуль пошуку за змістом: {e}.")
+    trf!("Не вдалося встановити модуль пошуку за змістом: {e}.", "Could not install the module for search by meaning: {e}.")
 }
 
 pub fn install(cancel: &AtomicBool, mut progress: impl FnMut(u64, u64)) -> Result<(), String> {
@@ -107,7 +107,7 @@ pub fn install(cancel: &AtomicBool, mut progress: impl FnMut(u64, u64)) -> Resul
 pub fn install_files(dir: &Path) -> Result<(), String> {
     for s in &SOURCES {
         if !download::matches(&dir.join(s.name), s.sha256).map_err(fail)? {
-            return Err(fail(format!("контрольна сума файлу {} не збігається", s.name)));
+            return Err(fail(trf!("контрольна сума файлу {} не збігається", "the checksum of the file {} does not match", s.name)));
         }
     }
     assemble(dir, &folder()).map_err(fail)
@@ -250,7 +250,7 @@ struct Model {
 
 impl Model {
     fn load(dir: &Path) -> Result<Self, String> {
-        let fail = |e: String| format!("Не вдалося запустити модуль пошуку за змістом: {e}");
+        let fail = |e: String| trf!("Не вдалося запустити модуль пошуку за змістом: {e}", "Could not start the module for search by meaning: {e}");
         /// Середовище одне на весь процес; моделі в ньому з'являються і зникають.
         static ENVIRONMENT: OnceLock<Environment> = OnceLock::new();
         let environment = match ENVIRONMENT.get() {
@@ -290,7 +290,7 @@ impl Model {
             }
             Ok(sum)
         };
-        let mut vector = run().map_err(|e| format!("Пошук за змістом не вдався: {e}"))?;
+        let mut vector = run().map_err(|e| trf!("Пошук за змістом не вдався: {e}", "Search by meaning failed: {e}"))?;
         let length = vector.iter().map(|v| v * v).sum::<f32>().sqrt().max(f32::MIN_POSITIVE);
         vector.iter_mut().for_each(|v| *v /= length);
         Ok(vector.into())

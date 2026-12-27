@@ -41,7 +41,7 @@ pub fn file(url: &str, target: &Path, sha256: Option<&str>, cancel: &AtomicBool,
         let (mut hash, mut done, mut buffer) = (Sha256::new(), 0, vec![0; 1 << 16]);
         loop {
             if cancel.load(Ordering::Relaxed) {
-                return Err("завантаження скасовано".into());
+                return Err(tr!("завантаження скасовано", "the download was cancelled").into());
             }
             let n = body.read(&mut buffer).map_err(|e| e.to_string())?;
             if n == 0 {
@@ -56,7 +56,7 @@ pub fn file(url: &str, target: &Path, sha256: Option<&str>, cancel: &AtomicBool,
         if sha256.is_none_or(|s| hex(&hash.finalize()).eq_ignore_ascii_case(s)) {
             Ok(())
         } else {
-            Err("контрольна сума не збігається: файл пошкоджено або підмінено".into())
+            Err(tr!("контрольна сума не збігається: файл пошкоджено або підмінено", "the checksum does not match: the file is damaged or was replaced").into())
         }
     })();
     if result.is_err() {
@@ -95,7 +95,7 @@ pub fn unzip(archive: &Path, target: &Path, keep: impl Fn(&Path) -> bool) -> Res
     let mut zip = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i).map_err(|e| e.to_string())?;
-        let name = entry.enclosed_name().ok_or("неприпустимий шлях в архіві")?;
+        let name = entry.enclosed_name().ok_or(tr!("неприпустимий шлях в архіві", "invalid path in the archive"))?;
         if entry.is_dir() || !keep(&name) {
             continue;
         }

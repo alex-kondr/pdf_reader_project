@@ -168,7 +168,7 @@ pub fn stat(path: &Path) -> io::Result<(u64, SystemTime)> {
 pub fn font() -> Result<Vec<u8>, String> {
     match ask(Ask::Font).map_err(|e| e.to_string())? {
         Reply::Font(data) => Ok(data),
-        _ => Err("Немає шрифту для штампа.".into()),
+        _ => Err(tr!("Немає шрифту для штампа.", "There is no font for the stamp.").into()),
     }
 }
 
@@ -188,7 +188,7 @@ pub fn stamped(path: &Path) -> PathBuf {
 
 /// Назва частини великого документа.
 pub fn part(target: &Path, stem: &str, n: usize) -> PathBuf {
-    target.with_file_name(format!("{stem}_Частина_{n}.pdf"))
+    target.with_file_name(trf!("{stem}_Частина_{n}.pdf", "{stem}_Part_{n}.pdf"))
 }
 
 /// Чи може стиснення `target` частинами писати у файл `path`: `part` або її тимчасова копія.
@@ -198,7 +198,7 @@ fn is_part(target: &Path, path: &Path) -> bool {
     let Some((stem, name)) = names.map(|(a, b)| (a.to_string_lossy(), b.to_string_lossy())) else { return false };
     let owner = format!(".{}.tmp", OWNER.get().copied().unwrap_or_else(std::process::id));
     let name = name.strip_prefix('~').and_then(|n| n.strip_suffix(&owner)).unwrap_or(&name);
-    let number = name.strip_prefix(&*stem).and_then(|n| n.strip_suffix(".pdf")).and_then(|n| n.split_once("_Частина_"));
+    let number = name.strip_prefix(&*stem).and_then(|n| n.strip_suffix(".pdf")).and_then(|n| n.split_once("_Частина_").or_else(|| n.split_once("_Part_")));
     let copy = |s: &str| s.is_empty() || s.strip_prefix(" (").and_then(|s| s.strip_suffix(')')).is_some_and(digits);
     path.parent() == target.parent() && number.is_some_and(|(s, n)| copy(s) && digits(n))
 }

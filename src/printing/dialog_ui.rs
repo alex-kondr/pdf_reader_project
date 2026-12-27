@@ -42,10 +42,10 @@ pub enum Answer {
 /// Список принтерів. `true` - вибрано інший.
 pub fn printer_box(ui: &mut Ui, id: &str, catalog: &Catalog, printer: &mut String, width: f32) -> bool {
     let before = printer.clone();
-    let text = if printer.is_empty() { "Оберіть принтер" } else { printer.as_str() };
+    let text = if printer.is_empty() { tr!("Оберіть принтер", "Choose a printer") } else { printer.as_str() };
     egui::ComboBox::from_id_salt(id).width(width).selected_text(text).show_ui(ui, |ui| match catalog.printers() {
-        None => drop(ui.label("Пошук принтерів...")),
-        Some(found) if found.names.is_empty() => drop(ui.label("У Windows немає жодного принтера.")),
+        None => drop(ui.label(tr!("Пошук принтерів...", "Looking for printers..."))),
+        Some(found) if found.names.is_empty() => drop(ui.label(tr!("У Windows немає жодного принтера.", "There are no printers in Windows."))),
         Some(found) => found.names.iter().for_each(|name| drop(ui.selectable_value(printer, name.clone(), name))),
     });
     *printer != before
@@ -54,11 +54,11 @@ pub fn printer_box(ui: &mut Ui, id: &str, catalog: &Catalog, printer: &mut Strin
 /// Лоток для конвертів, якщо в принтера їх кілька.
 pub fn tray_box(ui: &mut Ui, known: Option<&Capabilities>, tray: &mut Option<i16>) {
     let Some(known) = known.filter(|k| k.trays.len() > 1) else { return };
-    let name = |code: i16| known.trays.iter().find(|t| t.0 == code).map_or("Автоматично", |t| t.1.as_str());
+    let name = |code: i16| known.trays.iter().find(|t| t.0 == code).map_or(tr!("Автоматично", "Automatic"), |t| t.1.as_str());
     ui.horizontal(|ui| {
-        ui.label("Лоток:");
-        egui::ComboBox::from_id_salt("tray").width(220.0).selected_text(tray.map_or("Автоматично", name)).show_ui(ui, |ui| {
-            ui.selectable_value(tray, None, "Автоматично");
+        ui.label(tr!("Лоток:", "Tray:"));
+        egui::ComboBox::from_id_salt("tray").width(220.0).selected_text(tray.map_or(tr!("Автоматично", "Automatic"), name)).show_ui(ui, |ui| {
+            ui.selectable_value(tray, None, tr!("Автоматично", "Automatic"));
             known.trays.iter().for_each(|(code, name)| drop(ui.selectable_value(tray, Some(*code), name)));
         });
     });
@@ -156,64 +156,64 @@ impl Dialog {
         let (mut print, mut cancel) = (false, false);
         egui::Modal::new(egui::Id::unique("print")).frame(look::modal(ctx)).show(ctx, |ui| {
             ui.set_width(430.0);
-            ui.heading("Друк");
+            ui.heading(tr!("Друк", "Print"));
             ui.label(RichText::new(&self.title).weak());
             ui.add_space(8.0);
-            ui.label(RichText::new(if self.a6 { "Принтер для конвертів А6" } else { "Принтер" }).strong());
+            ui.label(RichText::new(if self.a6 { tr!("Принтер для конвертів А6", "Printer for A6 envelopes") } else { tr!("Принтер", "Printer") }).strong());
             if printer_box(ui, "printer", catalog, &mut self.printer, 410.0) {
                 self.tray = None;
             }
             if self.a6 {
                 tray_box(ui, known.as_deref(), &mut self.tray);
                 if known.as_ref().is_some_and(|k| !k.a6) {
-                    let text = "Драйвер цього принтера не оголошує формат А6. Перевірте розмір на пробному аркуші.";
+                    let text = tr!("Драйвер цього принтера не оголошує формат А6. Перевірте розмір на пробному аркуші.", "The driver of this printer does not list the A6 format. Check the size on a test sheet.");
                     ui.colored_label(ui.visuals().warn_fg_color, text);
                 }
             }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                ui.add_enabled(can_duplex, egui::Checkbox::new(&mut self.duplex, "Двосторонній друк"))
-                    .on_disabled_hover_text("Цей принтер не друкує з двох боків.");
+                ui.add_enabled(can_duplex, egui::Checkbox::new(&mut self.duplex, tr!("Двосторонній друк", "Two-sided printing")))
+                    .on_disabled_hover_text(tr!("Цей принтер не друкує з двох боків.", "This printer does not print on both sides."));
                 if can_duplex && self.duplex {
-                    ui.selectable_value(&mut self.short_edge, false, "довгий край");
-                    ui.selectable_value(&mut self.short_edge, true, "короткий край");
+                    ui.selectable_value(&mut self.short_edge, false, tr!("довгий край", "long edge"));
+                    ui.selectable_value(&mut self.short_edge, true, tr!("короткий край", "short edge"));
                 }
             });
-            let hint = "Сторінка будь-якого розміру займає аркуш А4 цілком, краї не обрізаються.";
-            if ui.checkbox(&mut self.fit, "Автопідгонка до А4").on_hover_text(hint).changed() && self.fit && self.a6 {
+            let hint = tr!("Сторінка будь-якого розміру займає аркуш А4 цілком, краї не обрізаються.", "A page of any size fills the whole A4 sheet, the edges are not cut off.");
+            if ui.checkbox(&mut self.fit, tr!("Автопідгонка до А4", "Fit to A4")).on_hover_text(hint).changed() && self.fit && self.a6 {
                 self.set_a6(false, settings);
                 self.fit = true;
             }
             let mut a6 = self.a6;
-            if ui.checkbox(&mut a6, "Формат А6 (конверт)").on_hover_text("Друкує на окремому принтері для конвертів.").changed() {
+            if ui.checkbox(&mut a6, tr!("Формат А6 (конверт)", "A6 format (envelope)")).on_hover_text(tr!("Друкує на окремому принтері для конвертів.", "Prints on a separate printer for envelopes.")).changed() {
                 self.set_a6(a6, settings);
             }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                ui.radio_value(&mut self.which, Which::All, format!("Усі ({})", self.pages.len()));
-                ui.radio_value(&mut self.which, Which::Current, format!("Поточна ({})", self.current + 1));
-                ui.radio_value(&mut self.which, Which::Range, "Сторінки:");
+                ui.radio_value(&mut self.which, Which::All, trf!("Усі ({})", "All ({})", self.pages.len()));
+                ui.radio_value(&mut self.which, Which::Current, trf!("Поточна ({})", "Current ({})", self.current + 1));
+                ui.radio_value(&mut self.which, Which::Range, tr!("Сторінки:", "Pages:"));
                 let edit = ui.add(egui::TextEdit::singleline(&mut self.range).hint_text("1-3, 7").desired_width(110.0));
                 if edit.gained_focus() || edit.changed() {
                     self.which = Which::Range;
                 }
             });
             if self.which == Which::Range && indices.is_none() && !self.range.trim().is_empty() {
-                let text = format!("Вкажіть сторінки від 1 до {}, наприклад: 1-3, 7", self.pages.len());
+                let text = trf!("Вкажіть сторінки від 1 до {}, наприклад: 1-3, 7", "Enter pages from 1 to {}, for example: 1-3, 7", self.pages.len());
                 ui.colored_label(ui.visuals().error_fg_color, text);
             }
             ui.horizontal(|ui| {
-                ui.label("Копій:");
+                ui.label(tr!("Копій:", "Copies:"));
                 ui.add(egui::DragValue::new(&mut self.copies).range(1..=999));
             });
             ui.add_space(12.0);
             ui.horizontal(|ui| {
-                let main = look::primary(ui, "Друкувати");
+                let main = look::primary(ui, tr!("Друкувати", "Print"));
                 print = ui.add_enabled(ready, main).clicked();
-                cancel = ui.button("Скасувати").clicked();
+                cancel = ui.button(tr!("Скасувати", "Cancel")).clicked();
                 if !self.printer.is_empty() && known.is_none() {
                     ui.spinner();
-                    ui.label(RichText::new("Принтер відповідає...").weak());
+                    ui.label(RichText::new(tr!("Принтер відповідає...", "Waiting for the printer...")).weak());
                 }
             });
         });

@@ -10,7 +10,7 @@ use super::{
     shrink,
     stamping::{Badge, StampReply, StampRequest},
 };
-use crate::stamps::Stamping;
+use crate::{lang::Language, stamps::Stamping};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     fs::File,
@@ -56,7 +56,7 @@ pub type Extra = (u32, String, Result<Handed, String>);
 #[derive(Serialize, Deserialize)]
 pub enum Order {
     /// Завжди перше. `rendered` - скільки зображень застосунок уже отримав, `owner` - його номер процесу.
-    Start { dll: PathBuf, stamps: PathBuf, owner: u32, rendered: u64 },
+    Start { dll: PathBuf, stamps: PathBuf, owner: u32, rendered: u64, language: Language },
     /// `extra` не порожнє, лише коли документ відновлюють після збою.
     Open { id: DocId, path: Option<PathBuf>, password: Option<String>, main: Result<Handed, String>, extra: Vec<Extra>, check: bool },
     Attach { id: DocId, token: u64, files: Vec<Extra> },
@@ -76,6 +76,7 @@ pub enum Order {
     /// Далі - поза чергою.
     Wanted { seen: u64, wanted: Vec<RenderRequest> },
     Cancel { token: u64 },
+    Speak(Language),
     Answer(Answer),
 }
 

@@ -3,17 +3,16 @@
 ; та адреси й суми модуля пошуку за змістом: RuntimeUrl, RuntimeHash, ModelUrl, ModelHash, VocabularyUrl, VocabularyHash.
 ; Встановлення лише для поточного користувача: інакше програма не змогла б оновлювати себе без адміністратора.
 
-#define AppName "PDF Майстерня"
 #define Exe "pdf_workstation.exe"
 
 [Setup]
 AppId={{C727615A-9987-413A-A631-F42DCAD71B4C}
-AppName={#AppName}
+AppName={cm:AppName}
 AppVersion={#Version}
-AppVerName={#AppName}
+AppVerName={cm:AppName}
 AppPublisherURL=https://github.com/alex-kondr/pdf_reader_project
 VersionInfoVersion={#Version}
-VersionInfoDescription={#AppName} - встановлення
+VersionInfoDescription=PDF Майстерня - встановлення
 DefaultDirName={localappdata}\Programs\PdfWorkstation
 DisableDirPage=yes
 DisableProgramGroupPage=yes
@@ -27,7 +26,10 @@ RestartApplications=no
 WizardStyle=modern dynamic
 SetupIconFile=..\assets\icon.ico
 UninstallDisplayIcon={app}\{#Exe}
-UninstallDisplayName={#AppName}
+UninstallDisplayName={cm:AppName}
+; В Україні Windows часто стоїть іншою мовою, а регіональний формат - український.
+LanguageDetectionMethod=locale
+ShowLanguageDialog=yes
 Compression=lzma2/max
 SolidCompression=yes
 OutputDir={#Output}
@@ -35,34 +37,104 @@ OutputBaseFilename=PDF-Maisternia-Setup
 
 [Languages]
 Name: "uk"; MessagesFile: "compiler:Languages\Ukrainian.isl"
+Name: "en"; MessagesFile: "compiler:Default.isl"
 
 [Messages]
 uk.WelcomeLabel2=Робоче місце для документів: перегляд, сканування, штампи, КЕП, друк.%n%nДалі можна вибрати, які модулі встановити. Права адміністратора для самої програми не потрібні.
+en.WelcomeLabel2=A workplace for documents: viewing, scanning, stamps, e-signatures, printing.%n%nNext you can choose which modules to install. The program itself does not need administrator rights.
+
+[CustomMessages]
+uk.AppName=PDF Майстерня
+en.AppName=PDF Workstation
+uk.TypeCustom=Вибір модулів
+en.TypeCustom=Choice of modules
+uk.CompMain=%1: перегляд, редагування, OCR, штампи, друк, стиснення
+en.CompMain=%1: viewing, editing, OCR, stamps, printing, compression
+uk.CompScan=Модуль сканування NAPS2: TWAIN, двостороннє й мережеве сканування (завантажиться 67 МБ)
+en.CompScan=NAPS2 scanning module: TWAIN, two-sided and network scanning (67 MB download)
+uk.CompKep=Підпис КЕП: програма «ІІТ Користувач ЦСК-1» (завантажиться 13 МБ, потрібен адміністратор)
+en.CompKep=Ukrainian e-signatures: the “ІІТ Користувач ЦСК-1” program (13 MB download, needs administrator rights)
+uk.CompContext=Пошук за змістом: знаходить потрібне місце, навіть якщо слова інші (завантажиться 140 МБ)
+en.CompContext=Search by meaning: finds the right place even if the words differ (140 MB download)
+uk.TaskDefault=PDF-переглядач за замовчуванням (наприкінці Windows попросить підтвердити вибір)
+en.TaskDefault=Default PDF viewer (at the end Windows will ask you to confirm the choice)
+uk.TaskDesktop=Ярлик на робочому столі
+en.TaskDesktop=Desktop shortcut
+uk.TaskTypes=Додати до «Відкрити за допомогою» для файлів .pdf, .p7s і .asice
+en.TaskTypes=Add to “Open with” for .pdf, .p7s and .asice files
+uk.RunTypes=Реєстрація типів файлів...
+en.RunTypes=Registering file types...
+uk.RunApp=Запустити %1
+en.RunApp=Start %1
+uk.DownTitle=Завантаження модулів
+en.DownTitle=Downloading modules
+uk.DownText=Завантажуються лише вибрані модулі. Їх можна додати й пізніше в налаштуваннях програми.
+en.DownText=Only the selected modules are downloaded. You can also add them later in the program settings.
+uk.NotDownloaded=%1: не завантажено. Програму буде встановлено без цього.%nПізніше: «Налаштування» → «Додаткові модулі».
+en.NotDownloaded=%1: not downloaded. The program will be installed without it.%nLater: “Settings” → “Additional modules”.
+uk.ModContext=Модуль пошуку за змістом
+en.ModContext=Module for search by meaning
+uk.ModScan=Модуль сканування
+en.ModScan=Scanning module
+uk.ModKep=Програму ІІТ для підпису КЕП
+en.ModKep=IIT program for e-signatures
+uk.Again=Спробувати ще раз можна в програмі: «Налаштування» → «Додаткові модулі».
+en.Again=You can try again in the program: “Settings” → “Additional modules”.
+uk.InstScan=Встановлення модуля сканування...
+en.InstScan=Installing the scanning module...
+uk.NoScan=Модуль сканування не встановлено.
+en.NoScan=The scanning module was not installed.
+uk.InstContext=Встановлення модуля пошуку за змістом...
+en.InstContext=Installing the module for search by meaning...
+uk.NoContext=Модуль пошуку за змістом не встановлено.
+en.NoContext=The module for search by meaning was not installed.
+uk.InstKep=Завершіть встановлення у вікні ІІТ...
+en.InstKep=Finish the installation in the IIT window...
+uk.NoKep=Програму ІІТ не встановлено.
+en.NoKep=The IIT program was not installed.
+uk.Steps11=1. Натисніть рядок під написом «.pdf».%n2. Виберіть «%1» і підтвердьте.
+en.Steps11=1. Click the line under “.pdf”.%n2. Choose “%1” and confirm.
+uk.Steps10=1. Унизу натисніть «Вибрати стандартні програми за типом файлу».%n2. Знайдіть «.pdf», натисніть програму поруч і виберіть «%1».
+en.Steps10=1. At the bottom click “Choose default apps by file type”.%n2. Find “.pdf”, click the program next to it and choose “%1”.
+uk.DefaultFinish=Програму встановлено. Щоб PDF відкривалися в ній, у налаштуваннях Windows:
+en.DefaultFinish=The program is installed. To open PDF files with it, in the Windows settings:
+uk.DefaultLast=Залишився один крок: Windows дозволяє вибрати програму для PDF лише вам.
+en.DefaultLast=One step left: Windows lets only you choose the program for PDF files.
+uk.DefaultOpen=Зараз відкриються налаштування Windows.
+en.DefaultOpen=The Windows settings will open now.
+uk.DelAsk=Видалити також ваші налаштування, шаблони штампів і сертифікати?
+en.DelAsk=Delete your settings, stamp templates and certificates as well?
+uk.DelKeep=Якщо плануєте встановити програму знову, залиште їх.
+en.DelKeep=If you plan to install the program again, keep them.
 
 [Types]
-Name: "custom"; Description: "Вибір модулів"; Flags: iscustom
+Name: "custom"; Description: "{cm:TypeCustom}"; Flags: iscustom
 
 [Components]
-Name: "main"; Description: "{#AppName}: перегляд, редагування, OCR, штампи, друк, стиснення"; Types: custom; Flags: fixed
-Name: "scan"; Description: "Модуль сканування NAPS2: TWAIN, двостороннє й мережеве сканування (завантажиться 67 МБ)"; Types: custom; ExtraDiskSpaceRequired: 180000000
-Name: "kep"; Description: "Підпис КЕП: програма «ІІТ Користувач ЦСК-1» (завантажиться 13 МБ, потрібен адміністратор)"; Types: custom; ExtraDiskSpaceRequired: 40000000
-Name: "context"; Description: "Пошук за змістом: знаходить потрібне місце, навіть якщо слова інші (завантажиться 140 МБ)"; Types: custom; ExtraDiskSpaceRequired: 150000000
+Name: "main"; Description: "{cm:CompMain,{cm:AppName}}"; Types: custom; Flags: fixed
+Name: "scan"; Description: "{cm:CompScan}"; Types: custom; ExtraDiskSpaceRequired: 180000000
+Name: "kep"; Description: "{cm:CompKep}"; Types: custom; ExtraDiskSpaceRequired: 40000000
+Name: "context"; Description: "{cm:CompContext}"; Types: custom; ExtraDiskSpaceRequired: 150000000
 
 [Tasks]
-Name: "default"; Description: "PDF-переглядач за замовчуванням (наприкінці Windows попросить підтвердити вибір)"
-Name: "desktop"; Description: "Ярлик на робочому столі"
-Name: "types"; Description: "Додати до «Відкрити за допомогою» для файлів .pdf, .p7s і .asice"
+Name: "default"; Description: "{cm:TaskDefault}"
+Name: "desktop"; Description: "{cm:TaskDesktop}"
+Name: "types"; Description: "{cm:TaskTypes}"
 
 [Files]
 Source: "{#Stage}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs
 
 [Icons]
-Name: "{userprograms}\{#AppName}"; Filename: "{app}\{#Exe}"
-Name: "{userdesktop}\{#AppName}"; Filename: "{app}\{#Exe}"; Tasks: desktop
+Name: "{userprograms}\{cm:AppName}"; Filename: "{app}\{#Exe}"
+Name: "{userdesktop}\{cm:AppName}"; Filename: "{app}\{#Exe}"; Tasks: desktop
+
+[INI]
+; Мова для першого запуску програми.
+Filename: "{app}\language.ini"; Section: "app"; Key: "language"; String: "{language}"
 
 [Run]
-Filename: "{app}\{#Exe}"; Parameters: "--register"; Tasks: types or default; StatusMsg: "Реєстрація типів файлів..."
-Filename: "{app}\{#Exe}"; Description: "Запустити {#AppName}"; Flags: postinstall nowait skipifsilent
+Filename: "{app}\{#Exe}"; Parameters: "--register"; Tasks: types or default; StatusMsg: "{cm:RunTypes}"
+Filename: "{app}\{#Exe}"; Description: "{cm:RunApp,{cm:AppName}}"; Flags: postinstall nowait skipifsilent
 
 [UninstallRun]
 Filename: "{app}\{#Exe}"; Parameters: "--unregister"; RunOnceId: "unregister"
@@ -73,6 +145,7 @@ Type: files; Name: "{app}\*.update-old"
 Type: files; Name: "{app}\*.dll"
 Type: files; Name: "{app}\{#Exe}"
 Type: files; Name: "{app}\kep_helper.exe"
+Type: files; Name: "{app}\language.ini"
 
 [Code]
 var
@@ -104,7 +177,7 @@ end;
 
 procedure InitializeWizard;
 begin
-  Downloads := CreateDownloadPage('Завантаження модулів', 'Завантажуються лише вибрані модулі. Їх можна додати й пізніше в налаштуваннях програми.', nil);
+  Downloads := CreateDownloadPage(CustomMessage('DownTitle'), CustomMessage('DownText'), nil);
 end;
 
 { Без модуля програма працює, тож збій завантаження не скасовує встановлення. }
@@ -120,8 +193,7 @@ begin
       Result := ExpandConstant('{tmp}\') + Name;
     except
       Log(GetExceptionMessage);
-      SuppressibleMsgBox(Title + ' не завантажено. Програму буде встановлено без нього.' + #13#10 +
-        'Пізніше: «Налаштування» → «Додаткові модулі».' + #13#10#13#10 + GetExceptionMessage, mbInformation, MB_OK, IDOK);
+      SuppressibleMsgBox(FmtMessage(CustomMessage('NotDownloaded'), [Title]) + #13#10#13#10 + GetExceptionMessage, mbInformation, MB_OK, IDOK);
     end;
   finally
     Downloads.Hide;
@@ -134,7 +206,7 @@ var
   Title, Loaded: String;
 begin
   Result := '';
-  Title := 'Модуль пошуку за змістом';
+  Title := CustomMessage('ModContext');
   Loaded := Download('{#RuntimeUrl}', 'runtime.zip', '{#RuntimeHash}', Title);
   if Loaded <> '' then
     Loaded := Download('{#ModelUrl}', 'model.onnx', '{#ModelHash}', Title);
@@ -150,9 +222,9 @@ begin
   if Page <> wpReady then
     Exit;
   if WizardIsComponentSelected('scan') and not HasScan then
-    ScanFile := Download('{#Naps2Url}', 'naps2.zip', '{#Naps2Hash}', 'Модуль сканування');
+    ScanFile := Download('{#Naps2Url}', 'naps2.zip', '{#Naps2Hash}', CustomMessage('ModScan'));
   if WizardIsComponentSelected('kep') and not HasKep then
-    KepFile := Download('{#KepUrl}', 'EUInstall.exe', '', 'Програму ІІТ для підпису КЕП');
+    KepFile := Download('{#KepUrl}', 'EUInstall.exe', '', CustomMessage('ModKep'));
   if WizardIsComponentSelected('context') and not HasContext then
     ContextDir := DownloadContext;
 end;
@@ -169,7 +241,7 @@ begin
   if not Exec(ExpandConstant('{app}\{#Exe}'), Parameter + ' "' + FileName + '"', '', SW_SHOWNORMAL, ewWaitUntilTerminated, Code) or (Code <> 0) then
   begin
     Log(Failed);
-    SuppressibleMsgBox(Failed + #13#10 + 'Спробувати ще раз можна в програмі: «Налаштування» → «Додаткові модулі».', mbInformation, MB_OK, IDOK);
+    SuppressibleMsgBox(Failed + #13#10 + CustomMessage('Again'), mbInformation, MB_OK, IDOK);
   end;
 end;
 
@@ -177,9 +249,9 @@ procedure CurStepChanged(Step: TSetupStep);
 begin
   if Step <> ssPostInstall then
     Exit;
-  AddModule('--install-scan-module', ScanFile, 'Встановлення модуля сканування...', 'Модуль сканування не встановлено.');
-  AddModule('--install-context-module', ContextDir, 'Встановлення модуля пошуку за змістом...', 'Модуль пошуку за змістом не встановлено.');
-  AddModule('--install-kep', KepFile, 'Завершіть встановлення у вікні ІІТ...', 'Програму ІІТ не встановлено.');
+  AddModule('--install-scan-module', ScanFile, CustomMessage('InstScan'), CustomMessage('NoScan'));
+  AddModule('--install-context-module', ContextDir, CustomMessage('InstContext'), CustomMessage('NoContext'));
+  AddModule('--install-kep', KepFile, CustomMessage('InstKep'), CustomMessage('NoKep'));
 end;
 
 function IsDefault: Boolean;
@@ -200,13 +272,13 @@ begin
   if (Page <> wpFinished) or WizardSilent or not WizardIsTaskSelected('default') or IsDefault then
     Exit;
   if GetWindowsVersion >= $0A0055F0 then { Windows 11 }
-    Steps := '1. Натисніть рядок під написом «.pdf».' + #13#10 + '2. Виберіть «{#AppName}» і підтвердьте.'
+    Steps := CustomMessage('Steps11')
   else
-    Steps := '1. Унизу натисніть «Вибрати стандартні програми за типом файлу».' + #13#10 +
-      '2. Знайдіть «.pdf», натисніть програму поруч і виберіть «{#AppName}».';
-  WizardForm.FinishedLabel.Caption := 'Програму встановлено. Щоб PDF відкривалися в ній, у налаштуваннях Windows:' + #13#10#13#10 + Steps;
-  MsgBox('Залишився один крок: Windows дозволяє вибрати програму для PDF лише вам.' + #13#10#13#10 +
-    'Зараз відкриються налаштування Windows.' + #13#10 + Steps, mbInformation, MB_OK);
+    Steps := CustomMessage('Steps10');
+  Steps := FmtMessage(Steps, [CustomMessage('AppName')]);
+  WizardForm.FinishedLabel.Caption := CustomMessage('DefaultFinish') + #13#10#13#10 + Steps;
+  MsgBox(CustomMessage('DefaultLast') + #13#10#13#10 +
+    CustomMessage('DefaultOpen') + #13#10 + Steps, mbInformation, MB_OK);
   ShellExec('open', 'ms-settings:defaultapps?registeredAppUser=PdfWorkstation', '', '', SW_SHOWNORMAL, ewNoWait, Code);
 end;
 
@@ -218,7 +290,7 @@ begin
   DelTree(UserDir + '\updates', True, True, True);
   DelTree(UserDir + '\context', True, True, True);
   DelTree(UserDir + '\text', True, True, True);
-  if DirExists(UserDir) and (SuppressibleMsgBox('Видалити також ваші налаштування, шаблони штампів і сертифікати?' + #13#10 +
-    'Якщо плануєте встановити програму знову, залиште їх.', mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO) = IDYES) then
+  if DirExists(UserDir) and (SuppressibleMsgBox(CustomMessage('DelAsk') + #13#10 +
+    CustomMessage('DelKeep'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO) = IDYES) then
     DelTree(UserDir, True, True, True);
 end;

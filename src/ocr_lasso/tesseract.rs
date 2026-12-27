@@ -61,7 +61,7 @@ impl Tesseract {
     pub fn load(dir: &Path, workers: usize) -> Result<Self, String> {
         let library = |name: &str| {
             // SAFETY: завантажуємо лише власні бібліотеки за абсолютним шляхом.
-            unsafe { Library::new(dir.join(name)) }.map_err(|e| format!("Не вдалося завантажити {name}: {e}"))
+            unsafe { Library::new(dir.join(name)) }.map_err(|e| trf!("Не вдалося завантажити {name}: {e}", "Could not load {name}: {e}"))
         };
         let leptonica = library("leptonica-1.82.0.dll")?;
         let tesseract = library("tesseract50.dll")?;
@@ -97,7 +97,7 @@ impl Tesseract {
                 let api = create();
                 this.workers.push(Worker(api));
                 if init(api, c"tessdata".as_ptr(), c"ukr+eng".as_ptr(), OEM_LSTM_ONLY) != 0 {
-                    return Err("Не вдалося прочитати моделі OCR з папки tessdata.".into());
+                    return Err(tr!("Не вдалося прочитати моделі OCR з папки tessdata.", "Could not read the OCR models from the tessdata folder.").into());
                 }
                 set_mode(api, PSM_SINGLE_BLOCK);
             }
@@ -140,7 +140,7 @@ impl Tesseract {
             (self.get_tsv)(api, 0)
         };
         if raw.is_null() {
-            return Err("Рушій OCR не зміг обробити сторінку.".into());
+            return Err(tr!("Рушій OCR не зміг обробити сторінку.", "The OCR engine could not process the page.").into());
         }
         // SAFETY: рядок щойно отримано від Tesseract, звільняємо його один раз.
         let table = unsafe {
@@ -194,7 +194,7 @@ impl Tesseract {
             texts[i] = text;
         }
         let texts: Option<Vec<String>> = texts.into_iter().collect();
-        texts.ok_or_else(|| "Рушій OCR не зміг обробити фрагмент.".into())
+        texts.ok_or_else(|| tr!("Рушій OCR не зміг обробити фрагмент.", "The OCR engine could not process the fragment.").into())
     }
 }
 

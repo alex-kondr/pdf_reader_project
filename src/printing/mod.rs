@@ -325,7 +325,7 @@ impl Drop for Context {
 /// Налаштування завдання: стандартні для користувача плюс вибране в діалозі.
 /// Буфер із `u64`: структура драйвера має бути вирівняна й довша за `DEVMODEW`.
 fn devmode(name: &HSTRING, options: &Options, first: PageSize, known: &Capabilities, copies: u16) -> Result<Vec<u64>, String> {
-    let unavailable = || format!("Принтер «{}» недоступний.", options.printer);
+    let unavailable = || trf!("Принтер «{}» недоступний.", "The printer “{}” is not available.", options.printer);
     let mut handle = PRINTER_HANDLE::default();
     // SAFETY: усі буфери мають розмір, який назвав драйвер.
     unsafe {
@@ -393,7 +393,7 @@ pub fn run(
     mut progress: impl FnMut(usize, usize),
 ) -> Result<(), Failure> {
     let failed = |text: String| Failure::Failed(text);
-    let first = sheets.first().ok_or_else(|| failed("Немає сторінок для друку.".into()))?.size;
+    let first = sheets.first().ok_or_else(|| failed(tr!("Немає сторінок для друку.", "There are no pages to print.").into()))?.size;
     let known = capabilities(&options.printer);
     let copies = options.copies.clamp(1, 999);
     // Копії робить драйвер, якщо вміє складати їх по порядку; інакше повторюємо сторінки самі.
@@ -404,7 +404,7 @@ pub fn run(
     // SAFETY: `mode` містить узгоджену драйвером структуру і живе до кінця функції.
     let dc = unsafe { CreateDCW(w!("WINSPOOL"), &name, PCWSTR::null(), Some(mode.as_ptr().cast())) };
     if dc.is_invalid() {
-        return Err(failed(format!("Принтер «{}» не відповідає.", options.printer)));
+        return Err(failed(trf!("Принтер «{}» не відповідає.", "The printer “{}” is not responding.", options.printer)));
     }
     let mut context = Context { dc, started: false };
     let get = |index: GET_DEVICE_CAPS_INDEX| unsafe { GetDeviceCaps(Some(dc), index) } as f32;
@@ -414,7 +414,7 @@ pub fn run(
         physical: [get(PHYSICALWIDTH), get(PHYSICALHEIGHT)],
         offset: [get(PHYSICALOFFSETX), get(PHYSICALOFFSETY)],
     };
-    let title = HSTRING::from(format!("{title} - {}", branding::APP_NAME));
+    let title = HSTRING::from(format!("{title} - {}", branding::app_name()));
     let output = options.output.as_ref().map(|f| HSTRING::from(f.as_os_str()));
     let info = DOCINFOW {
         cbSize: size_of::<DOCINFOW>() as i32,
@@ -426,7 +426,7 @@ pub fn run(
         // SAFETY: код помилки щойно невдалого виклику.
         match unsafe { GetLastError() } {
             ERROR_CANCELLED => Failure::Cancelled,
-            code => Failure::Failed(format!("Принтер «{}» не прийняв завдання (код {}).", options.printer, code.0)),
+            code => Failure::Failed(trf!("Принтер «{}» не прийняв завдання (код {}).", "The printer “{}” did not accept the job (code {}).", options.printer, code.0)),
         }
     };
     // SAFETY: контекст дійсний, рядки живуть до кінця функції.
@@ -449,7 +449,7 @@ pub fn run(
                     return Err(broken());
                 }
                 if !draw(Spot { page, dc: dc.0 as isize, dpi: area.dpi[0], rect }) {
-                    return Err(failed(format!("Не вдалося надрукувати сторінку {}.", i + 1)));
+                    return Err(failed(trf!("Не вдалося надрукувати сторінку {}.", "Could not print page {}.", i + 1)));
                 }
                 if EndPage(dc) <= 0 {
                     return Err(broken());

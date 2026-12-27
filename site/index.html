@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PDF Майстерня - безкоштовна програма для PDF у Windows</title>
+<meta name="description" content="Перегляд і пошук, сторінки, сканування, штампи, КЕП і друк в одній безкоштовній програмі для Windows.">
+<meta property="og:title" content="PDF Майстерня">
+<meta property="og:description" content="Перегляд, сканування, штампи, КЕП і друк в одній безкоштовній програмі для Windows.">
+<meta property="og:image" content="https://alex-kondr.github.io/pdf_reader_project/icon.png">
+<link rel="icon" href="favicon.png">
+<style>
+:root{--ground:#f6f3fc;--ink:#1f1733;--soft:#61577a;--line:#dfd7f0;--accent:#5b2bd0;--go:#17803d;--go-over:#126a32;--on-go:#fff;color-scheme:light dark}
+@media(prefers-color-scheme:dark){:root{--ground:#15111f;--ink:#f0ecfa;--soft:#aba1c4;--line:#322a47;--accent:#b79bff;--go:#1f9549;--go-over:#25a854}}
+*{box-sizing:border-box}
+html[lang=uk] [lang=en],html[lang=en] [lang=uk]{display:none}
+body{margin:0;background:var(--ground);color:var(--ink);font:1.0625rem/1.6 "Segoe UI Variable Text","Segoe UI",system-ui,sans-serif}
+main,header,footer{max-width:68rem;margin:0 auto;padding:0 1.25rem}
+a{color:var(--accent)}
+header{display:flex;justify-content:flex-end;padding-top:1rem}
+#speak{font:inherit;color:var(--ink);background:none;border:1px solid var(--line);border-radius:.6rem;padding:.4rem .9rem;cursor:pointer}
+#speak:hover{border-color:var(--accent)}
+:focus-visible{outline:3px solid var(--accent);outline-offset:3px}
+.hero{text-align:center;padding:1rem 0 3rem}
+.hero>img{width:8.5rem;height:8.5rem}
+h1{font-size:clamp(2.3rem,7vw,3.6rem);line-height:1.1;letter-spacing:-.02em;margin:1rem 0 .7rem;text-wrap:balance}
+.lead{font-size:1.25rem;color:var(--soft);max-width:36rem;margin:0 auto 2rem;text-wrap:balance}
+.get{display:inline-block;background:var(--go);color:var(--on-go);font-size:1.7rem;font-weight:650;line-height:1.2;text-decoration:none;padding:1.15rem 3.4rem;border-radius:1rem;box-shadow:0 .5rem 1.6rem #17803d47;transition:background .15s}
+.get:hover{background:var(--go-over)}
+.about{color:var(--soft);margin:1rem 0 0}
+figure{margin:0}
+figure img{display:block;width:100%;height:auto;border-radius:.8rem;box-shadow:0 1.2rem 3.5rem #2a175c4d}
+html[lang=uk] img[lang=en],html[lang=en] img[lang=uk]{display:none}
+h2{font-size:1.7rem;line-height:1.2;margin:4rem 0 1.4rem;text-align:center}
+.can{display:grid;grid-template-columns:repeat(auto-fit,minmax(17rem,1fr));gap:1.6rem 2.4rem;margin:0;padding:0;list-style:none}
+.can li{border-top:1px solid var(--line);padding-top:.9rem}
+.can b{display:block;font-size:1.13rem}
+.can p{margin:.2rem 0 0;color:var(--soft)}
+.note{max-width:44rem;margin:4rem auto 0;border:1px solid var(--line);border-radius:.9rem;padding:1.2rem 1.5rem}
+.note h3{margin:0 0 .4rem;font-size:1.13rem}
+.note p{margin:0}
+footer{color:var(--soft);text-align:center;padding-top:3rem;padding-bottom:3rem}
+footer a{margin:0 .7rem;display:inline-block}
+@media(max-width:30rem){.get{display:block;padding:1.15rem 1rem}}
+@media(prefers-reduced-motion:reduce){.get{transition:none}}
+</style>
+</head>
+<body>
+<header><button id="speak" type="button">English</button></header>
+<main>
+<section class="hero">
+<img src="icon.png" alt="" width="136" height="136">
+<h1><span lang="uk">PDF Майстерня</span><span lang="en">PDF Workstation</span></h1>
+<p class="lead"><span lang="uk">Переглядайте, скануйте, підписуйте й друкуйте документи в одній безкоштовній програмі.</span><span lang="en">View, scan, sign and print documents in one free program.</span></p>
+<a class="get" href="https://github.com/alex-kondr/pdf_reader_project/releases/latest/download/PDF-Maisternia-Setup.exe"><span lang="uk">Завантажити</span><span lang="en">Download</span></a>
+<p class="about"><span id="version"></span><span lang="uk">Windows 10 і 11, 64-бітні. Безкоштовно, без реєстрації.</span><span lang="en">Windows 10 and 11, 64-bit. Free, no account needed.</span></p>
+</section>
+<figure>
+<img lang="uk" src="screen-uk.png" width="1475" height="987" alt="Вікно програми: мініатюри сторінок ліворуч і відкритий звіт">
+<img lang="en" src="screen-en.png" width="1475" height="987" alt="The program window: page thumbnails on the left and an open report">
+</figure>
+<h2><span lang="uk">Що вміє програма</span><span lang="en">What it can do</span></h2>
+<ul class="can">
+<li><b lang="uk">Перегляд і пошук</b><b lang="en">Viewing and search</b><p lang="uk">Документи у вкладках або окремих вікнах. Пошук працює і в сканах, навіть за змістом.</p><p lang="en">Documents in tabs or separate windows. Search works in scans too, even by meaning.</p></li>
+<li><b lang="uk">Сторінки</b><b lang="en">Pages</b><p lang="uk">Переставити, повернути, видалити, додати з PDF, Word або зображень.</p><p lang="en">Reorder, rotate, delete, or add pages from PDF, Word and images.</p></li>
+<li><b lang="uk">Текст і таблиці зі сканів</b><b lang="en">Text and tables from scans</b><p lang="uk">Обведіть потрібне місце й вставте його у Word. Розпізнавання працює на вашому комп'ютері.</p><p lang="en">Outline the part you need and paste it into Word. Recognition runs on your computer.</p></li>
+<li><b lang="uk">Електронний підпис</b><b lang="en">Electronic signatures</b><p lang="uk">Перевірка й накладання КЕП, протокол перевірки поруч із документом.</p><p lang="en">Verify and create Ukrainian qualified e-signatures, with a verification report.</p></li>
+<li><b lang="uk">Штампи</b><b lang="en">Stamps</b><p lang="uk">Вхідний номер і дата на вільному місці сторінки, за вашими шаблонами.</p><p lang="en">Incoming number and date in a free spot on the page, from your own templates.</p></li>
+<li><b lang="uk">Сканування і друк</b><b lang="en">Scanning and printing</b><p lang="uk">Двостороннє сканування без порожніх сторінок, друк на А4 і конвертах А6.</p><p lang="en">Two-sided scanning without blank pages, printing on A4 and A6 envelopes.</p></li>
+<li><b lang="uk">Стиснення</b><b lang="en">Compression</b><p lang="uk">Великий скан зменшується під ліміт пошти, а текст лишається читабельним.</p><p lang="en">A large scan shrinks to fit an email limit while the text stays readable.</p></li>
+<li><b lang="uk">Захист від шкідливих PDF</b><b lang="en">Protection from malicious PDFs</b><p lang="uk">Скрипти й команди з документів ніколи не виконуються, а сам файл читає ізольований процес.</p><p lang="en">Scripts and commands in documents never run, and an isolated process reads the file.</p></li>
+<li><b lang="uk">Оновлення</b><b lang="en">Updates</b><p lang="uk">Нові версії встановлюються самі, коли ви закриваєте програму. Це можна вимкнути.</p><p lang="en">New versions install themselves when you close the program. You can turn this off.</p></li>
+</ul>
+<section class="note">
+<h3><span lang="uk">Якщо Windows показує попередження</span><span lang="en">If Windows shows a warning</span></h3>
+<p lang="uk">Програма не має платного сертифіката видавця, тому Windows може написати «ОС Windows захистила цей ПК». Натисніть «Докладніше», потім «Усе одно запустити».</p>
+<p lang="en">The program has no paid publisher certificate, so Windows may say “Windows protected your PC”. Click “More info”, then “Run anyway”.</p>
+</section>
+</main>
+<footer>
+<a href="https://github.com/alex-kondr/pdf_reader_project/releases"><span lang="uk">Усі версії та портативний архів</span><span lang="en">All versions and the portable archive</span></a>
+<a href="https://github.com/alex-kondr/pdf_reader_project"><span lang="uk">Код на GitHub</span><span lang="en">Code on GitHub</span></a>
+<a href="https://github.com/alex-kondr/pdf_reader_project/issues"><span lang="uk">Повідомити про проблему</span><span lang="en">Report a problem</span></a>
+</footer>
+<script>
+const root = document.documentElement, speak = document.getElementById('speak');
+const titles = {uk: document.title, en: 'PDF Workstation - a free PDF program for Windows'};
+function show(lang) {
+  root.lang = lang;
+  document.title = titles[lang];
+  speak.textContent = lang === 'uk' ? 'English' : 'Українська';
+  speak.lang = '';
+}
+let saved = null;
+try { saved = localStorage.getItem('lang'); } catch {}
+const kyiv = /Kiev|Kyiv/.test(Intl.DateTimeFormat().resolvedOptions().timeZone || '');
+const ukrainian = kyiv || (navigator.languages || []).some(l => l.toLowerCase().startsWith('uk'));
+show(saved === 'uk' || saved === 'en' ? saved : ukrainian ? 'uk' : 'en');
+speak.addEventListener('click', () => {
+  const next = root.lang === 'uk' ? 'en' : 'uk';
+  try { localStorage.setItem('lang', next); } catch {}
+  show(next);
+});
+// Без цієї відповіді кнопка однаково веде на останню версію: не видно лише її номера.
+fetch('https://api.github.com/repos/alex-kondr/pdf_reader_project/releases/latest').then(r => r.ok ? r.json() : null).then(release => {
+  const setup = release && release.assets.find(a => a.name === 'PDF-Maisternia-Setup.exe');
+  if (!setup) return;
+  const version = release.tag_name.replace(/^v/, ''), size = Math.round(setup.size / 1048576);
+  const part = (lang, text) => Object.assign(document.createElement('span'), {lang, textContent: text});
+  document.getElementById('version').replaceChildren(part('uk', `Версія ${version}, ${size} МБ. `), part('en', `Version ${version}, ${size} MB. `));
+}).catch(() => {});
+</script>
+</body>
+</html>

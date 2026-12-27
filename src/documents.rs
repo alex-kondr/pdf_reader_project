@@ -7,6 +7,7 @@
 use crate::{
     config::{self, KepSettings, Settings, WindowMode},
     context,
+    lang::Language,
     ipc_server::{DocInfo, Handler, Node, now_ms},
     kep_crypto::{self, Refusal, Summary, auto_pair::{self, Targets}, client},
     modules::{self, Module},
@@ -47,13 +48,14 @@ use std::{
 };
 use zeroize::Zeroizing;
 use windows::Win32::{
-    Foundation::{HWND, LPARAM, POINT, WPARAM},
+    Foundation::{HWND, LPARAM, POINT, RECT, WPARAM},
     Graphics::{
         Dwm::{DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DwmSetWindowAttribute},
-        Gdi::ScreenToClient,
+        Gdi::{MONITOR_DEFAULTTONULL, MonitorFromPoint, ScreenToClient},
     },
     UI::WindowsAndMessaging::{
-        GetCursorPos, IsIconic, PostMessageW, SW_HIDE, SW_RESTORE, SetForegroundWindow, ShowWindow, ShowWindowAsync, WM_CLOSE,
+        GetCursorPos, GetWindowRect, IsIconic, IsZoomed, PostMessageW, SW_HIDE, SW_RESTORE, SWP_NOACTIVATE, SWP_NOZORDER,
+        SetForegroundWindow, SetWindowPos, ShowWindow, ShowWindowAsync, WM_CLOSE,
     },
 };
 
@@ -313,8 +315,12 @@ impl Documents {
         self.engine().isolation()
     }
 
+    pub fn speak(&self, language: Language) {
+        self.engine().speak(language);
+    }
+
     pub fn ipc_status(&self) -> &'static str {
-        self.node.get().map_or("вимкнено", |n| n.status())
+        self.node.get().map_or(tr!("вимкнено", "off"), |n| n.status())
     }
 
     fn notify(&self, message: UiMessage) {
@@ -327,6 +333,36 @@ impl Documents {
     fn window(&self) -> Option<HWND> {
         let raw = self.hwnd.load(Ordering::Relaxed);
         (raw != 0).then_some(HWND(raw as _))
+    }
+
+    /// Лівий верхній кут і розмір вікна в пікселях; `None` - розгорнуте або згорнуте.
+    pub fn window_place(&self) -> Option<[i32; 4]> {
+        let hwnd = self.window()?;
+        let mut r = RECT::default();
+        // SAFETY: вікно наше, структура живе до кінця виклику.
+        unsafe {
+            if IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+                return None;
+            }
+            GetWindowRect(hwnd, &mut r).ok()?;
+        }
+        Some([r.left, r.top, r.right - r.left, r.bottom - r.top])
+    }
+
+    /// Нічого не робить, якщо екрана, на якому було вікно, вже немає.
+    pub fn place_window(&self, [x, y, w, h]: [i32; 4]) {
+        let Some(hwnd) = self.window() else { return };
+        // Досить, щоб було видно середину заголовка: за нього вікно можна перетягнути.
+        let title = POINT { x: x + w / 2, y: y + 16 };
+        // SAFETY: звичайний виклик без вказівників.
+        if w < 200 || h < 150 || unsafe { MonitorFromPoint(title, MONITOR_DEFAULTTONULL) }.is_invalid() {
+            return;
+        }
+        // На екрані з іншим масштабом Windows після першого разу змінює розмір.
+        for _ in 0..2 {
+            // SAFETY: вікно наше.
+            let _ = unsafe { SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE) };
+        }
     }
 
     pub fn color_title(&self, background: egui::Color32, text: egui::Color32) {
@@ -453,7 +489,7 @@ impl Documents {
             };
             if let Some(e) = error {
                 let name = sign.file_name().unwrap_or_default().to_string_lossy();
-                docs.notify(UiMessage::KepNote { id: id.clone(), text: format!("Підпис {name} не перевірено. {e}") });
+                docs.notify(UiMessage::KepNote { id: id.clone(), text: trf!("Підпис {name} не перевірено. {e}", "The signature {name} was not verified. {e}") });
             }
             docs.finish_check(&id);
         });
@@ -570,14 +606,14 @@ impl Documents {
         let failed = |text: String| KepFailure { trouble: Trouble::Other, text };
         let draft = match converters::temp_pdf() {
             Ok(path) => path,
-            Err(e) => return self.notify(UiMessage::Signed(Err(failed(format!("Не вдалося створити тимчасовий файл: {e}"))))),
+            Err(e) => return self.notify(UiMessage::Signed(Err(failed(trf!("Не вдалося створити тимчасовий файл: {e}", "Could not create a temporary file: {e}"))))),
         };
         let SignJob { pages, badge, format, timestamp, targets } = job;
         self.engine().export(id.clone(), pages, draft.clone(), badge, move |exported| {
             let service = docs.clone();
             service.kep.run(move |client| {
                 let document = exported.map_err(failed).and_then(|()| {
-                    fs::read(&draft).map_err(|e| failed(format!("Не вдалося прочитати тимчасовий файл: {e}")))
+                    fs::read(&draft).map_err(|e| failed(trf!("Не вдалося прочитати тимчасовий файл: {e}", "Could not read the temporary file: {e}")))
                 });
                 let _ = fs::remove_file(&draft);
                 let result = document.and_then(|document| {
@@ -595,7 +631,7 @@ impl Documents {
         let docs = self.clone();
         let draft = match converters::temp_pdf() {
             Ok(draft) => draft,
-            Err(e) => return self.notify(UiMessage::Cleaned(Err(format!("Не вдалося створити тимчасовий файл: {e}")))),
+            Err(e) => return self.notify(UiMessage::Cleaned(Err(trf!("Не вдалося створити тимчасовий файл: {e}", "Could not create a temporary file: {e}")))),
         };
         self.engine().export(id.clone(), pages, draft.clone(), None, move |exported| {
             let finish = {
@@ -689,7 +725,7 @@ impl Documents {
                     let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
                     Some(match kep_crypto::open(client, &docs.converter, &file, None, true) {
                         Ok(opened) => opened.pages.into_iter().chain([opened.report]).map(Ok).collect(),
-                        Err(Refusal::OriginalNeeded) => vec![Err(format!("{name}: поруч немає документа, якого стосується підпис."))],
+                        Err(Refusal::OriginalNeeded) => vec![Err(trf!("{name}: поруч немає документа, якого стосується підпис.", "{name}: the document this signature belongs to is not next to it."))],
                         Err(Refusal::Failed(e)) => vec![Err(format!("{name}: {e}"))],
                     })
                 })
@@ -708,10 +744,10 @@ impl Documents {
         let error = {
             let entries = self.entries.lock().unwrap();
             if entries.iter().any(|e| e.id != *id && same_path(&e.current, &target)) {
-                Some("Цей файл відкрито в іншій вкладці. Оберіть іншу назву.")
+                Some(tr!("Цей файл відкрито в іншій вкладці. Оберіть іншу назву.", "This file is open in another tab. Choose another name."))
             } else if !copy && entries.iter().any(|e| e.id == *id && e.printing > 0) {
                 // Після збереження сторінки мають інші номери, а друк ще йде за старими.
-                Some("Документ друкується. Збережіть його, щойно друк завершиться.")
+                Some(tr!("Документ друкується. Збережіть його, щойно друк завершиться.", "The document is being printed. Save it as soon as printing is finished."))
             } else {
                 None
             }
@@ -732,7 +768,7 @@ impl Documents {
         let busy = request.goal != shrink::Goal::Forecast
             && self.entries.lock().unwrap().iter().any(|e| same_path(&e.current, &request.target));
         if busy {
-            let outcome = shrink::Outcome::Failed("Цей файл зараз відкрито. Оберіть іншу назву.".into());
+            let outcome = shrink::Outcome::Failed(tr!("Цей файл зараз відкрито. Оберіть іншу назву.", "This file is open right now. Choose another name.").into());
             return self.notify(UiMessage::Shrunk { token, outcome });
         }
         self.engine().shrink(id.clone(), token, request);
@@ -822,13 +858,13 @@ impl Documents {
         let ocr = self.ocr.get().filter(|_| parts.iter().any(|p| matches!(p, Part::Image(_))));
         match ocr {
             None => {
-                let result = ocr_lasso::join(parts, |_| Err("OCR недоступний.".into()));
+                let result = ocr_lasso::join(parts, |_| Err(tr!("OCR недоступний.", "OCR is not available.").into()));
                 self.notify(UiMessage::Copied { token, result });
             }
             Some(ocr) if mode == Mode::Ai => match config::gemini_key() {
                 Some(key) => ocr.recognize_with_ai(token, parts, Gemini { key, model: Settings::load().gemini_model }),
                 None => {
-                    let text = "Для ШІ-OCR додайте ключ Gemini в «Налаштування».".to_owned();
+                    let text = tr!("Для ШІ-OCR додайте ключ Gemini в «Налаштування».", "To use AI recognition, add a Gemini key in “Settings”.").to_owned();
                     self.notify(UiMessage::Copied { token, result: Err(text) });
                 }
             },
@@ -953,7 +989,7 @@ impl Documents {
                 };
                 match image {
                     Some(image) => self.page_ocr.read(&image, size, done),
-                    None => done(Err("Сторінку не вдалося намалювати.".into())),
+                    None => done(Err(tr!("Сторінку не вдалося намалювати.", "The page could not be drawn.").into())),
                 }
             }
             EngineEvent::Extracted(extracted) => self.on_extracted(extracted),
@@ -1037,7 +1073,7 @@ fn write_signed(targets: &Targets, document: &[u8], signed: &[u8]) -> Result<(),
             // Наш щойно створений файл: недописаним його не лишаємо.
             std::io::Write::write_all(&mut f, bytes).and_then(|()| f.sync_all()).inspect_err(|_| drop(fs::remove_file(path)))
         });
-        new.map_err(|e| format!("Не вдалося записати {}: {e}", path.file_name().unwrap_or_default().to_string_lossy()))
+        new.map_err(|e| trf!("Не вдалося записати {}: {e}", "Could not write {}: {e}", path.file_name().unwrap_or_default().to_string_lossy()))
     };
     if let Some(path) = &targets.document {
         write(path, document)?;
@@ -1081,7 +1117,7 @@ impl Handler for Documents {
             return Ok(json!({"pid": child.id()}));
         }
         let id = self.open(path);
-        self.activate();
+        let _ = self.activate();
         Ok(json!({"doc_id": &*id, "pid": std::process::id()}))
     }
 
@@ -1090,13 +1126,17 @@ impl Handler for Documents {
         if let Some(id) = dirty {
             // Чужа команда не має знищити правки: вирішує користувач.
             self.notify(UiMessage::CloseRequested(id));
-            self.activate();
+            let _ = self.activate();
             return true;
         }
         self.close(doc_id)
     }
 
-    fn activate(&self) {
+    fn activate(&self) -> Result<(), &'static str> {
+        // Інакше новий екземпляр вирішить, що вікно вже є, і завершиться разом із цим.
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err("shutting_down");
+        }
         if let Some(h) = self.window() {
             unsafe {
                 if IsIconic(h).as_bool() {
@@ -1105,6 +1145,7 @@ impl Handler for Documents {
                 let _ = SetForegroundWindow(h);
             }
         }
+        Ok(())
     }
 }
 

@@ -3,11 +3,11 @@
 //! `<user_dir>/updates/`: `staging` - завантажується, `ready` - перевірено й розпаковано,
 //! `applied` - уже встановлено, старі файли поруч із програмою ще треба прибрати.
 
-use crate::{branding, config, download};
+use crate::{branding, config, download, ipc_server, viewer::Spot};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Read},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     process::Command,
     sync::{
@@ -16,10 +16,12 @@ use std::{
         mpsc::{RecvTimeoutError, Sender, channel},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
+use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 
 /// Аргумент запуску нової версії: повернути документи з `restore_session.json`.
+/// Після `=` - номер процесу попередньої версії (до 0.1.3 його не було).
 pub const RESTORED_FLAG: &str = "--restored-after-update";
 /// Адреса локального сервера з релізом (для тестів).
 const URL_ENV: &str = "PDF_WORKSTATION_UPDATE_URL";
@@ -55,12 +57,19 @@ pub enum State {
 }
 
 #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Session {
     /// Шлях і номер сторінки, з нуля.
     pub documents: Vec<(PathBuf, usize)>,
     pub active: usize,
-    /// Чому оновлення не встановилося.
+    /// Чому оновлення не встановилося. Пишуть лише версії до 0.1.3.
     pub error: Option<String>,
+    /// Масштаб і місце на сторінці для кожного з `documents`.
+    pub spots: Vec<Option<Spot>>,
+    /// Лівий верхній кут і розмір вікна в пікселях; `None` - розгорнуте на весь екран.
+    pub window: Option<[i32; 4]>,
+    /// Було відкрито «Налаштування».
+    pub settings: bool,
 }
 
 impl Session {
@@ -72,14 +81,37 @@ impl Session {
         session
     }
 
-    /// Незбережений скан чи перенесений файл уже не відкрити.
-    pub fn paths(&self) -> Vec<PathBuf> {
-        self.documents.iter().map(|(p, _)| p.clone()).filter(|p| p.is_file()).collect()
-    }
-
     fn save(&self) -> io::Result<()> {
         fs::write(config::user_dir().join(SESSION), serde_json::to_string(self)?)
     }
+}
+
+/// Журнал оновлень: вікна в цей час немає, і побачити збій інакше ніде.
+fn log(text: &str) {
+    let dir = config::user_dir().join("logs");
+    let path = dir.join("update.log");
+    let _ = fs::create_dir_all(&dir);
+    let fresh = fs::metadata(&path).is_ok_and(|m| m.len() > 64 << 10);
+    if let Ok(mut file) = OpenOptions::new().create(true).write(true).append(!fresh).truncate(fresh).open(path) {
+        let _ = writeln!(file, "{} [{}] {}: {text}", ipc_server::now_ms(), std::process::id(), branding::VERSION);
+    }
+}
+
+/// Для нового процесу після оновлення: чекає, доки попередній зникне й віддасть свої документи та канал.
+/// Питати його, чи вікно вже є, не можна: він відповість «так» і завершиться.
+pub fn wait_for_previous<T>(flag: &str, take_over: impl Fn() -> Option<T>) -> Option<T> {
+    let start = Instant::now();
+    if let Some(pid) = flag.split_once('=').and_then(|(_, pid)| pid.parse().ok()) {
+        ipc_server::wait_exit(pid);
+    }
+    let lock = loop {
+        match take_over() {
+            None if start.elapsed() < Duration::from_secs(10) => thread::sleep(Duration::from_millis(10)),
+            result => break result,
+        }
+    };
+    log(&format!("запущено після оновлення, чекали {} мс, канал {}", start.elapsed().as_millis(), if lock.is_some() { "наш" } else { "зайнято" }));
+    lock
 }
 
 /// Спільне блокування, поки процес програми живий: файли підміняє лише останній з них.
@@ -137,6 +169,7 @@ impl Updater {
             let program = config::exe_dir().unwrap_or_default();
             clean(&updates, &program);
             if let Some(ready) = ready(&updates) {
+                stage(&updates);
                 set(State::Ready(ready));
             }
             let mut wait = FIRST_CHECK;
@@ -155,6 +188,9 @@ impl Updater {
                 let result = fetch(&source, &updates, &program, progress);
                 // Завантажена раніше версія лишається готовою, хоч би чим скінчилася ця перевірка.
                 let known = ready(&updates);
+                if known.is_some() {
+                    stage(&updates);
+                }
                 set(match (known, result) {
                     (Some(ready), _) => State::Ready(ready),
                     (None, Ok(true)) => State::Latest,
@@ -183,22 +219,46 @@ impl Updater {
         self.presence.alone(|| ()).is_some()
     }
 
-    /// Викликається, коли документи вже закрито. `restart` - сеанс, який треба повернути.
-    pub fn finish(&self, restart: Option<Session>) {
+    /// Встановлює готову версію, якщо вона є. Викликається, коли вікно вже закрито.
+    pub fn finish(&self) -> Result<(), String> {
         let updates = config::user_dir().join("updates");
+        let Some(ready) = ready(&updates) else { return Ok(()) };
+        let start = Instant::now();
         let install = || {
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
             install(&updates, &exe)
         };
-        let result = match self.presence.alone(install) {
-            Some(result) => result,
-            None => Err("відкрито інше вікно програми".into()),
-        };
-        if let Some(mut session) = restart {
-            session.error = result.err();
-            let _ = session.save();
-            if let Ok(exe) = std::env::current_exe() {
-                let _ = Command::new(exe).arg(RESTORED_FLAG).spawn();
+        let result = self.presence.alone(install).unwrap_or_else(|| Err(tr!("відкрито інше вікно програми", "another window of the program is open").into()));
+        let outcome = result.as_ref().map_or_else(|e| format!("не встановлено: {e}"), |()| "встановлено".into());
+        log(&format!("{} {outcome}, {} мс", ready.version, start.elapsed().as_millis()));
+        result
+    }
+
+    /// Встановлює й запускає нову версію, поки це вікно ще на екрані: її вікно матиме право стати наперед,
+    /// а якщо щось не вдасться, користувач не лишиться без програми. Після успіху вікно треба закрити.
+    pub fn restart(&self, session: &Session) -> Result<(), String> {
+        self.finish().map_err(|e| trf!("Оновлення не встановлено: {e}.", "The update was not installed: {e}."))?;
+        session.save().map_err(|e| trf!("Не вдалося зберегти перелік документів: {e}.", "Could not save the list of documents: {e}."))?;
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let mut left = 20;
+        loop {
+            match Command::new(&exe).arg(format!("{RESTORED_FLAG}={}", std::process::id())).spawn() {
+                Ok(child) => {
+                    log(&format!("запускаємо нову версію, процес {}", child.id()));
+                    // SAFETY: звичайний виклик; відмова означає лише, що вікно може стати позаду інших.
+                    let _ = unsafe { AllowSetForegroundWindow(child.id()) };
+                    return Ok(());
+                }
+                // Щойно записаний файл може перевіряти антивірус.
+                Err(e) if left > 0 => {
+                    log(&format!("нова версія не запускається: {e}"));
+                    left -= 1;
+                    thread::sleep(Duration::from_millis(250));
+                }
+                Err(e) => {
+                    let _ = Session::take();
+                    return Err(trf!("Нову версію встановлено, але Windows не дає її запустити: {e}. Закрийте програму й відкрийте її знову.", "The new version is installed, but Windows does not let it start: {e}. Close the program and open it again."));
+                }
             }
         }
     }
@@ -267,7 +327,7 @@ fn checksum<'a>(sums: &'a str, name: &str) -> Option<&'a str> {
 /// `Ok(true)` - готово або новіших версій немає, `Ok(false)` - завантажує інший процес.
 fn fetch(source: &Source, updates: &Path, program: &Path, progress: impl Fn(&str, u64)) -> Result<bool, String> {
     let Some(text) = download::text(&source.api)? else { return Ok(true) };
-    let release: Release = serde_json::from_str(&text).map_err(|_| "незрозуміла відповідь GitHub")?;
+    let release: Release = serde_json::from_str(&text).map_err(|_| tr!("незрозуміла відповідь GitHub", "unclear answer from GitHub"))?;
     let version = release.tag_name.trim_start_matches('v');
     let have = ready(updates).map_or_else(|| branding::VERSION.into(), |r| r.version);
     if !is_newer(version, &have) {
@@ -275,12 +335,12 @@ fn fetch(source: &Source, updates: &Path, program: &Path, progress: impl Fn(&str
     }
     // Перевіряємо заздалегідь, щоб не качати марно.
     let probe = program.join(format!("{}{NEW}", std::process::id()));
-    File::create_new(&probe).map_err(|_| "немає права змінювати файли в папці програми")?;
+    File::create_new(&probe).map_err(|_| tr!("немає права змінювати файли в папці програми", "no permission to change files in the program folder"))?;
     let _ = fs::remove_file(probe);
 
     let asset = |name: &str| {
         let url = release.assets.iter().find(|a| a.name == name).map(|a| a.browser_download_url.as_str());
-        url.filter(|u| u.starts_with(&source.files)).ok_or_else(|| format!("у релізі немає файлу {name}"))
+        url.filter(|u| u.starts_with(&source.files)).ok_or_else(|| trf!("у релізі немає файлу {name}", "the release has no file {name}"))
     };
     let name = format!("pdf_workstation-v{version}-windows-x64.zip");
     let (archive_url, sums_url) = (asset(&name)?, asset("SHA256SUMS.txt")?);
@@ -290,8 +350,8 @@ fn fetch(source: &Source, updates: &Path, program: &Path, progress: impl Fn(&str
     if lock.try_lock().is_err() {
         return Ok(false);
     }
-    let sums = download::text(sums_url)?.ok_or("у релізі немає контрольних сум")?;
-    let sum = checksum(&sums, &name).ok_or("у релізі немає контрольної суми архіву")?;
+    let sums = download::text(sums_url)?.ok_or(tr!("у релізі немає контрольних сум", "the release has no checksums"))?;
+    let sum = checksum(&sums, &name).ok_or(tr!("у релізі немає контрольної суми архіву", "the release has no checksum of the archive"))?;
 
     let staging = updates.join("staging");
     let _ = fs::remove_dir_all(&staging);
@@ -309,7 +369,7 @@ fn fetch(source: &Source, updates: &Path, program: &Path, progress: impl Fn(&str
         })?;
         download::unzip(&archive, &files, |_| true)?;
         if !files.join(PROGRAM).is_file() {
-            return Err("в архіві немає програми".into());
+            return Err(tr!("в архіві немає програми", "the archive does not contain the program").into());
         }
         let ready = Ready { version: version.into(), notes: release.body.clone().unwrap_or_default().trim().into() };
         fs::write(files.join(MARKER), serde_json::to_string(&ready).unwrap()).map_err(|e| e.to_string())?;
@@ -369,6 +429,31 @@ fn place(file: &Path, exe: &Path) -> PathBuf {
     if file == Path::new(PROGRAM) { exe.into() } else { exe.with_file_name("").join(file) }
 }
 
+/// Файли готової версії, які відрізняються від установлених, і їхні місця.
+fn changed(from: &Path, exe: &Path) -> io::Result<Vec<(PathBuf, PathBuf)>> {
+    let mut changed = Vec::new();
+    for file in files_in(from)? {
+        let (source, target) = (from.join(&file), place(&file, exe));
+        if !same_content(&source, &target)? {
+            changed.push((source, target));
+        }
+    }
+    Ok(changed)
+}
+
+/// Копіює нові файли поруч зі старими, щоб під час закриття лишилося тільки перейменувати.
+/// Не вдалося - не біда: `install` скопіює сам.
+fn stage(updates: &Path) {
+    let Ok(exe) = std::env::current_exe() else { return };
+    // Кілька вікон програми не мають писати ті самі файли одночасно.
+    let Ok(lock) = lock_file(&updates.join("download.lock")) else { return };
+    if lock.try_lock().is_ok()
+        && let Ok(files) = changed(&updates.join("ready"), &exe)
+    {
+        let _ = copy_beside(&files);
+    }
+}
+
 /// Встановлює готову версію. Немає чого встановлювати - теж успіх.
 fn install(updates: &Path, exe: &Path) -> Result<(), String> {
     let from = updates.join("ready");
@@ -376,31 +461,29 @@ fn install(updates: &Path, exe: &Path) -> Result<(), String> {
         return Ok(());
     }
     let text = |e: io::Error| e.to_string();
-    let mut changed = Vec::new();
-    for file in files_in(&from).map_err(text)? {
-        let (source, target) = (from.join(&file), place(&file, exe));
-        if !same_content(&source, &target).map_err(text)? {
-            changed.push((source, target));
-        }
-    }
-    replace(&changed).map_err(text)?;
+    replace(&changed(&from, exe).map_err(text)?).map_err(text)?;
     let applied = updates.join("applied");
     let _ = fs::remove_dir_all(&applied);
     fs::rename(&from, &applied).map_err(text)
 }
 
+fn copy_beside(files: &[(PathBuf, PathBuf)]) -> io::Result<()> {
+    files.iter().try_for_each(|(source, target)| {
+        let new = suffixed(target, NEW);
+        if same_content(source, &new)? {
+            return Ok(());
+        }
+        fs::create_dir_all(target.parent().unwrap_or(Path::new("")))?;
+        fs::copy(source, &new)?;
+        File::options().write(true).open(&new)?.sync_all()
+    })
+}
+
 /// Замінює всі файли або жодного. Довге копіювання йде до підміни, сама вона - лише перейменування:
 /// Windows дозволяє його й для програми, що працює.
 fn replace(files: &[(PathBuf, PathBuf)]) -> io::Result<()> {
-    let copy = || {
-        files.iter().try_for_each(|(source, target)| {
-            fs::create_dir_all(target.parent().unwrap_or(Path::new("")))?;
-            fs::copy(source, suffixed(target, NEW))?;
-            File::options().write(true).open(suffixed(target, NEW))?.sync_all()
-        })
-    };
     let mut swapped = Vec::new();
-    let result = copy().and_then(|()| {
+    let result = copy_beside(files).and_then(|()| {
         files.iter().try_for_each(|(_, target)| {
             let existed = target.exists();
             if existed {

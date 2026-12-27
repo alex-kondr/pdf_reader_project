@@ -618,7 +618,7 @@ impl Search {
     pub fn show(&mut self, ui: &mut Ui, pages: &Pages, at: usize, modules: &mut Modules) -> Vec<Answer> {
         let c = look::colors(ui);
         let mut answers = Vec::new();
-        if look::panel_title(ui, "Пошук", "Закрити (Esc)") {
+        if look::panel_title(ui, tr!("Пошук", "Search"), tr!("Закрити (Esc)", "Close (Esc)")) {
             answers.push(Answer::Close);
         }
         ui.add_space(6.0);
@@ -634,14 +634,14 @@ impl Search {
                 }
             });
         }
-        let field = egui::TextEdit::singleline(&mut self.query).id(id).hint_text("Слово або фраза");
+        let field = egui::TextEdit::singleline(&mut self.query).id(id).hint_text(tr!("Слово або фраза", "Word or phrase"));
         let field = ui.add(field.desired_width(f32::INFINITY).margin(egui::Margin::symmetric(9, 6)));
         if std::mem::take(&mut self.focus) {
             field.request_focus();
             select_all(ui, id, self.query.chars().count());
         }
-        let hint = "Шукати за змістом: знайдеться й те, що в документі сказано іншими словами";
-        if ui.checkbox(&mut self.by_meaning, "По контексту").on_hover_text(hint).changed() {
+        let hint = tr!("Шукати за змістом: знайдеться й те, що в документі сказано іншими словами", "Search by meaning: also finds what the document says in other words");
+        if ui.checkbox(&mut self.by_meaning, tr!("По контексту", "By meaning")).on_hover_text(hint).changed() {
             (self.listed, self.current, self.reach, self.chosen) = (None, None, Reach::default(), false);
             (self.jump, self.trouble, self.anchor) = (false, None, at);
             self.hits.clear();
@@ -675,20 +675,20 @@ impl Search {
         ui.horizontal(|ui| {
             let count = self.hits.len();
             let text = match self.position() {
-                Some(i) => format!("{} з {count}", i + 1),
+                Some(i) => trf!("{} з {count}", "{} of {count}", i + 1),
                 None if self.needle.is_empty() => String::new(),
-                None if finished => "Нічого не знайдено".into(),
-                None if self.reach == Reach::Stopped => "Поки нічого".into(),
-                None => "Шукаю...".into(),
+                None if finished => tr!("Нічого не знайдено", "Nothing found").into(),
+                None if self.reach == Reach::Stopped => tr!("Поки нічого", "Nothing yet").into(),
+                None => tr!("Шукаю...", "Searching...").into(),
             };
             ui.label(RichText::new(text).color(if count > 0 { c.text } else { c.weak }));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 ui.add_enabled_ui(count > 0, |ui| {
-                    if look::tool(ui, icons::RIGHT, None, "Наступний (Enter або F3)").clicked() {
+                    if look::tool(ui, icons::RIGHT, None, tr!("Наступний (Enter або F3)", "Next (Enter or F3)")).clicked() {
                         step = Some(false);
                     }
-                    if look::tool(ui, icons::LEFT, None, "Попередній (Shift+Enter або Shift+F3)").clicked() {
+                    if look::tool(ui, icons::LEFT, None, tr!("Попередній (Shift+Enter або Shift+F3)", "Previous (Shift+Enter or Shift+F3)")).clicked() {
                         step = Some(true);
                     }
                 });
@@ -700,44 +700,44 @@ impl Search {
 
         if self.needle.is_empty() {
             let hint = if self.by_meaning {
-                "Опишіть, що шукаєте, своїми словами. Наприклад: «коли платити за оренду»."
+                tr!("Опишіть, що шукаєте, своїми словами. Наприклад: «коли платити за оренду».", "Describe what you are looking for in your own words. For example: “when to pay the rent”.")
             } else {
-                "Текст сканів розпізнається на цьому комп'ютері, щойно ви почнете шукати."
+                tr!("Текст сканів розпізнається на цьому комп'ютері, щойно ви почнете шукати.", "The text of scans is recognized on this computer as soon as you start searching.")
             };
             ui.label(RichText::new(hint).color(c.weak));
         } else if let Some(trouble) = &self.trouble {
             ui.colored_label(c.warn.text, trouble);
-            if ui.button("Спробувати ще раз").clicked() {
+            if ui.button(tr!("Спробувати ще раз", "Try again")).clicked() {
                 self.trouble = None;
             }
         } else if self.by_meaning && !finished && self.reach == Reach::Stopped {
-            ui.label(RichText::new(format!("Ще не порівняно сторінок: {}", self.rest)).color(c.weak));
-            if ui.button("Продовжити").clicked() {
+            ui.label(RichText::new(trf!("Ще не порівняно сторінок: {}", "Pages not compared yet: {}", self.rest)).color(c.weak));
+            if ui.button(tr!("Продовжити", "Continue")).clicked() {
                 self.reach = Reach::All;
             }
         } else if !finished && !self.running() {
-            ui.label(RichText::new(format!("Ще не перевірено сканів: {}", self.rest)).color(c.weak));
+            ui.label(RichText::new(trf!("Ще не перевірено сканів: {}", "Scans not checked yet: {}", self.rest)).color(c.weak));
             ui.horizontal(|ui| {
-                if ui.button("Шукати далі").on_hover_text("До наступного збігу. Те саме робить Enter на останньому").clicked() {
+                if ui.button(tr!("Шукати далі", "Search on")).on_hover_text(tr!("До наступного збігу. Те саме робить Enter на останньому", "To the next match. Enter on the last one does the same")).clicked() {
                     self.look_further();
                 }
-                if ui.button("Знайти все").on_hover_text("Розпізнати решту сканів і показати всі збіги").clicked() {
+                if ui.button(tr!("Знайти все", "Find all")).on_hover_text(tr!("Розпізнати решту сканів і показати всі збіги", "Recognize the remaining scans and show all matches")).clicked() {
                     self.reach = Reach::All;
                 }
             });
         } else if !finished {
             let (text, share) = if checked < pages.len() {
-                (format!("Перевірено сторінок: {checked} з {}", pages.len()), checked as f32 / pages.len() as f32)
+                (trf!("Перевірено сторінок: {checked} з {}", "Pages checked: {checked} of {}", pages.len()), checked as f32 / pages.len() as f32)
             } else if done < scans {
-                (format!("Розпізнано сканів: {done} з {scans}"), done as f32 / scans as f32)
+                (trf!("Розпізнано сканів: {done} з {scans}", "Scans recognized: {done} of {scans}"), done as f32 / scans as f32)
             } else {
-                (format!("Порівняно сторінок: {compared} з {}", pages.len()), compared as f32 / pages.len() as f32)
+                (trf!("Порівняно сторінок: {compared} з {}", "Pages compared: {compared} of {}", pages.len()), compared as f32 / pages.len() as f32)
             };
             ui.add(egui::ProgressBar::new(share).desired_height(6.0).fill(c.accent));
             ui.horizontal(|ui| {
                 ui.label(RichText::new(text).color(c.weak));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("Зупинити").clicked() {
+                    if ui.small_button(tr!("Зупинити", "Stop")).clicked() {
                         (self.reach, self.jump) = (Reach::Stopped, false);
                     }
                 });
@@ -745,7 +745,7 @@ impl Search {
         }
         let failed = pages.iter().filter_map(|p| self.known.get(p)).filter(|k| k.scan == Scan::Failed).count();
         if failed > 0 && !self.needle.is_empty() {
-            ui.colored_label(c.warn.text, format!("Не вдалося розпізнати сторінок: {failed}"));
+            ui.colored_label(c.warn.text, trf!("Не вдалося розпізнати сторінок: {failed}", "Pages that could not be recognized: {failed}"));
         }
         answers.extend(self.lying(ui, pages));
         ui.add_space(6.0);
@@ -770,11 +770,11 @@ impl Search {
         if !sure.is_empty() {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                let text = if let [(i, ..)] = sure[..] { format!("Сторінка {} лежить нерівно", i + 1) } else { format!("Сторінок лежить нерівно: {}", sure.len()) };
+                let text = if let [(i, ..)] = sure[..] { trf!("Сторінка {} лежить нерівно", "Page {} is not upright", i + 1) } else { trf!("Сторінок лежить нерівно: {}", "Pages that are not upright: {}", sure.len()) };
                 ui.label(RichText::new(text).color(c.text));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let hint = "Текст на них уже знайдено й так. Файл зміниться лише після збереження, Ctrl+Z поверне все назад";
-                    if ui.small_button("Повернути").on_hover_text(hint).clicked() {
+                    let hint = tr!("Текст на них уже знайдено й так. Файл зміниться лише після збереження, Ctrl+Z поверне все назад", "Their text has been found anyway. The file changes only when you save it, and Ctrl+Z undoes everything");
+                    if ui.small_button(tr!("Повернути", "Rotate")).on_hover_text(hint).clicked() {
                         answer = Some(Answer::Turn(sure.iter().map(|p| (p.0, p.2)).collect()));
                     }
                 });
@@ -782,16 +782,16 @@ impl Search {
         }
         if let Some((i, page, turn, _)) = doubtful.first() {
             ui.add_space(4.0);
-            let how = if *turn == 2 { "догори дриґом" } else { "на боці" };
-            ui.label(RichText::new(format!("Здається, сторінка {} лежить {how}. Повернути?", i + 1)).color(c.text));
+            let how = if *turn == 2 { tr!("догори дриґом", "upside down") } else { tr!("на боці", "sideways") };
+            ui.label(RichText::new(trf!("Здається, сторінка {} лежить {how}. Повернути?", "Page {} seems to be {how}. Rotate it?", i + 1)).color(c.text));
             ui.horizontal(|ui| {
-                if ui.small_button("Повернути").clicked() {
+                if ui.small_button(tr!("Повернути", "Rotate")).clicked() {
                     answer = Some(Answer::Turn(vec![(*i, *turn)]));
                 }
-                if ui.small_button("Ні").clicked() {
+                if ui.small_button(tr!("Ні", "No")).clicked() {
                     self.declined.insert(*page);
                 }
-                if ui.small_button("Показати").clicked() {
+                if ui.small_button(tr!("Показати", "Show")).clicked() {
                     answer = Some(Answer::GoTo(*i));
                 }
             });
@@ -818,7 +818,7 @@ impl Search {
                 let Some(known) = pages.get(hit.page).and_then(|p| self.known.get(p)) else { continue };
                 let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
                 let selected = self.current.as_ref() == Some(hit);
-                let page = format!("Сторінка {}", hit.page + 1);
+                let page = trf!("Сторінка {}", "Page {}", hit.page + 1);
                 response.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListItem, true, selected, &page));
                 let inner = rect.shrink2(vec2(0.0, 2.0));
                 if selected || response.hovered() {

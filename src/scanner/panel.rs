@@ -70,13 +70,13 @@ impl Panel {
         egui::Modal::new(egui::Id::unique("scanners")).frame(look::modal(ctx)).show(ctx, |ui| {
             ui.set_width(470.0);
             let names = titles(&new.profiles);
-            ui.heading("Сканери");
+            ui.heading(tr!("Сканери", "Scanners"));
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
                 for (i, title) in names.iter().enumerate() {
                     ui.selectable_value(&mut self.selected, i, title);
                 }
-                let hint = "Додати на панель ще одну кнопку: для іншого сканера або з іншими налаштуваннями";
+                let hint = tr!("Додати на панель ще одну кнопку: для іншого сканера або з іншими налаштуваннями", "Add one more button to the panel: for another scanner or with other settings");
                 if ui.button("+").on_hover_text(hint).clicked() {
                     new.profiles.push(Profile::default());
                     self.selected = new.profiles.len() - 1;
@@ -103,18 +103,18 @@ impl Panel {
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 let ready = new.profiles.get(self.selected).filter(|p| !p.device.is_empty());
-                let button = look::primary(ui, "Сканувати");
+                let button = look::primary(ui, tr!("Сканувати", "Scan"));
                 if ui.add_enabled(ready.is_some() && !busy, button).clicked()
                     && let Some(profile) = ready
                 {
                     answers.push(Answer::Scan(profile.clone()));
                     close = true;
                 }
-                close |= ui.button("Закрити").clicked();
+                close |= ui.button(tr!("Закрити", "Close")).clicked();
                 // Остання кнопка лишається: сканувати має бути чим.
                 if new.profiles.len() > 1 {
-                    let hint = "Кнопка зникне з панелі разом з її налаштуваннями. Сам сканер лишиться доступним.";
-                    if ui.button("Прибрати сканер з панелі").on_hover_text(hint).clicked() {
+                    let hint = tr!("Кнопка зникне з панелі разом з її налаштуваннями. Сам сканер лишиться доступним.", "The button will disappear from the panel together with its settings. The scanner itself stays available.");
+                    if ui.button(tr!("Прибрати сканер з панелі", "Remove the scanner from the panel")).on_hover_text(hint).clicked() {
                         new.profiles.remove(self.selected);
                     }
                 }
@@ -137,14 +137,14 @@ impl Panel {
     fn devices_ui(&mut self, ui: &mut Ui, profile: &mut Profile, module: bool) -> bool {
         let mut network = false;
         ui.horizontal(|ui| {
-            ui.label("Назва кнопки:");
+            ui.label(tr!("Назва кнопки:", "Button name:"));
             let hint = profile.device_title();
             ui.add(egui::TextEdit::singleline(&mut profile.label).hint_text(hint).desired_width(260.0).char_limit(40))
-                .on_hover_text("Якщо нічого не вписати, кнопка називатиметься як сканер.");
+                .on_hover_text(tr!("Якщо нічого не вписати, кнопка називатиметься як сканер.", "If left empty, the button is named after the scanner."));
         });
         ui.add_space(4.0);
         let shown = match profile.device.as_str() {
-            "" => "Оберіть сканер".to_owned(),
+            "" => tr!("Оберіть сканер", "Choose a scanner").to_owned(),
             name => format!("{name} ({})", profile.driver.label()),
         };
         egui::ComboBox::from_id_salt("scanner").width(450.0).truncate().selected_text(shown).show_ui(ui, |ui| {
@@ -155,22 +155,22 @@ impl Panel {
                 }
             }
             if self.devices.is_empty() {
-                ui.label(RichText::new("Сканерів не знайдено").weak());
+                ui.label(RichText::new(tr!("Сканерів не знайдено", "No scanners found")).weak());
             }
         });
         ui.horizontal(|ui| {
-            self.again |= ui.add_enabled(self.searching.is_empty(), egui::Button::new("Оновити список")).clicked();
-            let hint = "Знайти мережеві сканери без драйвера (AirScan / eSCL).\n\
-                        Windows може запитати дозвіл брандмауера для модуля сканування: дозвольте приватні мережі.";
-            let button = egui::Button::new("Шукати в мережі");
+            self.again |= ui.add_enabled(self.searching.is_empty(), egui::Button::new(tr!("Оновити список", "Refresh the list"))).clicked();
+            let hint = tr!("Знайти мережеві сканери без драйвера (AirScan / eSCL).\n\
+                        Windows може запитати дозвіл брандмауера для модуля сканування: дозвольте приватні мережі.", "Find network scanners without a driver (AirScan / eSCL).\nWindows may ask for a firewall permission for the scanning module: allow private networks.");
+            let button = egui::Button::new(tr!("Шукати в мережі", "Search the network"));
             network = ui.add_enabled(module && self.searching.is_empty(), button).on_hover_text(hint).clicked();
             if !self.searching.is_empty() {
                 ui.spinner();
-                ui.label(RichText::new("Пошук сканерів...").weak());
+                ui.label(RichText::new(tr!("Пошук сканерів...", "Looking for scanners...")).weak());
             } else if !profile.device.is_empty() {
                 let searched = profile.driver != Driver::Escl || self.network_asked;
                 if searched && !self.devices.iter().any(|d| (d.driver, &d.name) == (profile.driver, &profile.device)) {
-                    ui.colored_label(ui.visuals().warn_fg_color, "Цього сканера зараз немає.");
+                    ui.colored_label(ui.visuals().warn_fg_color, tr!("Цього сканера зараз немає.", "This scanner is not available now."));
                 }
             }
         });
@@ -182,36 +182,36 @@ impl Panel {
 fn options_ui(ui: &mut Ui, profile: &mut Profile) {
     ui.add_space(6.0);
     egui::Grid::new("scan-options").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
-        ui.label("Джерело:");
+        ui.label(tr!("Джерело:", "Source:"));
         ui.horizontal(|ui| {
-            for (value, text) in [(Source::Glass, "Скло"), (Source::Feeder, "Автоподатчик"), (Source::Duplex, "Автоподатчик, з двох боків")] {
+            for (value, text) in [(Source::Glass, tr!("Скло", "Glass")), (Source::Feeder, tr!("Автоподатчик", "Feeder")), (Source::Duplex, tr!("Автоподатчик, з двох боків", "Feeder, both sides"))] {
                 ui.radio_value(&mut profile.source, value, text);
             }
         });
         ui.end_row();
-        ui.label("Колір:");
+        ui.label(tr!("Колір:", "Color:"));
         ui.horizontal(|ui| {
-            for (value, text) in [(Shades::Color, "Колір"), (Shades::Gray, "Відтінки сірого"), (Shades::BlackWhite, "Чорно-біле")] {
+            for (value, text) in [(Shades::Color, tr!("Колір", "Color")), (Shades::Gray, tr!("Відтінки сірого", "Grayscale")), (Shades::BlackWhite, tr!("Чорно-біле", "Black and white"))] {
                 ui.radio_value(&mut profile.shades, value, text);
             }
         });
         ui.end_row();
-        ui.label("Якість:");
+        ui.label(tr!("Якість:", "Quality:"));
         ui.horizontal(|ui| {
             for dpi in [150, 200, 300, 600] {
                 ui.radio_value(&mut profile.dpi, dpi, format!("{dpi} DPI"));
             }
         });
         ui.end_row();
-        ui.label("Сторінки:");
+        ui.label(tr!("Сторінки:", "Pages:"));
         ui.horizontal(|ui| {
-            for (value, text) in [(Place::End, "у кінець"), (Place::AfterCurrent, "після поточної"), (Place::NewDocument, "новий документ")] {
+            for (value, text) in [(Place::End, tr!("у кінець", "at the end")), (Place::AfterCurrent, tr!("після поточної", "after the current one")), (Place::NewDocument, tr!("новий документ", "new document"))] {
                 ui.radio_value(&mut profile.place, value, text);
             }
         });
         ui.end_row();
     });
-    ui.checkbox(&mut profile.skip_blank, "Пропускати порожні сторінки").on_hover_text("Пропущені сторінки можна повернути одразу після сканування.");
+    ui.checkbox(&mut profile.skip_blank, tr!("Пропускати порожні сторінки", "Skip blank pages")).on_hover_text(tr!("Пропущені сторінки можна повернути одразу після сканування.", "Skipped pages can be restored right after scanning."));
 }
 
 #[cfg(test)]

@@ -70,7 +70,7 @@ pub fn report_names(opened: &Path) -> [PathBuf; 2] {
         name.push(suffix);
         stem.with_file_name(name)
     };
-    [named(".pdf"), named("_з_протоколом.pdf")]
+    [named(".pdf"), named(tr!("_з_протоколом.pdf", "_with_report.pdf"))]
 }
 
 /// Куди записати власний підпис.
@@ -99,7 +99,7 @@ pub fn sign_targets(opened: &Path, format: Format, on_disk: bool) -> Targets {
             return Targets { sign, document: None, name: String::new() };
         }
     }
-    let suffixes = ["".to_owned(), "_підписано".to_owned()].into_iter().chain((2..).map(|i| format!("_підписано ({i})")));
+    let suffixes = ["".to_owned(), tr!("_підписано", "_signed").to_owned()].into_iter().chain((2..).map(|i| trf!("_підписано ({i})", "_signed ({i})")));
     let targets = suffixes.map(|suffix| {
         let base = with(&stem, &suffix);
         let pdf = with(&base, ".pdf");

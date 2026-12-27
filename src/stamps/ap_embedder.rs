@@ -8,7 +8,9 @@ use super::{
 use lopdf::{Dictionary, Document, IncrementalDocument, LoadOptions, Object, ObjectId, dictionary};
 use std::collections::HashMap;
 
-const NO_STAMP: &str = "На першій сторінці файлу немає штампа.";
+fn no_stamp() -> &'static str {
+    tr!("На першій сторінці файлу немає штампа.", "There is no stamp on the first page of the file.")
+}
 
 /// Матриця PDF: x' = a*x + c*y + e, y' = b*x + d*y + f.
 type Matrix = [f32; 6];
@@ -130,8 +132,8 @@ const OWN_KEYS: [&[u8]; 12] = [
 impl Template {
     /// `pdf` - одна сторінка, записана PDFium. `drawn` дає межі намальованого, якщо штамп - звичайний вміст сторінки.
     pub fn read(pdf: &[u8], slot: Slot, drawn: impl FnOnce() -> Option<Rect>) -> Result<Self, String> {
-        let mut doc = Document::load_mem(pdf).map_err(|e| format!("Не вдалося прочитати шаблон: {e}"))?;
-        let (page_id, page) = first_page(&doc).ok_or(NO_STAMP)?;
+        let mut doc = Document::load_mem(pdf).map_err(|e| trf!("Не вдалося прочитати шаблон: {e}", "Could not read the template: {e}"))?;
+        let (page_id, page) = first_page(&doc).ok_or(no_stamp())?;
         let page_box = page_box(&doc, page);
         // Шаблон могли зробити не на А4.
         let grid = Grid::of([page_box[2] - page_box[0], page_box[3] - page_box[1]]);
@@ -157,13 +159,13 @@ impl Template {
             };
             let popup = all.iter().find(is_mine).and_then(|(_, a)| Some(((*a).clone(), to_a4(rect(&doc, a, b"Rect")?))));
             let look = &doc.get_object(form).and_then(Object::as_stream).map_err(|e| e.to_string())?.dict;
-            let fit = fit(&doc, look, place).ok_or(NO_STAMP)?;
+            let fit = fit(&doc, look, place).ok_or(no_stamp())?;
             let stamp = annotation.clone();
             return Ok(Self { doc, stamp, popup, form, rect: place, fit });
         }
 
         // Штамп намальовано просто на сторінці: робимо з неї вигляд анотації.
-        let bounds = drawn().ok_or(NO_STAMP)?;
+        let bounds = drawn().ok_or(no_stamp())?;
         let mut look = dictionary! { "Type" => "XObject", "Subtype" => "Form", "BBox" => bounds.map(real).to_vec() };
         if let Some(resources) = inherited(&doc, page, b"Resources") {
             look.set("Resources", resources.clone());
@@ -173,7 +175,7 @@ impl Template {
         }
         let content = doc.get_page_content(page_id);
         let place = to_a4(bounds);
-        let fit = fit(&doc, &look, place).ok_or(NO_STAMP)?;
+        let fit = fit(&doc, &look, place).ok_or(no_stamp())?;
         let form = add_stream(&mut doc, look, content);
         let stamp = dictionary! { "Type" => "Annot", "Subtype" => "Stamp", "Name" => "Draft" };
         Ok(Self { doc, stamp, popup: None, form, rect: place, fit })
@@ -365,17 +367,16 @@ pub fn embed(
     font: &[u8],
     out: &mut impl std::io::Write,
 ) -> Result<(), String> {
-    const FAILED: &str = "Не вдалося додати штамп до документа";
     let options = LoadOptions {
         password: password.map(str::to_owned),
         filter: Some(without_images),
         ..Default::default()
     };
-    let old = Document::load_mem_with_options(&pdf, options).map_err(|e| format!("{FAILED}: {e}"))?;
+    let old = Document::load_mem_with_options(&pdf, options).map_err(|e| trf!("Не вдалося додати штамп до документа: {e}", "Could not add the stamp to the document: {e}"))?;
     if old.xref_start == 0 || old.is_encrypted() {
-        return Err(format!("{FAILED}: пошкоджена структура файлу."));
+        return Err(trf!("Не вдалося додати штамп до документа: пошкоджена структура файлу.", "Could not add the stamp to the document: the file structure is damaged."));
     }
-    let (id, page) = nth_page(&old, index).ok_or_else(|| format!("{FAILED}: немає сторінок."))?;
+    let (id, page) = nth_page(&old, index).ok_or_else(|| trf!("Не вдалося додати штамп до документа: немає сторінок.", "Could not add the stamp to the document: there are no pages."))?;
     let turn = inherited(&old, page, b"Rotate").and_then(|r| r.as_i64().ok()).unwrap_or(0);
     let turn = (turn / 90).rem_euclid(4);
     let area = page_box(&old, page);
@@ -394,7 +395,7 @@ pub fn embed(
     }
     page.set("Annots", annots);
     file.new_document.set_object(id, page);
-    file.save_to(out).map_err(|e| format!("{FAILED}: {e}"))
+    file.save_to(out).map_err(|e| trf!("Не вдалося додати штамп до документа: {e}", "Could not add the stamp to the document: {e}"))
 }
 
 /// Чи має перша сторінка вхідний штамп із номером.

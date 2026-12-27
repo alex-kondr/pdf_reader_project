@@ -64,13 +64,13 @@ pub fn history(model: &PageModel) -> (bool, bool) {
 pub fn tools(ui: &mut Ui, (undo, redo): (bool, bool), editable: bool) -> Option<PageAction> {
     let mut action = None;
     let all = [
-        (icons::UNDO, "Скасувати (Ctrl+Z)", undo, PageAction::Undo),
-        (icons::REDO, "Повернути (Ctrl+Y)", redo, PageAction::Redo),
-        (icons::LEFT_TURN, "Повернути ліворуч на 90°", true, PageAction::Rotate(3)),
-        (icons::RIGHT_TURN, "Повернути праворуч на 90°", true, PageAction::Rotate(1)),
-        (icons::TRASH, "Видалити сторінки (Delete)", true, PageAction::Delete),
-        (icons::EXPORT, "Зберегти вибрані сторінки в окремий PDF", true, PageAction::Extract),
-        (icons::PLUS, "Додати файли після вибраної сторінки", true, PageAction::AddFiles),
+        (icons::UNDO, tr!("Скасувати (Ctrl+Z)", "Undo (Ctrl+Z)"), undo, PageAction::Undo),
+        (icons::REDO, tr!("Повернути (Ctrl+Y)", "Redo (Ctrl+Y)"), redo, PageAction::Redo),
+        (icons::LEFT_TURN, tr!("Повернути ліворуч на 90°", "Rotate left 90°"), true, PageAction::Rotate(3)),
+        (icons::RIGHT_TURN, tr!("Повернути праворуч на 90°", "Rotate right 90°"), true, PageAction::Rotate(1)),
+        (icons::TRASH, tr!("Видалити сторінки (Delete)", "Delete pages (Delete)"), true, PageAction::Delete),
+        (icons::EXPORT, tr!("Зберегти вибрані сторінки в окремий PDF", "Save the selected pages to a separate PDF"), true, PageAction::Extract),
+        (icons::PLUS, tr!("Додати файли після вибраної сторінки", "Add files after the selected page"), true, PageAction::AddFiles),
     ];
     // Вимкнена кнопка - це окремий блок, а він сам на новий рядок не переходить.
     let columns = ((ui.available_width() / look::TOOL) as usize).max(1);
@@ -227,7 +227,7 @@ impl Thumbs {
         if self.dragging {
             ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
             if let Some(p) = pointer {
-                let text = format!("Сторінок: {}", self.selected.len());
+                let text = trf!("Сторінок: {}", "Pages: {}", self.selected.len());
                 let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("dragged-pages")));
                 let galley = painter.layout_no_wrap(text, FontId::proportional(13.0), Color32::WHITE);
                 let label = Rect::from_min_size(p + vec2(14.0, 10.0), galley.size() + vec2(12.0, 6.0));
@@ -306,7 +306,7 @@ impl Thumbs {
         let hovered = ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| whole.contains(p));
         if hovered && !self.dragging {
             let many = selected && self.selected.len() > 1;
-            let hint = if many { format!("Видалити вибрані сторінки: {}", self.selected.len()) } else { "Видалити сторінку".into() };
+            let hint = if many { trf!("Видалити вибрані сторінки: {}", "Delete the selected pages: {}", self.selected.len()) } else { tr!("Видалити сторінку", "Delete the page").into() };
             let button = ui.interact(bin, id.with("bin"), Sense::click()).on_hover_text(hint);
             let color = if button.hovered() { Color32::from_rgb(200, 40, 40) } else { Color32::from_gray(90) };
             ui.painter().rect_filled(bin, 4.0, color);
@@ -320,12 +320,12 @@ impl Thumbs {
         }
         response.context_menu(|ui| {
             for (text, action) in [
-                ("Повернути праворуч на 90°", PageAction::Rotate(1)),
-                ("Повернути ліворуч на 90°", PageAction::Rotate(3)),
-                ("Повернути на 180°", PageAction::Rotate(2)),
-                ("Зберегти в окремий PDF...", PageAction::Extract),
-                ("Додати файли після сторінки...", PageAction::AddFiles),
-                ("Видалити", PageAction::Delete),
+                (tr!("Повернути праворуч на 90°", "Rotate right 90°"), PageAction::Rotate(1)),
+                (tr!("Повернути ліворуч на 90°", "Rotate left 90°"), PageAction::Rotate(3)),
+                (tr!("Повернути на 180°", "Rotate 180°"), PageAction::Rotate(2)),
+                (tr!("Зберегти в окремий PDF...", "Save to a separate PDF..."), PageAction::Extract),
+                (tr!("Додати файли після сторінки...", "Add files after the page..."), PageAction::AddFiles),
+                (tr!("Видалити", "Delete"), PageAction::Delete),
             ] {
                 if ui.button(text).clicked() {
                     actions.push(action);

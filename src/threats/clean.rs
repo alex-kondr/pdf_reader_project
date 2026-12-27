@@ -3,7 +3,6 @@
 use super::Scanner;
 use lopdf::{Dictionary, Document, Object};
 
-const FAILED: &str = "Не вдалося створити безпечну копію";
 
 /// Дії, які щось запускають, надсилають або відкривають інший файл.
 const ACTIONS: [&[u8]; 9] =
@@ -15,18 +14,18 @@ const SHORT_KEYS: [&[u8]; 4] = [b"AA", b"JS", b"EF", b"AF"];
 const ANNOTATIONS: [&[u8]; 6] = [b"FileAttachment", b"RichMedia", b"Movie", b"Sound", b"Screen", b"3D"];
 
 pub fn clean(pdf: &[u8]) -> Result<Vec<u8>, String> {
-    let mut doc = Document::load_mem(pdf).map_err(|e| format!("{FAILED}: {e}."))?;
+    let mut doc = Document::load_mem(pdf).map_err(|e| trf!("Не вдалося створити безпечну копію: {e}.", "Could not create a safe copy: {e}."))?;
     if doc.is_encrypted() || doc.was_encrypted() {
-        return Err(format!("{FAILED}: документ зашифровано."));
+        return Err(trf!("Не вдалося створити безпечну копію: документ зашифровано.", "Could not create a safe copy: the document is encrypted."));
     }
     doc.objects.values_mut().for_each(|o| strip(o, 0));
     strip_dictionary(&mut doc.trailer, 0);
     doc.prune_objects();
     let mut out = Vec::new();
-    doc.save_to(&mut out).map_err(|e| format!("{FAILED}: {e}."))?;
+    doc.save_to(&mut out).map_err(|e| trf!("Не вдалося створити безпечну копію: {e}.", "Could not create a safe copy: {e}."))?;
     let mut scanner = Scanner::default();
     scanner.feed(&out);
-    if scanner.found.is_empty() { Ok(out) } else { Err(format!("{FAILED}: активний вміст не вдалося прибрати повністю.")) }
+    if scanner.found.is_empty() { Ok(out) } else { Err(trf!("Не вдалося створити безпечну копію: активний вміст не вдалося прибрати повністю.", "Could not create a safe copy: the active content could not be removed completely.")) }
 }
 
 fn strip(object: &mut Object, depth: usize) {

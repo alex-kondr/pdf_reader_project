@@ -104,11 +104,11 @@ fn version(path: &Path) -> Option<Version> {
 }
 
 fn read_template(api: &Pdfium, path: &Path, slot: Slot) -> Result<Template, String> {
-    let file = files::open_attached(path).map_err(|e| format!("Не вдалося прочитати файл: {e}"))?;
+    let file = files::open_attached(path).map_err(|e| trf!("Не вдалося прочитати файл: {e}", "Could not read the file: {e}"))?;
     let mut doc = OpenDocument::open_with(api, file, None, false)
-        .map_err(|_| "Файл захищено паролем, пошкоджено або це не PDF.".to_owned())?;
+        .map_err(|_| tr!("Файл захищено паролем, пошкоджено або це не PDF.", "The file is password protected, damaged or is not a PDF.").to_owned())?;
     let page = doc.export_page(api, 0);
-    let result = page.ok_or_else(|| "Не вдалося прочитати сторінку шаблону.".into()).and_then(|pdf| {
+    let result = page.ok_or_else(|| tr!("Не вдалося прочитати сторінку шаблону.", "Could not read the template page.").into()).and_then(|pdf| {
         // Малюємо лише вміст без повороту: у таких координатах живе вигляд штампа.
         Template::read(&pdf, slot, || doc.drawn_bounds(api))
     });
@@ -182,7 +182,7 @@ fn picture(api: &Pdfium, pdf: &[u8], rect: Rect, scale: [f32; 2]) -> Result<Pict
     let size = [(rect[2] - rect[0]) * scale[0], (rect[3] - rect[1]) * scale[1]];
     let fit = (MAX_SIDE / size[0].max(size[1])).min(1.0);
     let size = size.map(|v| ((v * fit).round() as u32).max(1));
-    let rgba = render_transparent(api, pdf, size).ok_or("Не вдалося намалювати штамп.")?;
+    let rgba = render_transparent(api, pdf, size).ok_or(tr!("Не вдалося намалювати штамп.", "Could not draw the stamp."))?;
     let clear = |row: &&[u8]| row.as_chunks::<4>().0.iter().all(|p| p[3] < 16);
     let rows = rgba.chunks_exact(size[0] as usize * 4).rev().take_while(clear).count();
     let empty = rows as f32 / size[1] as f32 * (rect[3] - rect[1]);
@@ -204,7 +204,7 @@ fn install(api: &Pdfium, slot: Slot, file: &Path, dir: &Path) -> Result<(), Stri
     };
     copy().map_err(|e| {
         let _ = files::remove(&temporary);
-        format!("Не вдалося зберегти шаблон: {e}")
+        trf!("Не вдалося зберегти шаблон: {e}", "Could not save the template: {e}")
     })
 }
 
@@ -304,7 +304,7 @@ impl SourceSet {
         stamping: &Stamping,
         stamps: &mut Stamps,
     ) -> Result<(), String> {
-        let missing = |slot: Slot| format!("Штамп «{}» не завантажено.", slot.name());
+        let missing = |slot: Slot| trf!("Штамп «{}» не завантажено.", "The “{}” stamp is not loaded.", slot.name());
         for placed in &stamping.stamps {
             stamps.load(api, placed.slot)?.ok_or_else(|| missing(placed.slot))?;
         }
@@ -342,7 +342,7 @@ impl SourceSet {
     }
 
     fn embed(&self, path: &Path, index: usize, items: &[Item], font: &[u8]) -> Result<(), String> {
-        let failed = |e: std::io::Error| format!("Не вдалося записати файл: {e}");
+        let failed = |e: std::io::Error| trf!("Не вдалося записати файл: {e}", "Could not write the file: {e}");
         let mut pdf = Vec::new();
         files::open_attached(path).and_then(|mut f| f.read_to_end(&mut pdf)).map_err(failed)?;
         // Новий вміст пишемо поруч: якщо він не складеться, вихідний файл іще потрібен.

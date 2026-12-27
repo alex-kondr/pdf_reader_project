@@ -67,15 +67,15 @@ impl Service {
 fn prepare(path: &Path, word: &mut Option<Word>) -> Result<Input, String> {
     let kind = File::open(path)
         .and_then(|mut f| sniffer::sniff(&mut f))
-        .map_err(|e| format!("не вдалося прочитати файл ({e})."))?;
+        .map_err(|e| trf!("не вдалося прочитати файл ({e}).", "could not read the file ({e})."))?;
     match kind {
         FileKind::Pdf => return Ok(Input { path: path.into(), temporary: false }),
         FileKind::Image | FileKind::Docx | FileKind::LegacyWord => {}
         FileKind::Unknown if auto_pair::has_extension(path, &["txt", "xml", "csv"]) => {}
         // Підписи розбирає `kep_crypto` ще до конвертації.
-        FileKind::Cms | FileKind::Asic | FileKind::Unknown => return Err("непідтримуваний тип файлу.".into()),
+        FileKind::Cms | FileKind::Asic | FileKind::Unknown => return Err(tr!("непідтримуваний тип файлу.", "unsupported file type.").into()),
     }
-    let output = temp_pdf().map_err(|e| format!("не вдалося створити тимчасовий файл ({e})."))?;
+    let output = temp_pdf().map_err(|e| trf!("не вдалося створити тимчасовий файл ({e}).", "could not create a temporary file ({e})."))?;
     let result = match kind {
         FileKind::Image => images::to_pdf(path, &output),
         FileKind::Unknown => text_to_pdf(path, &output),
@@ -99,9 +99,9 @@ pub fn temp_pdf() -> std::io::Result<PathBuf> {
 }
 
 fn text_to_pdf(path: &Path, output: &Path) -> Result<(), String> {
-    let bytes = fs::read(path).map_err(|e| format!("не вдалося прочитати файл ({e})."))?;
-    let text = pdf_writer::decode_text(&bytes).ok_or("непідтримуваний тип файлу.")?;
-    fs::write(output, pdf_writer::text_to_pdf(&text)?).map_err(|e| format!("не вдалося створити тимчасовий файл ({e})."))
+    let bytes = fs::read(path).map_err(|e| trf!("не вдалося прочитати файл ({e}).", "could not read the file ({e})."))?;
+    let text = pdf_writer::decode_text(&bytes).ok_or(tr!("непідтримуваний тип файлу.", "unsupported file type."))?;
+    fs::write(output, pdf_writer::text_to_pdf(&text)?).map_err(|e| trf!("не вдалося створити тимчасовий файл ({e}).", "could not create a temporary file ({e})."))
 }
 
 /// Word бачить лише файл, з якого прибрано зовнішні адреси.
@@ -119,7 +119,7 @@ fn word_to_pdf(path: &Path, output: &Path, word: &mut Option<Word>) -> Result<()
             Ok(started) => *word = Some(started),
             // Word не встановлено.
             Err(_) if libre_office().is_some() => return libre_office_to_pdf(path, output),
-            Err(e) => return Err(format!("для файлів Word потрібен Microsoft Word або LibreOffice ({e}).")),
+            Err(e) => return Err(trf!("для файлів Word потрібен Microsoft Word або LibreOffice ({e}).", "Word files need Microsoft Word or LibreOffice ({e}).")),
         }
     }
     let result = word.as_ref().map_or(Ok(()), |w| w.export_pdf(path, output));
@@ -161,14 +161,14 @@ fn file_url(path: &Path) -> String {
 
 fn libre_office_to_pdf(path: &Path, output: &Path) -> Result<(), String> {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let program = libre_office().ok_or("LibreOffice не знайдено.")?;
+    let program = libre_office().ok_or(tr!("LibreOffice не знайдено.", "LibreOffice was not found."))?;
     // Власна папка: LibreOffice сам називає результат за іменем джерела.
     let dir = output.with_extension("dir");
     let profile = dir.join("profile");
     let user = profile.join("user");
     fs::create_dir_all(&user)
         .and_then(|()| fs::write(user.join("registrymodifications.xcu"), LIBRE_OFFICE_SAFE))
-        .map_err(|e| format!("не вдалося створити тимчасовий файл ({e})."))?;
+        .map_err(|e| trf!("не вдалося створити тимчасовий файл ({e}).", "could not create a temporary file ({e})."))?;
     let run = Command::new(program)
         .arg(format!("-env:UserInstallation={}", file_url(&profile)))
         .args(["--headless", "--norestore", "--convert-to", "pdf", "--outdir"])
@@ -179,8 +179,8 @@ fn libre_office_to_pdf(path: &Path, output: &Path) -> Result<(), String> {
     let made = dir.join(path.with_extension("pdf").file_name().unwrap_or_default());
     let result = match run {
         Ok(_) if made.is_file() => fs::rename(&made, output).map_err(|e| e.to_string()),
-        Ok(status) => Err(format!("LibreOffice не зміг перетворити файл ({status}).")),
-        Err(e) => Err(format!("не вдалося запустити LibreOffice ({e}).")),
+        Ok(status) => Err(trf!("LibreOffice не зміг перетворити файл ({status}).", "LibreOffice could not convert the file ({status}).")),
+        Err(e) => Err(trf!("не вдалося запустити LibreOffice ({e}).", "could not start LibreOffice ({e}).")),
     };
     let _ = fs::remove_dir_all(dir);
     result

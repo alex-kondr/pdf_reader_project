@@ -17,11 +17,8 @@ use windows::{
     core::{HSTRING, PCWSTR, h},
 };
 
-/// Ідентифікатор у реєстрі, назва типу, розширення.
-const TYPES: [(&str, &str, &[&str]); 2] = [
-    ("PdfWorkstation.Pdf", "Документ PDF", &[".pdf"]),
-    ("PdfWorkstation.Signed", "Документ із КЕП", &[".p7s", ".asice"]),
-];
+/// Ідентифікатор у реєстрі, розширення.
+const TYPES: [(&str, &[&str]); 2] = [("PdfWorkstation.Pdf", &[".pdf"]), ("PdfWorkstation.Signed", &[".p7s", ".asice"])];
 const ROOT: &str = "Software";
 
 fn check(result: WIN32_ERROR) -> Result<(), String> {
@@ -58,9 +55,10 @@ fn command(exe: &Path) -> String {
 
 fn register_in(root: &str, exe: &Path) -> Result<(), String> {
     let app = format!("{root}\\{}", branding::APP_DATA_DIR);
-    set(&format!("{app}\\Capabilities"), "ApplicationName", branding::APP_NAME)?;
-    set(&format!("{app}\\Capabilities"), "ApplicationDescription", branding::TAGLINE)?;
-    for (id, title, extensions) in TYPES {
+    set(&format!("{app}\\Capabilities"), "ApplicationName", branding::app_name())?;
+    set(&format!("{app}\\Capabilities"), "ApplicationDescription", branding::tagline())?;
+    let titles = [tr!("Документ PDF", "PDF document"), tr!("Документ із КЕП", "Signed document")];
+    for ((id, extensions), title) in TYPES.into_iter().zip(titles) {
         let class = format!("{root}\\Classes\\{id}");
         set(&class, "", title)?;
         set(&format!("{class}\\DefaultIcon"), "", &format!("\"{}\",0", exe.display()))?;
@@ -82,7 +80,7 @@ fn unregister_in(root: &str) -> Result<(), String> {
     };
     value(format!("{root}\\RegisteredApplications"), branding::APP_DATA_DIR)?;
     tree(format!("{root}\\{}", branding::APP_DATA_DIR))?;
-    for (id, _, extensions) in TYPES {
+    for (id, extensions) in TYPES {
         for extension in extensions {
             value(format!("{root}\\Classes\\{extension}\\OpenWithProgids"), id)?;
         }

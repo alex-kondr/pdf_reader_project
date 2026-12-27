@@ -1,6 +1,6 @@
 //! settings.json та розташування користувацьких даних.
 
-use crate::{branding, scanner::ScanSettings, stamps::Slot};
+use crate::{branding, lang::Language, scanner::ScanSettings, stamps::Slot, viewer::Zoom};
 use kep_helper::Format;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -56,11 +56,27 @@ pub struct WindowGeometry {
     pub width: f32,
     pub height: f32,
     pub maximized: bool,
+    /// Лівий верхній кут і розмір разом із рамкою, у пікселях: повертається точно те, що залишив користувач.
+    #[serde(default)]
+    pub place: Option<[i32; 4]>,
+}
+
+/// З яким масштабом відкривати документ. Побажань самого файлу програма не читає.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OpenZoom {
+    /// Останній, який вибрав користувач.
+    #[default]
+    Last,
+    Auto,
+    FitWidth,
+    FitPage,
+    Actual,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub language: Language,
     pub theme: Theme,
     pub window_mode: WindowMode,
     pub pipe_name: String,
@@ -68,6 +84,8 @@ pub struct Settings {
     /// Модель для ШІ-OCR. Псевдонім `latest` переживає вимкнення старих версій.
     pub gemini_model: String,
     pub window: WindowGeometry,
+    pub open_zoom: OpenZoom,
+    pub last_zoom: Zoom,
     pub drop_mode: DropMode,
     /// Чи показувати панель мініатюр.
     pub thumbnails: bool,
@@ -168,12 +186,16 @@ impl Default for StampSettings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            // Файл без цього поля лишився від версій, які знали тільки українську.
+            language: Language::Ukrainian,
             theme: Theme::System,
             window_mode: WindowMode::Tabs,
             pipe_name: branding::DEFAULT_PIPE_NAME.into(),
             texture_cache_mb: 256,
             gemini_model: "gemini-flash-latest".into(),
-            window: WindowGeometry { width: 1200.0, height: 860.0, maximized: false },
+            window: WindowGeometry { width: 1200.0, height: 860.0, maximized: false, place: None },
+            open_zoom: OpenZoom::Last,
+            last_zoom: Zoom::Auto,
             drop_mode: DropMode::Ask,
             thumbnails: true,
             mail_limit_mb: 2.85,
@@ -264,13 +286,24 @@ pub fn exe_dir() -> Option<PathBuf> {
 }
 
 impl Settings {
+    /// Масштаб для щойно відкритого документа.
+    pub fn zoom(&self) -> Zoom {
+        match self.open_zoom {
+            OpenZoom::Last => self.last_zoom,
+            OpenZoom::Auto => Zoom::Auto,
+            OpenZoom::FitWidth => Zoom::FitWidth,
+            OpenZoom::FitPage => Zoom::FitPage,
+            OpenZoom::Actual => Zoom::Custom(1.0),
+        }
+    }
+
     pub fn load() -> Self {
         Self::load_from(&user_dir())
     }
 
     fn load_from(dir: &Path) -> Self {
         let path = dir.join("settings.json");
-        let Ok(text) = fs::read_to_string(&path) else { return Self::default() };
+        let Ok(text) = fs::read_to_string(&path) else { return Self { language: Language::detect(), ..Self::default() } };
         serde_json::from_str(&text).unwrap_or_else(|_| {
             // Пошкоджений файл не затираємо мовчки: лишаємо копію.
             let _ = fs::copy(&path, dir.join("settings.json.bad"));
@@ -300,6 +333,17 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn document_opens_with_the_chosen_zoom() {
+        let mut s = Settings { last_zoom: Zoom::Custom(1.1), ..Settings::default() };
+        assert_eq!(s.zoom(), Zoom::Custom(1.1));
+        s.open_zoom = OpenZoom::FitPage;
+        assert_eq!(s.zoom(), Zoom::FitPage);
+        // Файл налаштувань попередніх версій.
+        let old: Settings = serde_json::from_str(r#"{"window":{"width":900.0,"height":700.0,"maximized":true}}"#).unwrap();
+        assert_eq!((old.zoom(), old.window.place, old.window.maximized), (Zoom::Auto, None, true));
+    }
 
     fn temp(name: &str) -> PathBuf {
         let dir = env::temp_dir().join(format!("pdfws-cfg-{name}-{}", std::process::id()));

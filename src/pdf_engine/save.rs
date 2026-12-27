@@ -16,7 +16,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const WRITE_FAILED: &str = "Не вдалося записати файл";
 
 /// Однаковий шлях без урахування регістру, як у Windows.
 pub fn same_path(a: &Path, b: &Path) -> bool {
@@ -72,7 +71,7 @@ impl SourceSet {
     ) -> Result<(), String> {
         let own = self.path.as_deref().is_some_and(|p| same_path(p, target));
         if own && copy {
-            return Err("Цей файл зараз відкрито. Оберіть іншу назву.".into());
+            return Err(tr!("Цей файл зараз відкрито. Оберіть іншу назву.", "This file is open right now. Choose another name.").into());
         }
         let temporary = files::temporary(target);
         let written = match stamps {
@@ -95,11 +94,11 @@ impl SourceSet {
     }
 
     pub(super) fn write(&mut self, api: &Pdfium, pages: &[Page], path: &Path, copy: bool) -> Result<(), String> {
-        let main = self.sources.get(&0).ok_or("Документ закрито.")?;
+        let main = self.sources.get(&0).ok_or(tr!("Документ закрито.", "The document is closed."))?;
         if pages == &main_pages(main.sizes.len())[..] {
-            let file = files::create(path).map_err(|e| format!("{WRITE_FAILED}: {e}"))?;
+            let file = files::create(path).map_err(|e| trf!("Не вдалося записати файл: {e}", "Could not write the file: {e}"))?;
             // Без змін - байт у байт, щоб не зламати вбудований підпис.
-            return copy_bytes(main.file(), main.file_size, file).map_err(|e| format!("{WRITE_FAILED}: {e}"));
+            return copy_bytes(main.file(), main.file_size, file).map_err(|e| trf!("Не вдалося записати файл: {e}", "Could not write the file: {e}"));
         }
         let draft = self.compose(api, pages, copy)?;
         self.write_draft(api, draft, path, pages.len(), !copy)
@@ -111,7 +110,7 @@ impl SourceSet {
             Ok(file) => file,
             Err(e) => {
                 draft.close(api);
-                return Err(format!("{WRITE_FAILED}: {e}"));
+                return Err(trf!("Не вдалося записати файл: {e}", "Could not write the file: {e}"));
             }
         };
         let mut out = FileWrite { version: 1, write_block, out: BufWriter::with_capacity(1 << 20, file), error: None };
@@ -120,11 +119,11 @@ impl SourceSet {
         draft.close(api);
         let flushed = out.out.flush().and_then(|()| out.out.get_ref().sync_all());
         if let Some(e) = out.error.or(flushed.err()) {
-            return Err(format!("{WRITE_FAILED}: {e}"));
+            return Err(trf!("Не вдалося записати файл: {e}", "Could not write the file: {e}"));
         }
         drop(out.out);
         if !saved {
-            return Err(format!("{WRITE_FAILED}: PDFium не зміг скласти документ."));
+            return Err(trf!("Не вдалося записати файл: PDFium не зміг скласти документ.", "Could not write the file: PDFium could not assemble the document."));
         }
         self.check(api, path, pages, locked)
     }
@@ -133,16 +132,16 @@ impl SourceSet {
     pub(super) fn check(&self, api: &Pdfium, path: &Path, pages: usize, locked: bool) -> Result<(), String> {
         let password = self.password.as_deref().filter(|_| locked);
         let check = files::open_shared(path)
-            .map_err(|e| format!("{WRITE_FAILED}: {e}"))
-            .and_then(|f| OpenDocument::open(api, f, password).map_err(|_| format!("{WRITE_FAILED}: перевірка не пройшла.")))?;
+            .map_err(|e| trf!("Не вдалося записати файл: {e}", "Could not write the file: {e}"))
+            .and_then(|f| OpenDocument::open(api, f, password).map_err(|_| trf!("Не вдалося записати файл: перевірка не пройшла.", "Could not write the file: verification failed.")))?;
         let count = check.sizes.len();
         check.close(api);
-        if count == pages { Ok(()) } else { Err(format!("{WRITE_FAILED}: перевірка не пройшла.")) }
+        if count == pages { Ok(()) } else { Err(trf!("Не вдалося записати файл: перевірка не пройшла.", "Could not write the file: verification failed.")) }
     }
 
     /// Складає сторінки. Окрема копія починається з порожнього документа, щоб не нести зайвого.
     pub(super) fn compose(&self, api: &Pdfium, pages: &[Page], copy: bool) -> Result<Draft, String> {
-        let failed = || "Не вдалося скласти сторінки документа.".to_owned();
+        let failed = || tr!("Не вдалося скласти сторінки документа.", "Could not assemble the pages of the document.").to_owned();
         let main = self.sources.get(&0).ok_or_else(failed)?;
         let draft = if copy || pages.iter().all(|p| p.source != 0) {
             // SAFETY: новий документ закриває `Draft::close`.
@@ -228,7 +227,7 @@ impl SourceSet {
                 }
                 Err(e) => {
                     let text = if let OpenError::Failed(e) = e { e } else { String::new() };
-                    return Err(format!("Не вдалося знову відкрити {}. {text}", target.display()));
+                    return Err(trf!("Не вдалося знову відкрити {}. {text}", "Could not reopen {}. {text}", target.display()));
                 }
             }
         }
@@ -239,7 +238,7 @@ impl SourceSet {
 pub(super) fn replace(from: &Path, to: &Path) -> Result<(), String> {
     files::rename(from, to).map_err(|e| {
         let shown = PathBuf::from(to.file_name().unwrap_or_default());
-        format!("Не вдалося записати {}: файл відкрито в іншій програмі або захищено від запису ({e}).", shown.display())
+        trf!("Не вдалося записати {}: файл відкрито в іншій програмі або захищено від запису ({e}).", "Could not write {}: the file is open in another program or is write-protected ({e}).", shown.display())
     })
 }
 

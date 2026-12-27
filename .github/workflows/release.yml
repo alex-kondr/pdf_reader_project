@@ -5,7 +5,7 @@ name: release
 on:
   push:
     branches: [main]
-    paths-ignore: ['**.md', '**.txt']
+    paths-ignore: ['**.md', '**.txt', 'site/**', '.github/workflows/pages.yml']
     tags: ['v*']
 permissions:
   contents: write

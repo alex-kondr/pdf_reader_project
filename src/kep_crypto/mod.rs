@@ -11,6 +11,7 @@ pub mod visual_badge;
 
 use crate::{
     config::{KepSettings, KeyKind},
+    lang,
     page_editor::converters,
     pdf_engine::{
         Input,
@@ -116,7 +117,7 @@ fn file_name(path: &Path) -> String {
 }
 
 fn read(path: &Path) -> Result<Vec<u8>, Refusal> {
-    fs::read(path).map_err(|e| Refusal::Failed(format!("Не вдалося прочитати {}: {e}", file_name(path))))
+    fs::read(path).map_err(|e| Refusal::Failed(trf!("Не вдалося прочитати {}: {e}", "Could not read {}: {e}", file_name(path))))
 }
 
 struct Content {
@@ -135,7 +136,7 @@ fn verify(client: &mut Client, sign: &[u8], original: Option<&[u8]>, online: boo
     match client.ask(&Request::Verify { asic, online }, &blobs)? {
         (Response::OriginalNeeded, _) => Ok(Verified::OriginalNeeded),
         (Response::Verified { signers, names }, files) if !signers.is_empty() => Ok(Verified::Files { signers, names, files }),
-        _ => Err(Refusal::Failed("У файлі немає жодного підпису.".into())),
+        _ => Err(Refusal::Failed(tr!("У файлі немає жодного підпису.", "There are no signatures in the file.").into())),
     }
 }
 
@@ -286,7 +287,7 @@ fn show(converter: &converters::Service, content: &Content, beside: Option<&Path
 
 fn report(checked: Checked) -> Result<(Input, Summary), String> {
     let pdf = report_page::render(&Fonts::load()?, &checked)?;
-    let failed = |e: std::io::Error| format!("Не вдалося створити сторінку протоколу: {e}");
+    let failed = |e: std::io::Error| trf!("Не вдалося створити сторінку протоколу: {e}", "Could not create the report page: {e}");
     let path = converters::temp_pdf().map_err(failed)?;
     fs::write(&path, pdf).map_err(failed)?;
     Ok((Input { path, temporary: true }, summary(&checked.signers)))
@@ -305,16 +306,16 @@ fn summary(signers: &[Signer]) -> Summary {
             worst = s;
         }
     }
-    let name = if worst.name.is_empty() { "невідомий підписувач" } else { &worst.name };
-    let more = if signers.len() > 1 { format!(" та ще {}", signers.len() - 1) } else { String::new() };
+    let name = if worst.name.is_empty() { tr!("невідомий підписувач", "unknown signer") } else { &worst.name };
+    let more = if signers.len() > 1 { trf!(" та ще {}", " and {} more", signers.len() - 1) } else { String::new() };
     let text = match worst.status {
         Status::Valid => {
-            let title = if signers.iter().all(|s| s.qualified) { "КЕП перевірено" } else { "Підпис перевірено" };
+            let title = if signers.iter().all(|s| s.qualified) { tr!("КЕП перевірено", "Qualified signature verified") } else { tr!("Підпис перевірено", "Signature verified") };
             let date = worst.time.map(|t| format!(", {}", report_page::date_text(&t))).unwrap_or_default();
             format!("{title}: {name}{more} ({}{date})", worst.issuer)
         }
-        Status::Unconfirmed => format!("Підпис не підтверджено: {name}{more}. {}", worst.note),
-        Status::Invalid => format!("ПІДПИС НЕВІРНИЙ: {name}. {}", worst.note),
+        Status::Unconfirmed => trf!("Підпис не підтверджено: {name}{more}. {}", "Signature not confirmed: {name}{more}. {}", lang::helper(&worst.note)),
+        Status::Invalid => trf!("ПІДПИС НЕВІРНИЙ: {name}. {}", "INVALID SIGNATURE: {name}. {}", lang::helper(&worst.note)),
     };
     Summary { status: worst.status, text }
 }
@@ -368,7 +369,7 @@ pub fn open_key(client: &mut Client, profile: &KepSettings, password: Zeroizing<
     let key = match profile.key {
         KeyKind::File => {
             let path = Path::new(&profile.key_path);
-            blobs.push(Zeroizing::new(fs::read(path).map_err(|e| failed(format!("Не вдалося прочитати файл ключа: {e}")))?));
+            blobs.push(Zeroizing::new(fs::read(path).map_err(|e| failed(trf!("Не вдалося прочитати файл ключа: {e}", "Could not read the key file: {e}")))?));
             blobs.extend(certificates_beside(path).into_iter().map(Zeroizing::new));
             Key::File { alias: Some(profile.key_alias.clone()).filter(|a| !a.is_empty()) }
         }
@@ -378,7 +379,7 @@ pub fn open_key(client: &mut Client, profile: &KepSettings, password: Zeroizing<
     let blobs: Vec<&[u8]> = blobs.iter().map(|b| &b[..]).collect();
     match client.ask(&Request::OpenKey { key, password, authority }, &blobs)? {
         (Response::Owner(owner), _) => Ok(*owner),
-        _ => Err(failed("Неочікувана відповідь бібліотеки підпису.".into())),
+        _ => Err(failed(tr!("Неочікувана відповідь бібліотеки підпису.", "Unexpected answer from the signature library.").into())),
     }
 }
 
@@ -390,12 +391,12 @@ pub fn close_key(client: &mut Client) {
 pub fn sign(client: &mut Client, document: &[u8], format: Format, name: &str, timestamp: bool) -> Result<Zeroizing<Vec<u8>>, Failure> {
     let failed = |text: &str| Failure { trouble: Trouble::Other, text: text.into() };
     let request = Request::Sign { format, name: name.into(), timestamp };
-    let signed = client.ask(&request, &[document])?.1.into_iter().next().ok_or_else(|| failed("Бібліотека не повернула підпису."))?;
+    let signed = client.ask(&request, &[document])?.1.into_iter().next().ok_or_else(|| failed(tr!("Бібліотека не повернула підпису.", "The library did not return a signature.")))?;
     let original = (format == Format::Detached).then_some(document);
     let same = |files: &Blobs| original.is_some() || files.iter().any(|f| f[..] == *document);
     match verify(client, &signed, original, false) {
         Ok(Verified::Files { signers, files, .. }) if !is_bad(&signers) && same(&files) => Ok(signed),
-        _ => Err(failed("Створений підпис не пройшов перевірки, файл не записано.")),
+        _ => Err(failed(tr!("Створений підпис не пройшов перевірки, файл не записано.", "The new signature did not pass verification, the file was not written."))),
     }
 }
 

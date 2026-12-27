@@ -1,6 +1,6 @@
 //! Зв'язок із процесом `kep_helper.exe`, який тримає 32-бітну бібліотеку `EUSignCP.dll`.
 
-use crate::config;
+use crate::{config, lang};
 use kep_helper::{Authority, Blobs, Failure, Request, Response, Trouble, receive, send};
 use std::{
     fs,
@@ -20,8 +20,10 @@ const SOURCE: &str = "https://iit.com.ua/download/productfiles";
 /// Довше бібліотека не працює навіть без зв'язку; далі вважаємо, що вона зависла.
 const PATIENCE: Duration = Duration::from_secs(180);
 
-pub const NO_LIBRARY: &str = "Для роботи з КЕП потрібна безкоштовна програма «ІІТ Користувач ЦСК-1». \
-    Її можна завантажити в «Налаштування» → «Додаткові модулі».";
+pub fn no_library() -> &'static str {
+    tr!("Для роботи з КЕП потрібна безкоштовна програма «ІІТ Користувач ЦСК-1». \
+    Її можна завантажити в «Налаштування» → «Додаткові модулі».", "Electronic signatures need the free program “ІІТ Користувач ЦСК-1”. You can download it in “Settings” → “Additional modules”.")
+}
 
 /// Сертифікати й параметри бібліотеки.
 pub fn default_store() -> PathBuf {
@@ -103,8 +105,8 @@ impl Client {
 
     fn start(&self) -> Result<Running, Failure> {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let library = library().ok_or_else(|| other(NO_LIBRARY))?;
-        seed(&self.store).map_err(|e| other(format!("Не вдалося підготувати сховище сертифікатів: {e}")))?;
+        let library = library().ok_or_else(|| other(no_library()))?;
+        seed(&self.store).map_err(|e| other(trf!("Не вдалося підготувати сховище сертифікатів: {e}", "Could not prepare the certificate storage: {e}")))?;
         let program = helper();
         let mut child = Command::new(&program)
             .stdin(Stdio::piped())
@@ -112,8 +114,8 @@ impl Client {
             .stderr(Stdio::null())
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
-            .map_err(|e| other(format!("Не вдалося запустити {}: {e}", program.display())))?;
-        let (input, output) = child.stdin.take().zip(child.stdout.take()).ok_or_else(|| other("Немає зв'язку з kep_helper.exe."))?;
+            .map_err(|e| other(trf!("Не вдалося запустити {}: {e}", "Could not start {}: {e}", program.display())))?;
+        let (input, output) = child.stdin.take().zip(child.stdout.take()).ok_or_else(|| other(tr!("Немає зв'язку з kep_helper.exe.", "No connection with kep_helper.exe.")))?;
         let (tx, replies) = channel();
         // Окремий потік читання, щоб зависла бібліотека не зупинила нас назавжди.
         thread::spawn(move || {
@@ -127,7 +129,7 @@ impl Client {
         let mut running = Running { child, input: BufWriter::new(input), replies };
         let start = Request::Start { library, store: self.store.clone(), authorities: authorities(&self.store) };
         match exchange(&mut running, &start, &[])? {
-            (Response::Failed(e), _) => Err(e),
+            (Response::Failed(e), _) => Err(Failure { text: lang::helper(&e.text), ..e }),
             _ => Ok(running),
         }
     }
@@ -148,7 +150,7 @@ impl Client {
         let (reply, blobs) = exchange(&mut running, request, blobs)?;
         self.running = Some(running);
         match reply {
-            Response::Failed(e) => Err(e),
+            Response::Failed(e) => Err(Failure { text: lang::helper(&e.text), ..e }),
             reply => Ok((reply, blobs)),
         }
     }
@@ -159,29 +161,29 @@ impl Client {
             ureq::get(format!("{SOURCE}/{name}"))
                 .call()
                 .and_then(|mut r| r.body_mut().with_config().limit(32 << 20).read_to_vec())
-                .map_err(|e| format!("Не вдалося завантажити {name}: {e}"))
+                .map_err(|e| trf!("Не вдалося завантажити {name}: {e}", "Could not download {name}: {e}"))
         };
         let (list, certificates) = (get("CAs.json")?, get("CACertificates.p7b")?);
         let known = serde_json::from_slice::<Vec<Authority>>(&list).is_ok_and(|a| !a.is_empty());
         if !known || certificates.first() != Some(&0x30) {
-            return Err("Сервер iit.com.ua повернув непридатні дані.".into());
+            return Err(tr!("Сервер iit.com.ua повернув непридатні дані.", "The iit.com.ua server returned unusable data.").into());
         }
         self.running = None;
         let store = &self.store;
         fs::create_dir_all(store.join("certificates"))
             .and_then(|()| write_new(&store.join(AUTHORITIES_FILE), &list))
             .and_then(|()| write_new(&store.join("certificates/CACertificates.p7b"), &certificates))
-            .map_err(|e| format!("Не вдалося зберегти сертифікати: {e}"))
+            .map_err(|e| trf!("Не вдалося зберегти сертифікати: {e}", "Could not save the certificates: {e}"))
     }
 }
 
 fn exchange(running: &mut Running, request: &Request, blobs: &[&[u8]]) -> Result<(Response, Blobs), Failure> {
     match send(&mut running.input, request, blobs) {
-        Err(e) if e.kind() == io::ErrorKind::FileTooLarge => return Err(other("Файл завеликий для бібліотеки підпису.")),
+        Err(e) if e.kind() == io::ErrorKind::FileTooLarge => return Err(other(tr!("Файл завеликий для бібліотеки підпису.", "The file is too large for the signature library."))),
         // Процес уже завершився: про це скаже й читання.
         _ => {}
     }
-    running.replies.recv_timeout(PATIENCE).map_err(|_| other("Бібліотека підпису перестала відповідати. Спробуйте ще раз."))
+    running.replies.recv_timeout(PATIENCE).map_err(|_| other(tr!("Бібліотека підпису перестала відповідати. Спробуйте ще раз.", "The signature library stopped responding. Try again.")))
 }
 
 #[cfg(test)]

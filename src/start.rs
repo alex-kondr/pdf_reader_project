@@ -2,6 +2,7 @@
 
 use crate::{
     kep_crypto::now,
+    lang::{self, Language},
     look::{self, icons},
     recent::{List, Recent, when},
 };
@@ -16,6 +17,9 @@ pub enum Answer {
     /// Вибрати документ і одразу відкрити вікно друку.
     Print,
     Recent(PathBuf),
+    Speak(Language),
+    /// Показати список змін.
+    Changes,
 }
 
 #[derive(Default)]
@@ -36,9 +40,9 @@ impl Start {
                 // Стрічка гортання лишається біля краю вікна, а вміст - із полем.
                 let width = (ui.available_width() - f32::from(side)).min(1240.0);
                 ui.set_max_width(width);
-                self.header(ui, !recent.0.is_empty());
+                answer = self.header(ui, !recent.0.is_empty());
                 ui.add_space(16.0);
-                answer = cards(ui, width, scanner);
+                answer = answer.take().or(cards(ui, width, scanner));
                 ui.add_space(22.0);
                 let chosen = self.documents(ui, recent, remember);
                 answer = answer.take().or(chosen);
@@ -48,23 +52,28 @@ impl Start {
         answer
     }
 
-    fn header(&mut self, ui: &mut Ui, searchable: bool) {
+    fn header(&mut self, ui: &mut Ui, searchable: bool) -> Option<Answer> {
         let weak = look::colors(ui).weak;
         let title = |ui: &mut Ui| {
             ui.vertical(|ui| {
-                ui.label(look::bold("З чого почнемо?", 28.0));
-                ui.label(RichText::new("Перетягніть файл у будь-яке місце вікна").color(weak));
+                ui.label(look::bold(tr!("З чого почнемо?", "Where do we start?"), 28.0));
+                ui.label(RichText::new(tr!("Перетягніть файл у будь-яке місце вікна", "Drop a file anywhere in the window")).color(weak));
             });
         };
-        if !searchable {
-            return title(ui);
-        }
+        // Назва іншої мови - нею самою, щоб перемикач упізнав і той, хто не розуміє решти вікна.
+        let links = |ui: &mut Ui| {
+            let other = lang::current().other();
+            let speak = look::tool(ui, icons::GLOBE, Some(other.name()), tr!("Switch the interface to English", "Перемкнути інтерфейс на українську")).clicked();
+            let changes = look::tool(ui, icons::NEWS, Some(tr!("Що нового", "What's new")), tr!("Зміни в кожній версії програми", "Changes in every version of the program")).clicked();
+            if speak { Some(Answer::Speak(other)) } else { changes.then_some(Answer::Changes) }
+        };
+        let mut answer = None;
         let field = |ui: &mut Ui, text: &mut String, width: f32| {
             let c = look::colors(ui);
             Frame::new().fill(c.field).stroke(Stroke::new(1.0, c.line)).corner_radius(10).inner_margin(Margin::symmetric(10, 4)).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     look::picture(ui, 18.0, icons::SEARCH, c.weak);
-                    let edit = egui::TextEdit::singleline(text).hint_text("Знайти серед останніх").frame(Frame::NONE).min_size(vec2(0.0, 28.0)).align(egui::Align2::LEFT_CENTER).desired_width(width);
+                    let edit = egui::TextEdit::singleline(text).hint_text(tr!("Знайти серед останніх", "Find among recent")).frame(Frame::NONE).min_size(vec2(0.0, 28.0)).align(egui::Align2::LEFT_CENTER).desired_width(width);
                     let edit = ui.add(edit);
                     if edit.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
                         text.clear();
@@ -72,34 +81,43 @@ impl Start {
                 });
             });
         };
-        if ui.available_width() > 640.0 {
+        let wide = ui.available_width() > 860.0;
+        if ui.available_width() > 560.0 {
             ui.horizontal(|ui| {
                 title(ui);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.allocate_ui_with_layout(vec2(290.0, 40.0), Layout::left_to_right(Align::Center), |ui| field(ui, &mut self.search, 230.0));
+                    answer = links(ui);
+                    if searchable && wide {
+                        ui.add_space(8.0);
+                        ui.allocate_ui_with_layout(vec2(290.0, 40.0), Layout::left_to_right(Align::Center), |ui| field(ui, &mut self.search, 230.0));
+                    }
                 });
             });
         } else {
             title(ui);
+            ui.horizontal(|ui| answer = links(ui));
+        }
+        if searchable && !wide {
             ui.add_space(6.0);
             field(ui, &mut self.search, f32::INFINITY);
         }
+        answer
     }
 
     fn documents(&mut self, ui: &mut Ui, recent: &mut List, remember: bool) -> Option<Answer> {
         let c = look::colors(ui);
         if recent.0.is_empty() {
             if remember {
-                ui.label(RichText::new("Тут з'являться останні документи.").color(c.weak));
+                ui.label(RichText::new(tr!("Тут з'являться останні документи.", "Recent documents will appear here.")).color(c.weak));
             }
             return None;
         }
         let mut clear = false;
         ui.horizontal(|ui| {
-            ui.heading("Останні документи");
+            ui.heading(tr!("Останні документи", "Recent documents"));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let hint = "Прибрати всі записи з цього списку. Самі файли залишаться.";
-                clear = look::tool(ui, icons::CLOSE, Some("Очистити список"), hint).clicked();
+                let hint = tr!("Прибрати всі записи з цього списку. Самі файли залишаться.", "Remove all entries from this list. The files themselves stay.");
+                clear = look::tool(ui, icons::CLOSE, Some(tr!("Очистити список", "Clear the list")), hint).clicked();
             });
         });
         ui.add_space(4.0);
@@ -113,7 +131,7 @@ impl Start {
             let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
             response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, r.name()));
             response.context_menu(|ui| {
-                if ui.button("Прибрати зі списку").clicked() {
+                if ui.button(tr!("Прибрати зі списку", "Remove from the list")).clicked() {
                     remove = Some(r.path.clone());
                     ui.close();
                 }
@@ -134,11 +152,11 @@ impl Start {
             look::icon(ui.painter(), pos2(rect.min.x + 30.0, rect.center().y), 26.0, icon, color);
             let folder = r.path.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
             let status = match r.signed {
-                Some(true) => "підпис дійсний, ",
-                Some(false) => "підпис не підтверджено, ",
+                Some(true) => tr!("підпис дійсний, ", "valid signature, "),
+                Some(false) => tr!("підпис не підтверджено, ", "signature not confirmed, "),
                 None => "",
             };
-            let about = format!("Сторінок: {}, {status}{folder}", r.pages);
+            let about = trf!("Сторінок: {}, {status}{folder}", "Pages: {}, {status}{folder}", r.pages);
             let line = |text: String, font: FontId, color| {
                 let mut job = egui::text::LayoutJob::simple_singleline(text, font, color);
                 job.wrap = egui::text::TextWrapping::truncate_at_width((rect.width() - 170.0).max(40.0));
@@ -154,7 +172,7 @@ impl Start {
             }
         }
         if !any {
-            ui.label(RichText::new("Серед останніх документів такого немає.").color(c.weak));
+            ui.label(RichText::new(tr!("Серед останніх документів такого немає.", "There is nothing like that among recent documents.")).color(c.weak));
         }
         if clear {
             recent.clear();
@@ -171,12 +189,12 @@ fn cards(ui: &mut Ui, width: f32, scanner: Option<&str>) -> Option<Answer> {
     let tints = &look::colors(ui).cards;
     let columns = if width >= 780.0 { 4 } else if width >= 330.0 { 2 } else { 1 };
     let size = vec2((width - GAP * (columns - 1) as f32) / columns as f32, CARD_HEIGHT);
-    let scanner = scanner.unwrap_or("Спершу виберіть сканер");
+    let scanner = scanner.unwrap_or(tr!("Спершу виберіть сканер", "Choose a scanner first"));
     let all = [
-        (icons::OPEN, "Відкрити", "PDF, Word, зображення, .p7s, .asice"),
-        (icons::SCAN, "Сканувати", scanner),
-        (icons::SHIELD, "Перевірити підпис", "Файл із КЕП і протокол перевірки"),
-        (icons::PRINT, "Надрукувати", "Документ або конверт А6"),
+        (icons::OPEN, tr!("Відкрити", "Open"), tr!("PDF, Word, зображення, .p7s, .asice", "PDF, Word, images, .p7s, .asice")),
+        (icons::SCAN, tr!("Сканувати", "Scan"), scanner),
+        (icons::SHIELD, tr!("Перевірити підпис", "Verify a signature"), tr!("Файл із КЕП і протокол перевірки", "A signed file and the verification report")),
+        (icons::PRINT, tr!("Надрукувати", "Print"), tr!("Документ або конверт А6", "A document or an A6 envelope")),
     ];
     let mut clicked = None;
     ui.scope(|ui| {

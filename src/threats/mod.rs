@@ -41,29 +41,29 @@ impl Findings {
     pub fn text(&self) -> String {
         let mut parts = Vec::new();
         if self.launch {
-            parts.push("команда запуску програми".to_owned());
+            parts.push(tr!("команда запуску програми", "a command to start a program").to_owned());
         }
         if self.script {
-            parts.push("скрипт (JavaScript)".into());
+            parts.push(tr!("скрипт (JavaScript)", "a script (JavaScript)").into());
         }
         if self.send {
-            parts.push("надсилання даних з форми".into());
+            parts.push(tr!("надсилання даних з форми", "sending form data").into());
         }
         match &self.names[..] {
-            [] if self.attachment => parts.push("вкладений файл".into()),
+            [] if self.attachment => parts.push(tr!("вкладений файл", "an attached file").into()),
             [] => {}
-            [name] => parts.push(format!("вкладений файл «{}»", shown(name))),
+            [name] => parts.push(trf!("вкладений файл «{}»", "the attached file “{}”", shown(name))),
             [name, rest @ ..] => {
                 // Найнебезпечніший називаємо першим.
                 let name = self.names.iter().find(|n| is_program_name(n)).unwrap_or(name);
-                parts.push(format!("вкладені файли: «{}» та ще {}", shown(name), rest.len()));
+                parts.push(trf!("вкладені файли: «{}» та ще {}", "attached files: “{}” and {} more", shown(name), rest.len()));
             }
         }
         let parts = parts.join(", ");
         if self.is_dangerous() {
-            return format!("НЕБЕЗПЕЧНИЙ ДОКУМЕНТ. Тут не виконується: {parts}. Не відкривайте його в інших програмах.");
+            return trf!("НЕБЕЗПЕЧНИЙ ДОКУМЕНТ. Тут не виконується: {parts}. Не відкривайте його в інших програмах.", "DANGEROUS DOCUMENT. Not executed here: {parts}. Do not open it in other programs.");
         }
-        format!("Активний вміст, тут він не виконується: {parts}.")
+        trf!("Активний вміст, тут він не виконується: {parts}.", "Active content, not executed here: {parts}.")
     }
 }
 

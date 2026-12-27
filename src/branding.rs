@@ -1,10 +1,19 @@
 //! Єдине місце для назви, версії та всіх ідентифікаторів застосунку.
 
+/// Назва для документів, які створює програма. У вікнах - `app_name`.
 pub const APP_NAME: &str = "PDF Майстерня";
+
+pub fn app_name() -> &'static str {
+    tr!(APP_NAME, "PDF Workstation")
+}
+
 /// Незмінне ім'я для зовнішніх програм (поле `app` у відповіді `PING`).
 pub const IPC_APP: &str = "PDF Workstation";
 /// Підпис під назвою.
-pub const TAGLINE: &str = "Робоче місце для документів: перегляд, сканування, штампи, КЕП, друк";
+pub fn tagline() -> &'static str {
+    tr!("Робоче місце для документів: перегляд, сканування, штампи, КЕП, друк", "A workplace for documents: viewing, scanning, stamps, e-signatures, printing")
+}
+
 pub const APP_DATA_DIR: &str = "PdfWorkstation";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Іконка вікна; значок самого файлу - `assets/icon.ico` у `build.rs`.

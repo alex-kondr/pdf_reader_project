@@ -27,6 +27,10 @@ use std::{
     sync::mpsc::{Sender, channel},
     thread,
 };
+use windows::{
+    Win32::System::Registry::{HKEY_CURRENT_USER, RegDeleteTreeW},
+    core::HSTRING,
+};
 use zeroize::Zeroizing;
 
 /// Стільки разів контейнер може бути вкладений у контейнер.
@@ -324,11 +328,22 @@ pub fn aliases(client: &mut Client, key: &Path) -> Vec<String> {
     }
 }
 
-/// Типи носіїв, до яких зараз підключено пристрої.
+/// Бібліотека вважає носіями ключів і диски з каталогами. Ключ із них відкривають як файл.
+fn is_disk(kind: &str) -> bool {
+    kind.contains("диск") || kind.starts_with("файлова система")
+}
+
+/// Прибирає власні параметри бібліотеки підпису з реєстру.
+pub fn forget() {
+    // SAFETY: розділ належить лише цій програмі; якщо його немає, нічого не відбувається.
+    let _ = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(kep_helper::SETTINGS_KEY)) };
+}
+
+/// Підключені токени й карти: тип носія та назва.
 pub fn devices(client: &mut Client) -> Result<Vec<(String, String)>, String> {
     match client.ask(&Request::Media, &[]) {
         Ok((Response::Media(kinds), _)) => {
-            Ok(kinds.into_iter().flat_map(|(kind, devices)| devices.into_iter().map(move |d| (kind.clone(), d))).collect())
+            Ok(kinds.into_iter().filter(|(kind, _)| !is_disk(kind)).flat_map(|(kind, devices)| devices.into_iter().map(move |d| (kind.clone(), d))).collect())
         }
         Ok(_) => Ok(Vec::new()),
         Err(e) => Err(e.text),
@@ -537,6 +552,14 @@ mod tests {
         let changed = bench.file("змінений.pdf", &[&document[..], b"\n"].concat());
         assert_eq!(beside(&mut bench, &changed, &signed[0]), None);
         assert_eq!(beside(&mut bench, &changed, &signed[1]), Some(Status::Invalid));
+    }
+
+    #[test]
+    fn disks_are_not_tokens() {
+        assert!(["гнучкий диск", "з'ємний диск", "оптичний диск", "файлова система (каталоги системи)"].into_iter().all(is_disk));
+        assert!(!["е.ключ ІІТ Алмаз-1К", "ID-карта громадянина (БЕН)", "криптомод. ІІТ Гряда-301"].into_iter().any(is_disk));
+        let Some(mut bench) = Bench::new("devices") else { return };
+        assert!(devices(&mut bench.client).unwrap().iter().all(|(kind, _)| !is_disk(kind)));
     }
 
     #[test]

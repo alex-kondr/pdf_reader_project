@@ -13,6 +13,9 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+/// Власний розділ `HKEY_CURRENT_USER` для параметрів бібліотеки підпису.
+pub const SETTINGS_KEY: &str = "Software\\PdfWorkstation.Kep";
+
 /// Рік, місяць, день, година, хвилина, секунда за київським часом.
 pub type Moment = [u16; 6];
 

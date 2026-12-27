@@ -216,6 +216,7 @@ pub fn command(args: &[OsString]) -> Option<i32> {
         // Реєстрацію іншої копії програми не чіпаємо.
         (UNREGISTER, _) => {
             crate::pdf_engine::sandbox::forget();
+            crate::kep_crypto::forget();
             if file_types::is_registered() { file_types::unregister() } else { Ok(()) }
         }
         _ => return None,

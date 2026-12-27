@@ -5,7 +5,7 @@ mod eusign;
 
 use eusign::{Api, CertInfo, CertOwnerInfo, Handle, KeyMedia, Person, SignInfo, TimeInfo, c_text, decode, read_text};
 use kep_helper::{
-    Authority, Blobs, Failure, Format, Key, Request, Response, Signer, Status, TimeSource, Trouble, receive, send,
+    Authority, Blobs, Failure, Format, Key, Request, Response, SETTINGS_KEY, Signer, Status, TimeSource, Trouble, receive, send,
 };
 use std::{
     ffi::{CString, c_char},
@@ -83,15 +83,11 @@ impl Session {
         let api = Api::load(library).map_err(|e| other(format!("Не вдалося завантажити {}: {e}", library.display())))?;
         let certificates = store.join("certificates");
         std::fs::create_dir_all(&certificates).map_err(|e| other(format!("Не вдалося створити каталог сертифікатів: {e}")))?;
-        // Власний файл параметрів: налаштування програм ІІТ у реєстрі не змінюються.
-        let ini = store.join("osplm.ini");
-        if !ini.exists() {
-            std::fs::write(&ini, "").map_err(|e| other(format!("Не вдалося створити {}: {e}", ini.display())))?;
-        }
         let path = |p: &Path| {
             p.to_str().and_then(c_text).ok_or_else(|| other(format!("Непідтримувані символи в шляху {}", p.display())))
         };
-        let (settings, certificates) = (path(store)?, path(&certificates)?);
+        let certificates = path(&certificates)?;
+        let settings = c_text(SETTINGS_KEY).unwrap_or_default();
         let empty = c"".as_ptr();
         // SAFETY: рядки живуть до кінця функції, бібліотека їх копіює.
         unsafe {
@@ -99,7 +95,10 @@ impl Session {
             (api.set_ui_mode)(0);
             let forbid = 1u32;
             (api.set_parameter)(c"ForbidChdir".as_ptr(), &forbid, 4);
-            check(&api, (api.set_settings_dir)(settings.as_ptr()))?;
+            // Власний розділ, щоб не змінювати налаштувань програм ІІТ. Файл параметрів (`EUSetSettingsFilePath`)
+            // не годиться: з ним версія 1.3.1.224 відмовляє в `EUInitialize` («Операція не підтримується»).
+            const CURRENT_USER: u32 = 2;
+            check(&api, (api.set_settings_key)(CURRENT_USER, settings.as_ptr()))?;
             check(&api, (api.initialize)())?;
             // Ініціалізація повертає вікна бібліотеки, тож вимикаємо їх ще раз.
             (api.set_ui_mode)(0);

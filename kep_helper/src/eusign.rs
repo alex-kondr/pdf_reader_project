@@ -172,7 +172,7 @@ api! {
     error_text = "EUGetErrorLangDesc": fn(u32, u32) -> Text;
     free = "EUFreeMemory": fn(*mut u8);
     set_parameter = "EUSetRuntimeParameter": fn(Text, *const u32, u32) -> u32;
-    set_settings_dir = "EUSetSettingsFilePath": fn(Text) -> u32;
+    set_settings_key = "EUSetSettingsRegPath": fn(u32, Text) -> u32;
     set_store = "EUSetFileStoreSettings": fn(Text, Bool, Bool, Bool, Bool, Bool, Bool, u32) -> u32;
     set_proxy = "EUSetProxySettings": fn(Bool, Bool, Text, Text, Text, Text, Bool) -> u32;
     set_ocsp = "EUSetOCSPSettings": fn(Bool, Bool, Text, Text) -> u32;

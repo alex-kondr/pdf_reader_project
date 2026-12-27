@@ -49,8 +49,9 @@ pub struct Panel {
     password: Zeroizing<String>,
     /// Ключі вибраного контейнера JKS.
     aliases: Vec<String>,
-    /// Пристрої: тип носія та назва. `None` - ще шукаємо.
+    /// Пристрої: тип носія та назва. `None` - ще не знайдено.
     devices: Option<Result<Vec<(String, String)>, String>>,
+    looking: bool,
     authorities: Vec<String>,
     state: State,
     error: Option<String>,
@@ -86,6 +87,7 @@ impl Panel {
             password: Zeroizing::default(),
             aliases: Vec::new(),
             devices: None,
+            looking: false,
             authorities: Vec::new(),
             state: State::Idle,
             error: None,
@@ -123,6 +125,7 @@ impl Panel {
 
     pub fn set_devices(&mut self, devices: Result<Vec<(String, String)>, String>) {
         self.devices = Some(devices);
+        self.looking = false;
     }
 
     /// Ключ відкрито або ні. `true` - можна одразу підписувати.
@@ -377,9 +380,9 @@ impl Panel {
                 }
             }
             KeyKind::Device => {
-                if self.devices.is_none() {
+                if self.devices.is_none() && !self.looking {
                     answers.push(Answer::FindDevices);
-                    self.devices = Some(Ok(Vec::new()));
+                    self.looking = true;
                 }
                 match &self.devices {
                     Some(Err(e)) => {
@@ -398,8 +401,11 @@ impl Panel {
                             }
                         });
                     }
+                    None => {
+                        ui.label("Пошук токенів і карт...");
+                    }
                     _ => {
-                        ui.label("Пристроїв не знайдено.");
+                        ui.label("Токенів і карт не знайдено.");
                     }
                 }
                 if ui.small_button("Оновити список").clicked() {

@@ -15,7 +15,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       # Тести вікна й друку потребують робочого столу, тому тут лише модульні.
-      - run: cargo test --release --locked --bin pdf_workstation
+      # Причину невдачі видно в позначках збірки: журнал відкривається лише після входу.
+      - name: cargo test
+        shell: pwsh
+        run: |
+          [Console]::OutputEncoding = [Text.Encoding]::UTF8
+          cargo test --release --locked --bin pdf_workstation 2>&1 | ForEach-Object { "$_" } | Tee-Object -Variable log
+          $code = $LASTEXITCODE
+          if ($code) {
+            $text = $log -join "`n"
+            $at = [Math]::Max(0, $text.IndexOf("failures:"))
+            $text = $text.Substring($at, [Math]::Min(3500, $text.Length - $at))
+            "::error title=cargo test::" + $text.Replace("%", "%25").Replace("`r", "").Replace("`n", "%0A")
+          }
+          exit $code
       - run: ./scripts/package.ps1
         shell: powershell
       - if: github.ref_type == 'tag'

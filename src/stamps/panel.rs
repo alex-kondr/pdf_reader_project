@@ -100,6 +100,7 @@ struct Shown {
     texture: TextureHandle,
     rect: Rect,
     empty: f32,
+    bare: bool,
 }
 
 enum Status {
@@ -197,12 +198,12 @@ impl Panel {
         look.text.is_none() && look.shift == [0.0; 2] && look.scale == [SAMPLE; 2]
     }
 
-    /// Відповідь рушія, крім `StampReply::Page`: вона належить документу.
+    /// Відповідь рушія про шаблони; решта належить документу.
     pub fn receive(&mut self, ctx: &egui::Context, reply: StampReply, send: &mut impl FnMut(StampRequest)) {
         match reply {
             StampReply::Look { look, picture } => {
                 let slot = look.slot;
-                let picture = picture.map(|p| p.map(|p| (load(ctx, &p), p.rect, p.empty)));
+                let picture = picture.map(|p| p.map(|p| (load(ctx, &p), p.rect, p.empty, p.bare)));
                 if Self::is_sample(&look) {
                     self.slots.insert(slot, match &picture {
                         Ok(Some((texture, ..))) => Status::Ready(texture.clone()),
@@ -215,8 +216,8 @@ impl Panel {
                 }
                 self.errors.remove(&slot);
                 match picture {
-                    Ok(Some((texture, rect, empty))) => {
-                        self.shown.insert(slot, Shown { look, texture, rect, empty: empty.min(MAX_EMPTY) });
+                    Ok(Some((texture, rect, empty, bare))) => {
+                        self.shown.insert(slot, Shown { look, texture, rect, empty: empty.min(MAX_EMPTY), bare });
                     }
                     Ok(None) => {
                         self.shown.remove(&slot);
@@ -231,7 +232,7 @@ impl Panel {
                 self.install_error = result.err().map(|e| format!("«{}»: {e}", slot.name()));
                 self.refresh(send);
             }
-            StampReply::Page { .. } | StampReply::Badge(_) => {}
+            StampReply::Page { .. } | StampReply::Standing { .. } | StampReply::Badge(_) => {}
         }
     }
 
@@ -276,7 +277,8 @@ impl Panel {
         }
         // Поки малюється новий вигляд, показуємо попередній того самого штампа.
         let shown = active.map(|s| s.and_then(|s| self.shown.get(&s)));
-        draft.place(&grid, shown.map(|s| s.map(|s| (s.rect, s.empty))));
+        let home = |s: &Shown| if s.bare { moved(s.rect, s.look.slot.beside(active[1])) } else { s.rect };
+        draft.place(&grid, shown.map(|s| s.map(|s| (home(s), s.empty))));
         shown
             .into_iter()
             .zip(draft.spots)
@@ -284,7 +286,7 @@ impl Panel {
             .filter_map(|(id, (shown, spot))| {
                 let (shown, spot) = (shown?, spot?);
                 let covers = draft.ink.as_ref().is_some_and(|i| i.score(spot.rect, spot.empty) > TOLERANCE);
-                Some(Overlay { id, page: 0, texture: shown.texture.id(), rect: grid.to_view(spot.rect), warn: covers })
+                Some(Overlay { id, page: 0, texture: shown.texture.id(), rect: grid.to_view(spot.rect), warn: covers, standing: None })
             })
             .collect()
     }
@@ -370,10 +372,10 @@ impl Panel {
             ui.colored_label(ui.visuals().error_fg_color, tr!("Дата має бути у вигляді ДД.ММ.РРРР.", "The date must look like DD.MM.YYYY."));
         }
 
-        for (row, (title, slots)) in [(tr!("Верхній штамп", "Top stamp"), Slot::TOP), (tr!("Нижній штамп", "Bottom stamp"), Slot::BOTTOM)].into_iter().enumerate() {
+        for (row, (title, slots)) in [(tr!("Верхній штамп", "Top stamp"), &Slot::TOP[..]), (tr!("Нижній штамп", "Bottom stamp"), &Slot::BOTTOM[..])].into_iter().enumerate() {
             ui.add_space(8.0);
             ui.label(look::bold(title, 14.0));
-            for slot in slots.into_iter().map(Some).chain([None]) {
+            for slot in slots.iter().copied().map(Some).chain([None]) {
                 let missing = slot.is_some_and(|s| matches!(self.slots.get(&s), Some(Status::Empty | Status::Broken(_))));
                 let text = if missing { trf!("{} (немає шаблону)", "{} (no template)", slot_label(slot)) } else { slot_label(slot).into() };
                 look::choice(ui, &mut self.chosen[row], slot, &text);
@@ -445,7 +447,7 @@ impl Panel {
         answers
     }
 
-    /// Вікно з чотирма шаблонами.
+    /// Вікно з усіма шаблонами.
     pub fn show_manager(&mut self, ctx: &egui::Context, settings: &StampSettings) -> Option<Answer> {
         if !self.manager {
             return None;
@@ -455,7 +457,7 @@ impl Panel {
             ui.set_width(560.0);
             ui.heading(tr!("Шаблони штампів", "Stamp templates"));
             ui.label(
-                RichText::new(tr!("PDF зі штампом на першій сторінці. Старий файл із двома штампами теж підходить: програма візьме потрібний.", "A PDF with the stamp on its first page. An old file with two stamps works too: the program takes the one it needs."))
+                RichText::new(tr!("PDF зі штампом на першій сторінці: або сам штамп, або аркуш А4 зі штампом на своєму місці. Старий файл із двома штампами теж підходить: програма візьме потрібний.", "A PDF with the stamp on its first page: either the stamp alone or an A4 sheet with the stamp in its place. An old file with two stamps works too: the program takes the one it needs."))
                     .weak(),
             );
             for slot in Slot::ALL {
@@ -551,6 +553,8 @@ mod tests {
         settings: StampSettings,
         sent: Vec<StampRequest>,
         overlays: Vec<Overlay>,
+        /// Шаблони - самі штампи, а не цілі аркуші.
+        bare: bool,
     }
 
     impl Bench {
@@ -560,7 +564,7 @@ mod tests {
             let mut panel = Panel::new(&settings);
             panel.show_up(&mut |r| sent.push(r));
             let ctx = egui::Context::default();
-            Self { ctx, panel, draft: Draft::default(), settings, sent, overlays: Vec::new() }
+            Self { ctx, panel, draft: Draft::default(), settings, sent, overlays: Vec::new(), bare: false }
         }
 
         fn answer(&mut self) {
@@ -568,7 +572,7 @@ mod tests {
                 match request {
                     StampRequest::Look(look) => {
                         let rect = if look.slot.is_top() { TOP } else { BOTTOM };
-                        let picture = Picture { rect, empty: 0.0, size: [1, 1], rgba: vec![255; 4] };
+                        let picture = Picture { rect, empty: 0.0, bare: self.bare, size: [1, 1], rgba: vec![255; 4] };
                         let reply = StampReply::Look { look, picture: Ok(Some(picture)) };
                         self.panel.receive(&self.ctx, reply, &mut |r| self.sent.push(r));
                     }
@@ -576,7 +580,7 @@ mod tests {
                         let ink = Ink::new([595, 842], &vec![255; 595 * 842]);
                         self.draft.receive(page, A4, Some(Arc::new(ink)), false);
                     }
-                    StampRequest::Install { .. } | StampRequest::Badge { .. } => {}
+                    StampRequest::Install { .. } | StampRequest::Standing { .. } | StampRequest::Badge { .. } => {}
                 }
             }
         }
@@ -675,6 +679,38 @@ mod tests {
         assert!(r[0] >= 0.0 && r[3] <= A4[1] + 0.01, "{r:?}");
         // Верхній штамп лишився на місці.
         assert!((bench.overlays[0].rect[0] - TOP[0]).abs() < 0.01);
+    }
+
+    #[test]
+    fn every_kind_of_stamp_can_be_dragged() {
+        for top in Slot::TOP {
+            for bottom in Slot::BOTTOM {
+                let mut bench = Bench::new();
+                bench.bare = true;
+                (bench.settings.top, bench.settings.bottom) = (Some(top), Some(bottom));
+                bench.panel.chosen = [Some(top), Some(bottom)];
+                let run = |bench: &mut Bench| {
+                    for _ in 0..3 {
+                        bench.frame(vec![]);
+                        bench.answer();
+                    }
+                    bench.frame(vec![]);
+                };
+                run(&mut bench);
+                assert_eq!(bench.overlays.len(), 2, "{top:?} {bottom:?}");
+                for (id, at) in [(0, [250.0, 200.0]), (1, [60.0, 500.0])] {
+                    Panel::drag(&mut bench.draft, A4, id, at);
+                    // Номер змінює вигляд нижнього штампа, але не місце, куди штампи поставив користувач.
+                    bench.draft.number = format!("12{id}");
+                    run(&mut bench);
+                    let r = bench.overlays[id].rect;
+                    assert!((r[0] - at[0]).abs() < 0.01 && (r[1] - at[1]).abs() < 0.01, "{top:?} {bottom:?} {id}: {r:?}");
+                }
+                let stamping = bench.panel.stamping(&bench.draft, &bench.settings).unwrap().expect("усе готове до накладання");
+                let height = TOP[3] - TOP[1];
+                assert!((stamping.stamps[0].at[0] - 250.0).abs() < 0.01 && (stamping.stamps[0].at[1] - (A4[1] - 200.0 - height)).abs() < 0.01);
+            }
+        }
     }
 
     #[test]

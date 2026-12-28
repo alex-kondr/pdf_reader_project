@@ -39,7 +39,7 @@ const PAGES_COMPARED: usize = 4;
 
 /// Текст, зведений до вигляду, у якому однакове для читача збігається: без регістру, видів лапок,
 /// апострофів і переносів. Кирилиця й латиниця, схожі на вигляд, теж однакові: OCR їх плутає.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct Folded {
     chars: Vec<char>,
     /// Номер символу в тексті сторінки.
@@ -163,6 +163,7 @@ enum Scan {
     Failed,
 }
 
+#[derive(Clone)]
 struct Known {
     text: Arc<PageText>,
     folded: Folded,
@@ -517,11 +518,14 @@ impl Search {
         (self.jump, self.before) = (true, self.hits.iter().map(|h| h.page).collect());
     }
 
-    /// Повернуті сторінки вдруге не розпізнаємо: досить повернути їхній текст.
+    /// Повернуті сторінки вдруге не розпізнаємо: досить повернути їхній текст. Пересунутий штамп тексту не змінює.
     fn follow_turns(&mut self, pages: &Pages) {
         for page in pages.iter() {
             if !self.known.contains_key(page) {
-                let old = (1..4).find_map(|t| self.known.get(&Page { turn: (page.turn + t) % 4, ..*page })?.turned(4 - t));
+                let still = page.is_shifted().then(|| self.known.get(&page.still())).flatten();
+                let still = still.filter(|k| matches!(k.scan, Scan::Done | Scan::No)).cloned();
+                let turned = |p: Page| (1..4).find_map(|t| self.known.get(&Page { turn: (p.turn + t) % 4, ..p })?.turned(4 - t));
+                let old = still.or_else(|| turned(*page)).or_else(|| turned(page.still()));
                 if let Some(known) = old {
                     self.asked.remove(page);
                     self.known.insert(*page, known);

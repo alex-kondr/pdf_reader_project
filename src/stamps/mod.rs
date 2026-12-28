@@ -1,9 +1,10 @@
-//! Штампи: чотири PDF-шаблони, вхідний номер і розміщення на першій сторінці (`STAMP_SPEC.md`).
+//! Штампи: PDF-шаблони, вхідний номер і розміщення на першій сторінці (`STAMP_SPEC.md`).
 
 pub mod ap_embedder;
 pub mod font;
 pub mod ink_finder;
 pub mod panel;
+pub mod standing;
 
 use crate::config;
 use serde::{Deserialize, Serialize};
@@ -24,19 +25,22 @@ pub fn dir() -> PathBuf {
 pub enum Slot {
     Kep,
     NoKep,
+    /// Документ сформовано в «Електронному суді».
+    ECourt,
     Incoming,
     IncomingEmail,
 }
 
 impl Slot {
-    pub const ALL: [Self; 4] = [Self::Kep, Self::NoKep, Self::Incoming, Self::IncomingEmail];
-    pub const TOP: [Self; 2] = [Self::Kep, Self::NoKep];
+    pub const ALL: [Self; 5] = [Self::Kep, Self::NoKep, Self::ECourt, Self::Incoming, Self::IncomingEmail];
+    pub const TOP: [Self; 3] = [Self::Kep, Self::NoKep, Self::ECourt];
     pub const BOTTOM: [Self; 2] = [Self::Incoming, Self::IncomingEmail];
 
     pub fn name(self) -> &'static str {
         match self {
             Self::Kep => tr!("КЕП", "Signed (КЕП)"),
             Self::NoKep => tr!("Без КЕП", "Not signed (Без КЕП)"),
+            Self::ECourt => tr!("Сформовано в ЕС", "From E-Court (ЕС)"),
             Self::Incoming => tr!("Вх", "Incoming (Вх)"),
             Self::IncomingEmail => tr!("Вх електронна", "By email (Вх)"),
         }
@@ -50,6 +54,7 @@ impl Slot {
         match self {
             Self::Kep => "kep_top.pdf",
             Self::NoKep => "no_kep_top.pdf",
+            Self::ECourt => "ecourt_top.pdf",
             Self::Incoming => "incoming_reg.pdf",
             Self::IncomingEmail => "incoming_email.pdf",
         }
@@ -59,10 +64,27 @@ impl Slot {
         dir().join(self.file_name())
     }
 
+    /// Лівий верхній кут штампа на А4, якщо шаблон - це сам штамп, а не аркуш із ним.
+    /// Місця ті самі, що й у готових файлах, з якими працював старий скрипт.
+    pub fn corner(self) -> [f32; 2] {
+        match self {
+            Self::Kep | Self::ECourt => [11.35, 778.29],
+            Self::NoKep => [22.0, 779.64],
+            Self::Incoming => [416.89, 80.41],
+            Self::IncomingEmail => [418.96, 81.45],
+        }
+    }
+
+    /// Поруч зі звичайним вхідним штампом верхній у скрипті стоїть трохи нижче.
+    pub fn beside(self, bottom: Option<Self>) -> [f32; 2] {
+        let lower = matches!(self, Self::Kep | Self::ECourt) && bottom == Some(Self::Incoming);
+        if lower { [-1.22, -15.86] } else { [0.0; 2] }
+    }
+
     /// Рядок вхідного номера; верхні штампи його не мають.
     pub fn entry_text(self, number: &str, date: Date) -> Option<String> {
         let width: usize = match self {
-            Self::Kep | Self::NoKep => return None,
+            Self::Kep | Self::NoKep | Self::ECourt => return None,
             Self::Incoming => 16,
             Self::IncomingEmail => 8,
         };
@@ -160,6 +182,17 @@ impl Grid {
     pub fn to_view(self, r: Rect) -> Rect {
         let [x, y] = self.scale;
         [r[0] * x, (self.size[1] - r[3]) * y, r[2] * x, (self.size[1] - r[1]) * y]
+    }
+}
+
+/// Зсув на видимій сторінці (вісь Y згори вниз) у координатах PDF і навпаки: в обидва боки формула та сама.
+/// `turn` - скільки чвертей за годинниковою стрілкою повернуто сторінку.
+pub fn across(turn: u8, [x, y]: [f32; 2]) -> [f32; 2] {
+    match turn % 4 {
+        0 => [x, -y],
+        1 => [y, x],
+        2 => [-x, y],
+        _ => [-y, -x],
     }
 }
 

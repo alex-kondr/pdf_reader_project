@@ -134,6 +134,8 @@ Filename: "{app}\language.ini"; Section: "app"; Key: "language"; String: "{langu
 
 [Run]
 Filename: "{app}\{#Exe}"; Parameters: "--register"; Tasks: types or default; StatusMsg: "{cm:RunTypes}"
+; Після встановлення поверх старої версії ярлики показували б попередній значок.
+Filename: "{app}\{#Exe}"; Parameters: "--refresh-icons"
 Filename: "{app}\{#Exe}"; Description: "{cm:RunApp,{cm:AppName}}"; Flags: postinstall nowait skipifsilent
 
 [UninstallRun]

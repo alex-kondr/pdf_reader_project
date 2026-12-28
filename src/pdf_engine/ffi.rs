@@ -18,6 +18,9 @@ pub type TextPage = *mut c_void;
 pub type Form = *mut c_void;
 pub type PageObject = *mut c_void;
 pub type Attachment = *mut c_void;
+pub type Annotation = *mut c_void;
+pub type Link = *mut c_void;
+pub type Action = *mut c_void;
 pub type XObject = *mut c_void;
 pub type ClipPath = *const c_void;
 pub type PathSegment = *const c_void;
@@ -39,6 +42,9 @@ pub const OBJECT_TEXT: c_int = 1;
 pub const OBJECT_IMAGE: c_int = 3;
 pub const OBJECT_SHADING: c_int = 4;
 pub const OBJECT_FORM: c_int = 5;
+pub const ANNOTATION_STAMP: c_int = 13;
+/// Дія «відкрити адресу».
+pub const ACTION_URI: c_ulong = 3;
 /// Рендер на принтер.
 pub const FLAG_PRINTING: c_int = 0x800;
 
@@ -229,6 +235,7 @@ pdfium_api! {
     fn FPDFText_GetLooseCharBox(TextPage, c_int, *mut RectF) -> c_int;
     fn FPDFText_GetTextObject(TextPage, c_int) -> PageObject;
     fn FPDFTextObj_GetTextRenderMode(PageObject) -> c_int;
+    fn FPDFTextObj_GetText(PageObject, TextPage, *mut u16, c_ulong) -> c_ulong;
     fn FPDF_CreateNewDocument() -> Document;
     fn FPDF_ImportPagesByIndex(Document, Document, *const c_int, c_ulong, c_int) -> c_int;
     fn FPDF_MovePages(Document, *const c_int, c_ulong, c_int) -> c_int;
@@ -248,6 +255,14 @@ pdfium_api! {
     fn FPDFPage_HasTransparency(Page) -> c_int;
     fn FPDFPage_CountObjects(Page) -> c_int;
     fn FPDFPage_GetAnnotCount(Page) -> c_int;
+    fn FPDFPage_GetAnnot(Page, c_int) -> Annotation;
+    fn FPDFPage_CloseAnnot(Annotation);
+    fn FPDFAnnot_GetSubtype(Annotation) -> c_int;
+    fn FPDFLink_Enumerate(Page, *mut c_int, *mut Link) -> c_int;
+    fn FPDFLink_GetAnnotRect(Link, *mut RectF) -> c_int;
+    fn FPDFLink_GetAction(Link) -> Action;
+    fn FPDFAction_GetType(Action) -> c_ulong;
+    fn FPDFAction_GetURIPath(Document, Action, *mut c_void, c_ulong) -> c_ulong;
     fn FPDFPage_GetObject(Page, c_int) -> PageObject;
     fn FPDFPage_InsertObjectAtIndex(Page, PageObject, usize) -> c_int;
     fn FPDFPage_RemoveObject(Page, PageObject) -> c_int;

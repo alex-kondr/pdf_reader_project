@@ -16,11 +16,54 @@ pub struct Page {
     pub index: u32,
     /// Чверті оберту за годинниковою стрілкою понад `/Rotate` файлу.
     pub turn: u8,
+    /// Штампи-анотації, які користувач перетягнув.
+    pub shifts: Shifts,
 }
+
+/// Зсув штампа в десятих пункту, у координатах PDF без повороту.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Shift {
+    /// Номер серед штампів сторінки, від одиниці. 0 - місце вільне.
+    pub stamp: u8,
+    pub by: [i16; 2],
+}
+
+/// Стільки штампів однієї сторінки можна перетягнути до збереження. Зайняті місця - перші, за номером штампа:
+/// інакше однакові сторінки здавалися б різними.
+pub type Shifts = [Shift; 4];
 
 impl Page {
     pub fn main(index: usize) -> Self {
-        Self { source: 0, index: index as u32, turn: 0 }
+        Self::new(0, index as u32)
+    }
+
+    pub fn new(source: u32, index: u32) -> Self {
+        Self { source, index, turn: 0, shifts: Shifts::default() }
+    }
+
+    /// Та сама сторінка зі штампами на своїх місцях.
+    pub fn still(self) -> Self {
+        Self { shifts: Shifts::default(), ..self }
+    }
+
+    pub fn is_shifted(&self) -> bool {
+        self.shifts != Shifts::default()
+    }
+
+    /// Зсув штампа в пунктах.
+    pub fn shift_of(&self, stamp: u8) -> [f32; 2] {
+        self.shifts.iter().find(|s| s.stamp == stamp).map_or([0.0; 2], |s| s.by.map(|v| f32::from(v) / 10.0))
+    }
+
+    /// Сторінка, на якій штамп стоїть за `by` пунктів від місця у файлі. `None` - пересунуто вже забагато штампів.
+    pub fn with_shift(self, stamp: u8, by: [f32; 2]) -> Option<Self> {
+        let new = Shift { stamp, by: by.map(|v| (v * 10.0).round() as i16) };
+        let mut all: Vec<Shift> = self.shifts.into_iter().filter(|s| s.stamp != 0 && s.stamp != stamp).collect();
+        all.extend((new.by != [0; 2]).then_some(new));
+        all.sort();
+        let mut shifts = Shifts::default();
+        shifts.get_mut(..all.len())?.copy_from_slice(&all);
+        Some(Self { shifts, ..self })
     }
 
     pub fn is_same_sheet(&self, other: &Self) -> bool {
@@ -109,6 +152,15 @@ impl PageModel {
         self.commit(pages);
     }
 
+    /// Ставить штамп сторінки `at` за `by` пунктів від його місця у файлі.
+    pub fn shift_stamp(&mut self, at: usize, stamp: u8, by: [f32; 2]) -> bool {
+        let Some(page) = self.pages.get(at).and_then(|p| p.with_shift(stamp, by)) else { return false };
+        let mut pages = self.pages.to_vec();
+        pages[at] = page;
+        self.commit(pages);
+        true
+    }
+
     pub fn rotate(&mut self, which: &BTreeSet<usize>, quarter_turns: u8) {
         let mut pages = self.pages.to_vec();
         for (_, p) in pages.iter_mut().enumerate().filter(|(i, _)| which.contains(i)) {
@@ -143,7 +195,7 @@ impl PageModel {
     /// Додає в кінець сторінки, які належать самому документу (протокол КЕП): це не правка,
     /// тому скасувати її не можна і документ не стає зміненим.
     pub fn append(&mut self, source: u32, sizes: Arc<[PageSize]>) {
-        let new: Vec<Page> = (0..sizes.len() as u32).map(|index| Page { source, index, turn: 0 }).collect();
+        let new: Vec<Page> = (0..sizes.len() as u32).map(|index| Page::new(source, index)).collect();
         self.sizes.insert(source, sizes);
         for list in [&mut self.pages, &mut self.saved].into_iter().chain(&mut self.undo).chain(&mut self.redo) {
             *list = [&list[..], &new].concat().into();
@@ -160,7 +212,7 @@ impl PageModel {
         let at = at.min(self.pages.len());
         let new: Vec<Page> = (0..sizes.len())
             .filter(|i| !blank.contains(i))
-            .map(|i| Page { source, index: i as u32, turn: 0 })
+            .map(|i| Page::new(source, i as u32))
             .collect();
         self.sizes.insert(source, sizes);
         let range = at..at + new.len();
@@ -174,7 +226,7 @@ impl PageModel {
         let Some(count) = self.sizes.get(&source).map(|s| s.len()) else { return false };
         let mut pages = self.pages.to_vec();
         for i in blank.iter().copied().filter(|i| *i < count) {
-            let page = Page { source, index: i as u32, turn: 0 };
+            let page = Page::new(source, i as u32);
             if pages.iter().any(|p| p.is_same_sheet(&page)) {
                 continue;
             }
@@ -194,7 +246,7 @@ impl PageModel {
         let at = at.min(self.pages.len());
         let mut new = Vec::new();
         for (source, sizes) in sources {
-            new.extend((0..sizes.len() as u32).map(|index| Page { source, index, turn: 0 }));
+            new.extend((0..sizes.len() as u32).map(|index| Page::new(source, index)));
             self.sizes.insert(source, sizes);
         }
         let range = at..at + new.len();
@@ -233,6 +285,22 @@ mod tests {
         let mut fresh = PageModel::new(Arc::new([A4]));
         fresh.mark_unsaved();
         assert!(fresh.is_dirty());
+    }
+
+    #[test]
+    fn moved_stamps_are_an_edit_of_the_page() {
+        let mut m = PageModel::new(vec![A4; 2].into());
+        assert!(m.shift_stamp(1, 2, [10.04, -5.0]) && m.is_dirty());
+        assert_eq!((m.pages()[1].shift_of(2), m.pages()[1].shift_of(1)), ([10.0, -5.0], [0.0; 2]));
+        assert!(m.pages()[1].is_same_sheet(&Page::main(1)) && m.pages()[1].still() == Page::main(1));
+        // Порядок, у якому рухали штампи, нічого не змінює.
+        let both = |a, b| Page::main(0).with_shift(a, [1.0, 1.0]).unwrap().with_shift(b, [1.0, 1.0]).unwrap();
+        assert_eq!(both(1, 2), both(2, 1));
+        // Повернуто на місце - документ знову без змін.
+        assert!(m.shift_stamp(1, 2, [0.0; 2]) && !m.is_dirty());
+        assert!(m.undo() && m.undo() && !m.undo() && !m.is_dirty());
+        let full = (1..=4).fold(Page::main(0), |p, i| p.with_shift(i, [1.0, 0.0]).unwrap());
+        assert!(full.with_shift(5, [1.0, 0.0]).is_none() && full.with_shift(4, [2.0, 0.0]).is_some());
     }
 
     #[test]

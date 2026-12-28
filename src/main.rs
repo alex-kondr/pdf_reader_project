@@ -13,13 +13,16 @@ mod config;
 mod context;
 mod documents;
 mod download;
+mod drops;
 mod file_types;
 mod ipc_server;
 mod kep_crypto;
+mod links;
 mod look;
 mod modules;
 mod ocr_lasso;
 mod page_editor;
+mod page_reader;
 mod pdf_engine;
 mod pdf_writer;
 mod printing;
@@ -27,6 +30,7 @@ mod recent;
 mod scanner;
 mod search;
 mod selection;
+mod shortcuts;
 mod stamps;
 mod start;
 mod text_clean;
@@ -183,6 +187,7 @@ fn main() {
         }
     };
 
+    shortcuts::refresh_icons_in_background();
     let (docs, messages) = Documents::start(&settings, lock);
     // Документ починає відкриватися ще до створення вікна.
     for path in &paths {
@@ -196,6 +201,8 @@ fn main() {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(branding::app_name())
         .with_min_inner_size([480.0, 320.0])
+        // Файли приймає `drops`.
+        .with_drag_and_drop(false)
         .with_maximized(settings.window.maximized);
     if let Ok(icon) = eframe::icon_data::from_png_bytes(branding::ICON) {
         viewport = viewport.with_icon(icon);
@@ -216,15 +223,17 @@ fn main() {
         branding::app_name(),
         options,
         Box::new(move |cc| {
+            let mut dropped = drops::Drops::default();
             if let Ok(handle) = cc.window_handle()
                 && let RawWindowHandle::Win32(h) = handle.as_raw()
             {
                 docs.attach_window(cc.egui_ctx.clone(), h.hwnd.get());
+                dropped = drops::Drops::watch(&cc.egui_ctx, h.hwnd.get());
                 if let Some(place) = place {
                     docs.place_window(place);
                 }
             }
-            Ok(Box::new(app::App::new(&cc.egui_ctx, docs, messages, settings, presence, restored)))
+            Ok(Box::new(app::App::new(&cc.egui_ctx, docs, messages, settings, presence, restored, dropped)))
         }),
     );
     if let Err(e) = result {

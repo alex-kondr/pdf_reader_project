@@ -33,6 +33,7 @@ use shrink::{Shrink, Step};
 use sniffer::FileKind;
 use stamping::{StampReply, Stamps};
 use crate::lang;
+use crate::links::Link;
 use crate::threats::{self, Findings, Scanner, antivirus};
 use sha2::{Digest, Sha256};
 use text_layer::{PageText, PtRect, RawChar};
@@ -115,8 +116,6 @@ pub enum Mode {
     Text,
     /// Таблиця, навіть якщо в неї немає ліній.
     Table,
-    /// Gemini замість офлайн OCR.
-    Ai,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -135,7 +134,7 @@ pub struct Extracted {
 }
 
 /// Скан, текст якого треба розпізнати.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ScanPage {
     /// Відбиток вмісту: однаковий, доки не зміниться те, що на сторінці видно. Поворот на нього не впливає.
     pub key: [u8; 32],
@@ -177,10 +176,9 @@ pub enum EngineEvent {
     /// Документ закрито, дескриптор файлу вже звільнено.
     Closed { id: DocId },
     Rendered(RenderedImage),
-    Text { id: DocId, page: Page, text: Arc<PageText> },
     Extracted(Extracted),
-    /// Текст сторінки для пошуку; `scan` - сторінку треба ще розпізнати.
-    Searchable { id: DocId, page: Page, token: u64, text: Arc<PageText>, scan: Option<ScanPage> },
+    /// Текст сторінки; `scan` - сторінку треба ще розпізнати. `links` - лише для сторінки, яку показано.
+    Searchable { id: DocId, page: Page, token: u64, text: Arc<PageText>, scan: Option<ScanPage>, links: Vec<Link> },
     /// Уся сторінка зображенням; `None` - намалювати не вдалося. `size` - у пунктах.
     Pictured { id: DocId, page: Page, token: u64, scan: ScanPage, image: Option<Snapshot>, size: PageSize },
     /// Файли додано до документа; їхні сторінки ще ніде не стоять.
@@ -234,6 +232,7 @@ struct Lookup {
     page: Page,
     token: u64,
     picture: Option<ScanPage>,
+    thorough: bool,
 }
 
 #[derive(Default)]
@@ -311,8 +310,8 @@ fn serve(mut input: impl Read + Send + 'static, output: impl Write + Send + 'sta
                         queue.sent.retain(|(n, _)| *n > seen);
                         queue.wanted = wanted.into_iter().filter(|r| !queue.sent.iter().any(|(_, s)| s == r)).collect();
                     }
-                    Order::LookUp { id: doc, page, token, picture } => {
-                        queue.lookups.push_back((seq, Lookup { doc, page, token, picture }));
+                    Order::LookUp { id: doc, page, token, picture, thorough } => {
+                        queue.lookups.push_back((seq, Lookup { doc, page, token, picture, thorough }));
                     }
                     Order::Shrink { id, token, mut request } => {
                         request.cancel = Arc::default();
@@ -480,15 +479,12 @@ fn run(pdfium: Result<Pdfium, String>, mut stamps: Stamps, shared: &Shared, out:
                         }
                         on_event(EngineEvent::Closed { id });
                     }
-                    Order::Text { id, page } => {
-                        if let (Some(doc), Ok(api)) = (docs.get_mut(&id).and_then(|d| d.source(page)), &pdfium) {
-                            let text = Arc::new(doc.text(api, page));
-                            on_event(EngineEvent::Text { id, page, text });
-                        }
-                    }
-                    Order::Draw(drawing) => {
-                        let doc = docs.get_mut(&drawing.doc).and_then(|d| d.source(drawing.page));
-                        let print = doc.zip(pdfium.as_ref().ok()).and_then(|(doc, api)| doc.draw(api, &drawing));
+                    Order::Draw(mut drawing) => {
+                        let print = docs.get_mut(&drawing.doc).zip(pdfium.as_ref().ok()).and_then(|(set, api)| {
+                            let (doc, page) = set.drawn(api, drawing.page)?;
+                            drawing.page = page;
+                            doc.draw(api, &drawing)
+                        });
                         report(Report::Drawn(seq, print));
                     }
                     Order::Shrink { id, token, request } => {
@@ -547,7 +543,7 @@ fn run(pdfium: Result<Pdfium, String>, mut stamps: Stamps, shared: &Shared, out:
                     job = Some((seq, current));
                 }
             }
-            Task::LookUp((seq, Lookup { doc: id, page, token, picture })) => {
+            Task::LookUp((seq, Lookup { doc: id, page, token, picture, thorough })) => {
                 // Відповідь потрібна завжди: пошук рахує сторінки, на які чекає.
                 let mut doc = docs.get_mut(&id).and_then(|d| d.source(page)).zip(pdfium.as_ref().ok());
                 on_event(if let Some(scan) = picture {
@@ -556,8 +552,9 @@ fn run(pdfium: Result<Pdfium, String>, mut stamps: Stamps, shared: &Shared, out:
                     EngineEvent::Pictured { id, page, token, scan, image, size }
                 } else {
                     let text = doc.as_mut().map(|(d, api)| d.text(api, page)).unwrap_or_default();
-                    let scan = doc.and_then(|(d, api)| d.needs_ocr(api, page, &text).then(|| d.scan_page(api, page, &text)));
-                    EngineEvent::Searchable { id, page, token, text: Arc::new(text), scan }
+                    let links = doc.as_mut().filter(|_| thorough).map(|(d, api)| d.links(api, page)).unwrap_or_default();
+                    let scan = doc.and_then(|(d, api)| d.needs_ocr(api, page, &text, thorough).then(|| d.scan_page(api, page, &text)));
+                    EngineEvent::Searchable { id, page, token, text: Arc::new(text), scan, links }
                 });
                 report(Report::Done(seq));
             }
@@ -583,8 +580,11 @@ fn run(pdfium: Result<Pdfium, String>, mut stamps: Stamps, shared: &Shared, out:
             }
             Task::Render(request) => {
                 // Відповідь потрібна завжди: за нею рахується, які зображення застосунок уже має.
-                let doc = docs.get_mut(&request.doc).and_then(|d| d.source(request.page)).zip(pdfium.as_ref().ok());
-                let rgba = doc.and_then(|(doc, api)| doc.render(api, &request)).unwrap_or_default();
+                let rgba = docs.get_mut(&request.doc).zip(pdfium.as_ref().ok()).and_then(|(set, api)| {
+                    let (doc, page) = set.drawn(api, request.page)?;
+                    doc.render(api, &RenderRequest { page, ..request.clone() })
+                });
+                let rgba = rgba.unwrap_or_default();
                 on_event(EngineEvent::Rendered(RenderedImage { request, rgba }));
             }
         }
@@ -665,6 +665,8 @@ struct SourceSet {
     password: Option<String>,
     sources: HashMap<u32, OpenDocument>,
     signed: bool,
+    /// Сторінки з пересунутими штампами, складені для показу й друку. Новіші в кінці.
+    moved: Vec<(Page, OpenDocument)>,
 }
 
 struct OpenDocument {
@@ -678,6 +680,8 @@ struct OpenDocument {
     /// Обидва вказівники належать нам і звільняються після FPDF_CloseDocument.
     access: *mut ffi::FileAccess,
     reader: *mut BlockReader,
+    /// Документ, прочитаний із пам'яті: тоді обидва вказівники порожні.
+    memory: Vec<u8>,
 }
 
 const LOADED_PAGES: usize = 6;
@@ -718,7 +722,7 @@ impl SourceSet {
         let main = OpenDocument::open(api, file, password.as_deref())?;
         // SAFETY: документ щойно відкрито.
         let signed = unsafe { (api.FPDF_GetSignatureCount)(main.handle) } > 0;
-        Ok(Self { path, password, sources: HashMap::from([(0, main)]), signed })
+        Ok(Self { path, password, sources: HashMap::from([(0, main)]), signed, moved: Vec::new() })
     }
 
     /// Відкриває файл, у якому документ і житиме.
@@ -737,6 +741,29 @@ impl SourceSet {
 
     fn source(&mut self, page: Page) -> Option<&mut OpenDocument> {
         self.sources.get_mut(&page.source).filter(|d| (page.index as usize) < d.sizes.len())
+    }
+
+    /// Документ і сторінка в ньому, які треба малювати: пересунуті штампи стоять уже на нових місцях.
+    fn drawn(&mut self, api: &Pdfium, page: Page) -> Option<(&mut OpenDocument, Page)> {
+        const KEPT: usize = 4;
+        let key = Page { turn: 0, ..page };
+        if page.is_shifted() && !self.moved.iter().any(|m| m.0 == key) {
+            let new = self.source(page)?.export_page(api, page.index).and_then(|pdf| {
+                let mut out = Vec::new();
+                crate::stamps::ap_embedder::shift(pdf, None, &[(0, page.shifts)], &mut out).ok()?;
+                OpenDocument::from_memory(api, out)
+            });
+            if let Some(new) = new {
+                if self.moved.len() == KEPT {
+                    self.moved.remove(0).1.close(api);
+                }
+                self.moved.push((key, new));
+            }
+        }
+        match self.moved.iter().position(|m| page.is_shifted() && m.0 == key) {
+            Some(at) => Some((&mut self.moved[at].1, Page { turn: page.turn, ..Page::new(page.source, 0) })),
+            None => self.source(page).map(|d| (d, page)),
+        }
     }
 
     fn attach(&mut self, api: &Pdfium, files: Vec<wire::Extra>) -> (Vec<(u32, Arc<[PageSize]>)>, Vec<String>) {
@@ -774,7 +801,7 @@ impl SourceSet {
         match &mut job.source {
             Source::Area { page, rect } => {
                 if let Some(page) = job.pages.get(*page).copied()
-                    && let Some(doc) = self.source(page)
+                    && let Some((doc, page)) = self.drawn(api, page)
                     && let Some(mut image) = doc.snapshot(api, page, *rect)
                 {
                     if matches!(job.out.mode, Mode::Auto | Mode::Table) {
@@ -806,7 +833,7 @@ impl SourceSet {
     }
 
     fn close(self, api: &Pdfium) {
-        self.sources.into_values().for_each(|d| d.close(api));
+        self.sources.into_values().chain(self.moved.into_iter().map(|m| m.1)).for_each(|d| d.close(api));
     }
 }
 
@@ -831,7 +858,7 @@ impl OpenDocument {
         let access = Box::into_raw(Box::new(ffi::FileAccess { len, get_block, param: reader.cast() }));
         // SAFETY: access і reader живуть до `close`.
         let handle = unsafe { (api.FPDF_LoadCustomDocument)(access, c_password.as_ptr()) };
-        let mut doc = Self { handle, sizes: Arc::new([]), file_size, pages: Vec::new(), form: None, access, reader };
+        let mut doc = Self { handle, sizes: Arc::new([]), file_size, pages: Vec::new(), form: None, access, reader, memory: Vec::new() };
         if handle.is_null() {
             let code = unsafe { (api.FPDF_GetLastError)() };
             doc.close(api);
@@ -863,7 +890,23 @@ impl OpenDocument {
         Ok(doc)
     }
 
+    /// Документ з однієї сторінки, який програма склала сама.
+    fn from_memory(api: &Pdfium, memory: Vec<u8>) -> Option<Self> {
+        // SAFETY: вміст вектора не рухається й живе до `close`.
+        let handle = unsafe { (api.FPDF_LoadMemDocument64)(memory.as_ptr().cast(), memory.len(), ptr::null()) };
+        if handle.is_null() {
+            return None;
+        }
+        let mut size = ffi::SizeF::default();
+        unsafe { (api.FPDF_GetPageSizeByIndexF)(handle, 0, &mut size) };
+        let size = if size.width >= 1.0 && size.height >= 1.0 { [size.width, size.height] } else { A4 };
+        let (access, reader) = (ptr::null_mut(), ptr::null_mut());
+        Some(Self { handle, sizes: Arc::new([size]), file_size: 0, pages: Vec::new(), form: None, access, reader, memory })
+    }
+
+    /// Лише для документів із файлу.
     fn file(&self) -> &File {
+        debug_assert!(self.memory.is_empty());
         // SAFETY: reader живе до `close`.
         unsafe { &(*self.reader).file }
     }
@@ -960,14 +1003,7 @@ impl OpenDocument {
     fn text(&mut self, api: &Pdfium, which: Page) -> PageText {
         let index = which.index as usize;
         let Some(page) = self.page(api, index) else { return PageText::default() };
-        // Уявний «екран» зі 100 точок на пункт: PDFium сам врахує CropBox і Rotate.
-        const PRECISION: f32 = 100.0;
-        let [w, h] = which.turned(self.sizes[index]).map(|v| (v * PRECISION) as c_int);
-        let to_view = |x: f32, y: f32| {
-            let (mut dx, mut dy) = (0, 0);
-            unsafe { (api.FPDF_PageToDevice)(page, 0, 0, w, h, which.turn.into(), x.into(), y.into(), &mut dx, &mut dy) };
-            [dx as f32 / PRECISION, dy as f32 / PRECISION]
-        };
+        let to_view = to_view(api, page, which, self.sizes[index]);
         // SAFETY: сторінка завантажена, текстова сторінка закривається тут же.
         unsafe {
             let text = (api.FPDFText_LoadPage)(page);
@@ -978,14 +1014,13 @@ impl OpenDocument {
                 .map(|i| {
                     let mut r = ffi::RectF::default();
                     (api.FPDFText_GetLooseCharBox)(text, i, &mut r);
-                    let (a, b) = (to_view(r.left, r.top), to_view(r.right, r.bottom));
                     let object = (api.FPDFText_GetTextObject)(text, i);
                     RawChar {
                         hidden: !object.is_null()
                             && (api.FPDFTextObj_GetTextRenderMode)(object) == ffi::TEXT_INVISIBLE,
                         unicode: (api.FPDFText_GetUnicode)(text, i),
                         map_error: (api.FPDFText_HasUnicodeMapError)(text, i) == 1,
-                        rect: [a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1])],
+                        rect: to_view(&r),
                     }
                 })
                 .collect();
@@ -994,8 +1029,35 @@ impl OpenDocument {
         }
     }
 
-    /// Чи доведеться розпізнавати сторінку, щоб знайти на ній текст.
-    fn needs_ocr(&mut self, api: &Pdfium, which: Page, text: &PageText) -> bool {
+    /// Посилання на адреси. Перевіряє їх уже застосунок: цьому процесу віри немає.
+    fn links(&mut self, api: &Pdfium, which: Page) -> Vec<Link> {
+        const MOST: usize = 5000;
+        const LONGEST: usize = 4096;
+        let index = which.index as usize;
+        let Some(page) = self.page(api, index) else { return Vec::new() };
+        let to_view = to_view(api, page, which, self.sizes[index]);
+        let (mut at, mut link, mut out) = (0, ptr::null_mut(), Vec::new());
+        // SAFETY: сторінка завантажена, а її посилання живуть разом із нею; розмір буфера - у байтах.
+        unsafe {
+            while out.len() < MOST && (api.FPDFLink_Enumerate)(page, &mut at, &mut link) != 0 {
+                let mut r = ffi::RectF::default();
+                let action = (api.FPDFLink_GetAction)(link);
+                if action.is_null() || (api.FPDFAction_GetType)(action) != ffi::ACTION_URI || (api.FPDFLink_GetAnnotRect)(link, &mut r) == 0 {
+                    continue;
+                }
+                let mut address = vec![0u8; LONGEST];
+                let size = (api.FPDFAction_GetURIPath)(self.handle, action, address.as_mut_ptr().cast(), LONGEST as c_ulong) as usize;
+                if (2..=LONGEST).contains(&size) {
+                    address.truncate(size - 1);
+                    out.push(Link { rect: to_view(&r), address: String::from_utf8_lossy(&address).into_owned() });
+                }
+            }
+        }
+        out
+    }
+
+    /// Чи доведеться розпізнавати сторінку, щоб знайти на ній текст. `thorough` - шукати й картинки серед тексту.
+    fn needs_ocr(&mut self, api: &Pdfium, which: Page, text: &PageText, thorough: bool) -> bool {
         /// Стільки тексту на скані вже не буває випадково: колонтитул чи штамп коротші.
         const ENOUGH: usize = 400;
         let (visible, hidden) = text.letters();
@@ -1003,19 +1065,22 @@ impl OpenDocument {
             return true;
         }
         // Невидимий текст над сканом залишила інша програма розпізнавання.
-        if visible >= ENOUGH || hidden >= 20 {
+        if visible >= ENOUGH && !thorough || hidden >= 20 {
             return false;
         }
         let index = which.index as usize;
         let [w, h] = self.sizes[index];
         let Some(page) = self.page(api, index) else { return false };
+        // Серед великого тексту вкладений вміст - це зазвичай оформлення, а не картинка з текстом.
+        let forms = visible < ENOUGH;
         let (mut pictures, mut objects) = (0.0, 0);
         // SAFETY: сторінка завантажена, а її об'єкти живуть разом із нею.
         unsafe {
             for i in 0..(api.FPDFPage_CountObjects)(page) {
                 let object = (api.FPDFPage_GetObject)(page, i);
                 objects += 1;
-                if matches!((api.FPDFPageObj_GetType)(object), ffi::OBJECT_IMAGE | ffi::OBJECT_FORM) {
+                let kind = (api.FPDFPageObj_GetType)(object);
+                if kind == ffi::OBJECT_IMAGE || forms && kind == ffi::OBJECT_FORM {
                     let [mut left, mut bottom, mut right, mut top] = [0.0; 4];
                     (api.FPDFPageObj_GetBounds)(object, &mut left, &mut bottom, &mut right, &mut top);
                     pictures += ((right - left) * (top - bottom)).max(0.0);
@@ -1024,7 +1089,7 @@ impl OpenDocument {
         }
         // Майже без тексту: скан, картинка з текстом або літери, перетворені на контури.
         // Якщо текст є, розпізнаємо лише велике зображення, а не логотип.
-        let enough = if visible < 20 { 0.02 } else { 0.25 };
+        let enough = if visible < 20 { 0.02 } else if thorough { 0.05 } else { 0.25 };
         pictures > w * h * enough || visible < 20 && objects > visible.div_ceil(8) + 2
     }
 
@@ -1121,9 +1186,27 @@ impl OpenDocument {
                 (api.FPDF_CloseDocument)(self.handle);
                 self.handle = ptr::null_mut();
             }
-            drop(Box::from_raw(self.access));
-            drop(Box::from_raw(self.reader));
+            if !self.access.is_null() {
+                drop(Box::from_raw(self.access));
+                drop(Box::from_raw(self.reader));
+            }
         }
+    }
+}
+
+/// Переводить прямокутник PDF у пункти показаної сторінки. `size` - її розмір у файлі.
+fn to_view(api: &Pdfium, page: ffi::Page, which: Page, size: PageSize) -> impl Fn(&ffi::RectF) -> PtRect {
+    // Уявний «екран» зі 100 точок на пункт: PDFium сам врахує CropBox і Rotate.
+    const PRECISION: f32 = 100.0;
+    let [w, h] = which.turned(size).map(|v| (v * PRECISION) as c_int);
+    let point = move |x: f32, y: f32| {
+        let (mut dx, mut dy) = (0, 0);
+        unsafe { (api.FPDF_PageToDevice)(page, 0, 0, w, h, which.turn.into(), x.into(), y.into(), &mut dx, &mut dy) };
+        [dx as f32 / PRECISION, dy as f32 / PRECISION]
+    };
+    move |r| {
+        let (a, b) = (point(r.left, r.top), point(r.right, r.bottom));
+        [a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1])]
     }
 }
 
@@ -1209,6 +1292,29 @@ mod tests {
         assert_eq!(error("en"), "The file is damaged or is not a PDF.");
         engine.stop();
         let _ = std::fs::remove_file(broken);
+    }
+
+    /// Посилання стоять на своїх місцях і на поверненій сторінці, а інших дій серед них немає.
+    #[test]
+    fn links_are_found() {
+        let _guard = PDFIUM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let api = Pdfium::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("libs/pdfium.dll")).unwrap();
+        let pdf = "%PDF-1.4
+1 0 obj <</Type/Catalog/Pages 2 0 R>> endobj
+2 0 obj <</Type/Pages/Kids[3 0 R]/Count 1>> endobj
+3 0 obj <</Type/Page/Parent 2 0 R/MediaBox[0 0 400 600]/Annots[4 0 R 5 0 R 6 0 R]>> endobj
+4 0 obj <</Type/Annot/Subtype/Link/Rect[100 500 200 520]/A<</S/URI/URI(https://site.ua/a)>>>> endobj
+5 0 obj <</Type/Annot/Subtype/Link/Rect[0 0 50 50]/Dest[3 0 R/Fit]>> endobj
+6 0 obj <</Type/Annot/Subtype/Link/Rect[0 0 50 50]/A<</S/Launch/F(a.exe)>>>> endobj
+trailer <</Root 1 0 R>>
+%%EOF";
+        let mut doc = OpenDocument::from_memory(&api, pdf.into()).unwrap();
+        for (turn, rect) in [(0, [100.0, 80.0, 200.0, 100.0]), (1, [500.0, 100.0, 520.0, 200.0])] {
+            let links = doc.links(&api, Page { turn, ..Page::main(0) });
+            let [Link { rect: r, address }] = &links[..] else { panic!("{links:?}") };
+            assert!(address == "https://site.ua/a" && r.iter().zip(rect).all(|(a, b)| (a - b).abs() < 0.1), "{turn}: {links:?}");
+        }
+        doc.close(&api);
     }
 
     #[test]

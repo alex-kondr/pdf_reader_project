@@ -5,7 +5,7 @@ mod eusign;
 
 use eusign::{Api, CertInfo, CertOwnerInfo, Handle, KeyMedia, Person, SignInfo, TimeInfo, c_text, decode, read_text};
 use kep_helper::{
-    Authority, Blobs, Failure, Format, Key, Request, Response, SETTINGS_KEY, Signer, Status, TimeSource, Trouble, receive, send,
+    Authority, Blobs, Failure, Format, Key, Request, Response, SETTINGS_KEY, Signer, Status, TimeSource, Trouble, from_base64, receive, send,
 };
 use std::{
     ffi::{CString, c_char},
@@ -330,7 +330,7 @@ impl Session {
                 (signer.time, signer.time_source) = if t.has_sign_stamp != 0 {
                     (Some(t.sign_stamp.moment()), TimeSource::Tsp)
                 } else if t.has_time != 0 {
-                    let source = if t.is_stamp != 0 { TimeSource::Tsp } else { TimeSource::Local };
+                    let source = if t.is_stamp != 0 { TimeSource::Data } else { TimeSource::Local };
                     (Some(t.time.moment()), source)
                 } else {
                     (None, TimeSource::None)
@@ -654,6 +654,8 @@ unsafe fn fill(signer: &mut Signer, cert: &CertInfo) {
     // SAFETY: рядки належать `cert`, яку заповнила бібліотека.
     unsafe {
         let Person { issuer_cn, serial, cn, org, org_unit, title, full_name, edrpou, drfo, .. } = &cert.person;
+        signer.common_name = read_text(*cn);
+        signer.country = read_text(cert.country);
         signer.name = read_text(*full_name);
         if signer.name.is_empty() {
             signer.name = read_text(*cn);
@@ -671,44 +673,9 @@ unsafe fn fill(signer: &mut Signer, cert: &CertInfo) {
     signer.protected_key = cert.version > 6 && cert.qscd != 0;
 }
 
-/// Підпис у Base64, зокрема з рядками `-----BEGIN ...-----`. `None` - це вже DER.
-fn from_base64(bytes: &[u8]) -> Option<Vec<u8>> {
-    if bytes.first() == Some(&0x30) {
-        return None;
-    }
-    let text = std::str::from_utf8(bytes).ok()?;
-    let (mut out, mut buffer, mut bits) = (Vec::with_capacity(bytes.len() / 4 * 3), 0u32, 0);
-    for c in text.lines().filter(|l| !l.starts_with("-----")).flat_map(str::bytes) {
-        let value = match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            b'=' | b' ' | b'\t' => continue,
-            _ => return None,
-        };
-        buffer = buffer << 6 | u32::from(value);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((buffer >> bits) as u8);
-        }
-    }
-    Some(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn base64_signatures_are_decoded() {
-        assert_eq!(from_base64(&[0x30, 0x82, 1]), None);
-        assert_eq!(from_base64(b"MIIBAg==").unwrap(), [0x30, 0x82, 1, 2]);
-        assert_eq!(from_base64(b"-----BEGIN CMS-----\r\nMIIB\r\nAg==\r\n-----END CMS-----\r\n").unwrap(), [0x30, 0x82, 1, 2]);
-        assert_eq!(from_base64(&[0xFF, 0]), None);
-    }
 
     #[test]
     fn zero_separated_lists() {

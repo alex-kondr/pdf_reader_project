@@ -261,7 +261,7 @@ mod tests {
         // 600 x 800 пікселів показано як 595 x 793 пункти посередині аркуша.
         assert!(look(Page::main(0), [w, h], [w - 40.0, 60.0]) && !look(Page::main(0), [w, h], [40.0, 60.0]));
         // Чорний прямокутник (20..120, 20..60) першого кадру TIFF у масштабі 1.
-        let first = Page { source: sources[0].0, index: 0, turn: 0 };
+        let first = Page::new(sources[0].0, 0);
         let corner = [(tiff_sizes[0][0] - 400.0) / 2.0, (tiff_sizes[0][1] - 560.0) / 2.0];
         assert!(look(first, tiff_sizes[0], [corner[0] + 70.0, corner[1] + 40.0]));
         assert!(!look(first, tiff_sizes[0], [corner[0] + 200.0, corner[1] + 40.0]));
@@ -294,8 +294,8 @@ mod tests {
         engine.open("d".into(), Input { path: output, temporary: true }, None);
         let EngineEvent::Opened { info, .. } = next(&events) else { panic!("PDF із Word не відкрився") };
         assert_eq!(info.sizes.len(), 2);
-        engine.load_text("d".into(), Page::main(1));
-        let EngineEvent::Text { text, .. } = next(&events) else { panic!() };
+        engine.look_up("d".into(), Page::main(1), 0, None, false);
+        let EngineEvent::Searchable { text, .. } = next(&events) else { panic!() };
         assert_eq!(text.text(0..usize::MAX).trim(), "Page two");
         engine.close("d".into());
         while !matches!(next(&events), EngineEvent::Closed { .. }) {}

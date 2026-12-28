@@ -5,6 +5,7 @@
 
 pub mod auto_pair;
 pub mod client;
+mod container;
 pub mod panel;
 mod report_page;
 pub mod visual_badge;
@@ -21,7 +22,6 @@ use crate::{
 };
 use client::Client;
 use kep_helper::{Blobs, Failure, Format, Key, Moment, Request, Response, Signer, Status, Trouble};
-use sha2::{Digest, Sha256};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -40,7 +40,7 @@ const MAX_DEPTH: usize = 4;
 /// Документ, який охоплюють підписи.
 struct FileInfo {
     name: String,
-    sha256: String,
+    size: usize,
     /// Його сторінки показано.
     shown: bool,
 }
@@ -48,6 +48,7 @@ struct FileInfo {
 /// Усе, що йде в протокол.
 struct Checked {
     name: String,
+    size: usize,
     time: Moment,
     files: Vec<FileInfo>,
     signers: Vec<Signer>,
@@ -135,7 +136,19 @@ fn verify(client: &mut Client, sign: &[u8], original: Option<&[u8]>, online: boo
     let blobs: Vec<&[u8]> = std::iter::once(sign).chain(original).collect();
     match client.ask(&Request::Verify { asic, online }, &blobs)? {
         (Response::OriginalNeeded, _) => Ok(Verified::OriginalNeeded),
-        (Response::Verified { signers, names }, files) if !signers.is_empty() => Ok(Verified::Files { signers, names, files }),
+        (Response::Verified { mut signers, names }, files) if !signers.is_empty() => {
+            let (kind, shapes) = container::describe(sign);
+            // Якщо не всі підписи вдалося розібрати, невідомо, котрий із них чий.
+            let shapes = Some(shapes).filter(|s| s.len() == signers.len()).unwrap_or_default();
+            let mut shapes = shapes.into_iter();
+            for signer in &mut signers {
+                signer.container = kind.into();
+                if let Some(shape) = shapes.next() {
+                    (signer.algorithm, signer.format) = (shape.algorithm.into(), shape.format());
+                }
+            }
+            Ok(Verified::Files { signers, names, files })
+        }
         _ => Err(Refusal::Failed(tr!("У файлі немає жодного підпису.", "There are no signatures in the file.").into())),
     }
 }
@@ -228,10 +241,10 @@ pub fn open(
     let (mut pages, mut files) = (Vec::new(), Vec::new());
     for content in contents {
         let shown = show(converter, &content, beside.as_deref());
-        files.push(FileInfo { name: content.name, sha256: sha256(&content.bytes), shown: shown.is_some() });
+        files.push(FileInfo { name: content.name, size: content.bytes.len(), shown: shown.is_some() });
         pages.extend(shown);
     }
-    let (report, summary) = report(Checked { name: file_name(path), time: now(), files, signers }).map_err(Refusal::Failed)?;
+    let (report, summary) = report(Checked { name: file_name(path), size: sign.len(), time: now(), files, signers }).map_err(Refusal::Failed)?;
     Ok(Opened { pages, report, summary })
 }
 
@@ -253,12 +266,8 @@ pub fn check_beside(client: &mut Client, path: &Path, sign: &Path, online: bool)
         },
         Err(e) => return Err(e),
     }
-    let files = vec![FileInfo { name: file_name(path), sha256: sha256(&document), shown: true }];
-    report(Checked { name: file_name(sign), time: now(), files, signers }).map(Some).map_err(Refusal::Failed)
-}
-
-fn sha256(bytes: &[u8]) -> String {
-    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+    let files = vec![FileInfo { name: file_name(path), size: document.len(), shown: true }];
+    report(Checked { name: file_name(sign), size: bytes.len(), time: now(), files, signers }).map(Some).map_err(Refusal::Failed)
 }
 
 /// PDF зі змістом файлу; `None` - такий тип програма не показує.
@@ -286,7 +295,7 @@ fn show(converter: &converters::Service, content: &Content, beside: Option<&Path
 }
 
 fn report(checked: Checked) -> Result<(Input, Summary), String> {
-    let pdf = report_page::render(&Fonts::load()?, &checked)?;
+    let pdf = report_page::render(&Fonts::sans()?, &checked)?;
     let failed = |e: std::io::Error| trf!("Не вдалося створити сторінку протоколу: {e}", "Could not create the report page: {e}");
     let path = converters::temp_pdf().map_err(failed)?;
     fs::write(&path, pdf).map_err(failed)?;
@@ -492,19 +501,22 @@ mod tests {
         signers[0].time_source = kep_helper::TimeSource::Tsp;
         signers[1].note = "Невірний підпис ".repeat(20);
         signers.extend((3..7).map(|i| signer(&format!("Особа №{i}"), Status::Unconfirmed)));
-        let files = vec![FileInfo { name: "Заява.pdf".into(), sha256: sha256(b"abc"), shown: true }];
-        let checked = Checked { name: "Заява.pdf.p7s".into(), time: [2026, 12, 25, 21, 0, 9], files, signers };
-        let pdf = report_page::render(&Fonts::load().unwrap(), &checked).unwrap();
+        let files = vec![FileInfo { name: "Заява.pdf".into(), size: 145_306, shown: true }];
+        let checked = Checked { name: "Заява.pdf.p7s".into(), size: 149_094, time: [2026, 12, 25, 21, 0, 9], files, signers };
+        let pdf = report_page::render(&Fonts::sans().unwrap(), &checked).unwrap();
         let doc = lopdf::Document::load_mem(&pdf).unwrap();
         assert!((2..=3).contains(&doc.get_pages().len()));
         let text = text_of(&pdf);
         for part in [
-            "25.12.2026 21:00:09", "Заява.pdf.p7s", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "ПІДПИС ВІРНИЙ",
-            "ПОПЕРЕДЖЕННЯ", "ПІДПИС НЕВІРНИЙ", "Перший Іван", "Другий Петро", "Особа №6", "25.12.2026 09:05:07 (позначка часу)",
-            "Кваліфікований електронний підпис (КЕП)", "захищений носій",
+            "Дата та час: 21:00:09 25.12.2026", "Назва файлу з підписом: Заява.pdf.p7s", "Розмір файлу з підписом: 145.6 КБ",
+            "Розмір файлу без підпису: 141.9 КБ", "Підпис створено та перевірено успішно. Цілісність даних підтверджено",
+            "Підпис не підтверджено.", "Підпис невірний. Невірний підпис", "Підписувач: Перший Іван", "Другий Петро", "Підпис 6 з 6", "Особа №6",
+            "09:05:07 25.12.2026", "Тип підпису: Кваліфікований", "Тип носія особистого ключа: Захищений",
         ] {
             assert!(text.contains(part), "немає «{part}» у {text}");
         }
+        // Перевіряла ця програма: чужої назви в протоколі бути не може.
+        assert!(!text.contains("Онлайн сервіс") && !text.contains("Версія від"));
     }
 
     #[test]
@@ -536,7 +548,17 @@ mod tests {
             assert!(pages.len() == 1 && pages[0] == document, "{format:?}");
             // Вигаданий надавач не має сервера статусів, тож до зеленої позначки не доходить.
             assert_eq!(summary.status, Status::Unconfirmed, "{format:?}: {}", summary.text);
-            assert!(report.contains("Вигаданий Тарас Іванович") && report.contains(&sha256(&document)), "{report}");
+            assert!(report.contains("П.І.Б.: Вигаданий Тарас Іванович") && report.contains("Алгоритм підпису: ECDSA"), "{report}");
+            let kind = match format {
+                Format::Enveloped => "(CAdES enveloped)",
+                Format::Detached => "(CAdES detached)",
+                Format::Asic => "(ASiC-E)",
+            };
+            assert!(report.contains(kind) && report.contains("Базовий (CAdES-BES)"), "{report}");
+            if let Some(dir) = std::env::var_os("PDFWS_REPORT") {
+                let opened = super::open(&mut bench.client, &bench.converter, &targets.sign, None, false).ok().unwrap();
+                fs::copy(&opened.report.path, Path::new(&dir).join(format!("{format:?}.pdf"))).unwrap();
+            }
             signed.push(targets.sign);
         }
         close_key(&mut bench.client);

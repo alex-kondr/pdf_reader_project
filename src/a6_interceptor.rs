@@ -114,7 +114,7 @@ pub fn intercept(path: &Path, settings: &Settings) -> Decision {
     let popup = Popup {
         path: path.into(),
         doc: doc.clone(),
-        sheets: sizes.iter().enumerate().map(|(i, size)| Sheet { page: Page::main(i), size: *size }).collect(),
+        sheets: sizes.iter().enumerate().map(|(i, size)| Sheet { page: Page::main(i), size: *size, number: i }).collect(),
         engine: engine.clone(),
         events,
         tx,
@@ -201,6 +201,7 @@ impl Popup {
             duplex: printing::Duplex::Off,
             tray: self.tray,
             copies: 1,
+            per_side: 1,
             output: std::env::var_os(branding::PRINT_FILE_ENV).map(Into::into),
         };
         (self.printing, self.error) = (Some(options.clone()), None);

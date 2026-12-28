@@ -1,7 +1,7 @@
 //! Реєстрація програми в списку «Відкрити за допомогою» для поточного користувача.
 //! Типову програму для PDF Windows дозволяє змінити лише самому користувачу у своїх параметрах.
 
-use crate::branding;
+use crate::{branding, shortcuts};
 use std::path::Path;
 use windows::{
     Win32::{
@@ -53,6 +53,11 @@ fn command(exe: &Path) -> String {
     format!("\"{}\" \"%1\"", exe.display())
 }
 
+/// Номер значка входить в адресу, щоб після його заміни Windows не показувала стару картинку (див. `shortcuts`).
+fn icon(exe: &Path) -> String {
+    format!("\"{}\",{}", exe.display(), shortcuts::icon_index())
+}
+
 fn register_in(root: &str, exe: &Path) -> Result<(), String> {
     let app = format!("{root}\\{}", branding::APP_DATA_DIR);
     set(&format!("{app}\\Capabilities"), "ApplicationName", branding::app_name())?;
@@ -61,7 +66,7 @@ fn register_in(root: &str, exe: &Path) -> Result<(), String> {
     for ((id, extensions), title) in TYPES.into_iter().zip(titles) {
         let class = format!("{root}\\Classes\\{id}");
         set(&class, "", title)?;
-        set(&format!("{class}\\DefaultIcon"), "", &format!("\"{}\",0", exe.display()))?;
+        set(&format!("{class}\\DefaultIcon"), "", &icon(exe))?;
         set(&format!("{class}\\shell\\open\\command"), "", &command(exe))?;
         for extension in extensions {
             set(&format!("{root}\\Classes\\{extension}\\OpenWithProgids"), id, "")?;
@@ -93,6 +98,24 @@ fn is_registered_in(root: &str, exe: &Path) -> bool {
     TYPES.iter().all(|(id, ..)| {
         get(&format!("{root}\\Classes\\{id}\\shell\\open\\command"), "").is_some_and(|c| c.eq_ignore_ascii_case(&command(exe)))
     })
+}
+
+/// Виправляє адресу значка, записану попередньою версією. Повертає, чи було що виправляти.
+fn refresh_icon_in(root: &str, exe: &Path) -> Result<bool, String> {
+    let keys = TYPES.map(|(id, ..)| format!("{root}\\Classes\\{id}\\DefaultIcon"));
+    if !is_registered_in(root, exe) || keys.iter().all(|k| get(k, "") == Some(icon(exe))) {
+        return Ok(false);
+    }
+    keys.iter().try_for_each(|k| set(k, "", &icon(exe)))?;
+    Ok(true)
+}
+
+/// Значок документів після оновлення програми.
+pub fn refresh_icon(exe: &Path) -> Result<(), String> {
+    if refresh_icon_in(ROOT, exe)? {
+        refresh_shell();
+    }
+    Ok(())
 }
 
 fn refresh_shell() {
@@ -142,6 +165,14 @@ mod tests {
         assert_eq!(command.as_deref(), Some(r#""C:\Мої програми\pdf.exe" "%1""#));
         let capabilities = get(&format!("{root}\\RegisteredApplications"), branding::APP_DATA_DIR).unwrap();
         assert_eq!(get(&format!("{capabilities}\\FileAssociations"), ".asice").as_deref(), Some("PdfWorkstation.Signed"));
+
+        // Попередні версії писали порядковий номер значка.
+        let icon_key = format!("{root}\\Classes\\PdfWorkstation.Pdf\\DefaultIcon");
+        set(&icon_key, "", r#""C:\Мої програми\pdf.exe",0"#).unwrap();
+        assert_eq!(refresh_icon_in(&root, Path::new(r"C:\інша.exe")), Ok(false));
+        assert_eq!(refresh_icon_in(&root, exe), Ok(true));
+        assert_eq!(get(&icon_key, ""), Some(icon(exe)));
+        assert_eq!(refresh_icon_in(&root, exe), Ok(false));
 
         unregister_in(&root).unwrap();
         unregister_in(&root).unwrap();

@@ -191,13 +191,15 @@ pub fn part(target: &Path, stem: &str, n: usize) -> PathBuf {
     target.with_file_name(trf!("{stem}_Частина_{n}.pdf", "{stem}_Part_{n}.pdf"))
 }
 
-/// Чи може стиснення `target` частинами писати у файл `path`: `part` або її тимчасова копія.
+/// Чи може стиснення `target` частинами писати у файл `path`: `part`, її тимчасова копія або та сама копія,
+/// у якій пересувають штампи.
 fn is_part(target: &Path, path: &Path) -> bool {
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     let names = target.file_stem().zip(path.file_name());
     let Some((stem, name)) = names.map(|(a, b)| (a.to_string_lossy(), b.to_string_lossy())) else { return false };
-    let owner = format!(".{}.tmp", OWNER.get().copied().unwrap_or_else(std::process::id));
-    let name = name.strip_prefix('~').and_then(|n| n.strip_suffix(&owner)).unwrap_or(&name);
+    let owner = OWNER.get().copied().unwrap_or_else(std::process::id);
+    let ends = [format!(".{owner}.tmp"), format!(".{owner}.stamp.tmp")];
+    let name = name.strip_prefix('~').and_then(|n| ends.iter().find_map(|e| n.strip_suffix(e))).unwrap_or(&name);
     let number = name.strip_prefix(&*stem).and_then(|n| n.strip_suffix(".pdf")).and_then(|n| n.split_once("_Частина_").or_else(|| n.split_once("_Part_")));
     let copy = |s: &str| s.is_empty() || s.strip_prefix(" (").and_then(|s| s.strip_suffix(')')).is_some_and(digits);
     path.parent() == target.parent() && number.is_some_and(|(s, n)| copy(s) && digits(n))

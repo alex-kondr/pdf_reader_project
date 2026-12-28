@@ -1,6 +1,5 @@
 //! Розпізнавання фрагментів сторінки у фоновому потоці.
 
-mod gemini;
 pub mod pages;
 mod table;
 mod tesseract;
@@ -9,13 +8,9 @@ use crate::{
     pdf_engine::{Mode, Part, Snapshot},
     text_clean::clean,
 };
-pub use gemini::Gemini;
 use std::{
     path::PathBuf,
-    sync::{
-        Arc,
-        mpsc::{Sender, channel},
-    },
+    sync::mpsc::{Sender, channel},
     thread,
 };
 use tesseract::{Tesseract, WORKERS};
@@ -89,19 +84,14 @@ enum Job {
     Recognize { token: u64, parts: Vec<Part>, mode: Mode },
 }
 
-type Done = Arc<dyn Fn(u64, Outcome) + Send + Sync>;
-
 pub struct Service {
     jobs: Sender<Job>,
-    done: Done,
 }
 
 impl Service {
     /// `dir` - папка з бібліотеками. Рушій завантажується лише за першої потреби.
-    pub fn start(dir: PathBuf, done: impl Fn(u64, Outcome) + Send + Sync + 'static) -> Self {
-        let done: Done = Arc::new(done);
+    pub fn start(dir: PathBuf, done: impl Fn(u64, Outcome) + Send + 'static) -> Self {
         let (jobs, queue) = channel();
-        let report = done.clone();
         thread::Builder::new()
             .name("ocr".into())
             .spawn(move || {
@@ -119,12 +109,12 @@ impl Service {
                             Some(engine) => recognize(engine, parts, mode),
                             None => Err(error.unwrap_or_default()),
                         };
-                        report(token, result);
+                        done(token, result);
                     }
                 }
             })
             .expect("не вдалося створити потік OCR");
-        Self { jobs, done }
+        Self { jobs }
     }
 
     pub fn warm(&self) {
@@ -135,11 +125,6 @@ impl Service {
         let _ = self.jobs.send(Job::Recognize { token, parts, mode });
     }
 
-    /// Окремий потік: повільна мережа не має затримувати офлайн OCR.
-    pub fn recognize_with_ai(&self, token: u64, parts: Vec<Part>, gemini: Gemini) {
-        let done = self.done.clone();
-        thread::spawn(move || done(token, join(parts, |image| gemini.recognize(image))));
-    }
 }
 
 fn recognize(engine: &mut Tesseract, parts: Vec<Part>, mode: Mode) -> Outcome {

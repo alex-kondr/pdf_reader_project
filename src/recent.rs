@@ -104,9 +104,9 @@ fn day([year, month, day, ..]: Moment) -> i64 {
 pub fn when(opened: Moment, now: Moment) -> String {
     let [year, month, date, hour, minute, _] = opened;
     match day(now) - day(opened) {
-        0 => format!("{hour}:{minute:02}"),
-        1 => tr!("учора", "yesterday").into(),
-        _ => format!("{date:02}.{month:02}.{year}"),
+        0 => trf!("Сьогодні, {hour:02}:{minute:02}", "Today, {hour:02}:{minute:02}"),
+        1 => trf!("Вчора, {hour:02}:{minute:02}", "Yesterday, {hour:02}:{minute:02}"),
+        _ => format!("{date:02}.{month:02}.{year}, {hour:02}:{minute:02}"),
     }
 }
 
@@ -134,9 +134,9 @@ mod tests {
     #[test]
     fn time_is_short() {
         let now = [2027, 1, 1, 9, 0, 0];
-        assert_eq!(when([2027, 1, 1, 8, 5, 0], now), "8:05");
-        assert_eq!(when([2026, 12, 31, 23, 59, 0], now), "учора");
-        assert_eq!(when([2026, 12, 30, 1, 0, 0], now), "30.12.2026");
-        assert_eq!(when([2028, 2, 29, 1, 0, 0], [2028, 3, 1, 1, 0, 0]), "учора");
+        assert_eq!(when([2027, 1, 1, 8, 5, 0], now), "Сьогодні, 08:05");
+        assert_eq!(when([2026, 12, 31, 23, 59, 0], now), "Вчора, 23:59");
+        assert_eq!(when([2026, 12, 30, 1, 0, 0], now), "30.12.2026, 01:00");
+        assert_eq!(when([2028, 2, 29, 1, 0, 0], [2028, 3, 1, 1, 0, 0]), "Вчора, 01:00");
     }
 }

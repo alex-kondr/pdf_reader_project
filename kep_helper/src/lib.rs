@@ -120,8 +120,10 @@ pub enum TimeSource {
     None,
     /// Годинник комп'ютера, на якому підписували.
     Local,
-    /// Позначка часу від TSP-сервера.
+    /// Позначка часу надавача, поставлена на сам підпис.
     Tsp,
+    /// Позначка часу надавача на даних, отримана перед підписанням.
+    Data,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -129,7 +131,12 @@ pub struct Signer {
     pub status: Status,
     /// Пояснення, якщо статус не `Valid`.
     pub note: String,
+    /// Ім'я особи, а в печатки - назва організації.
     pub name: String,
+    /// Загальне ім'я власника сертифіката.
+    pub common_name: String,
+    /// Код країни.
+    pub country: String,
     pub organization: String,
     pub unit: String,
     pub title: String,
@@ -148,6 +155,37 @@ pub struct Signer {
     pub protected_key: bool,
     /// Підпис охоплює не всі файли контейнера.
     pub partial: bool,
+    /// Далі - для протоколу: заповнює застосунок, а не бібліотека.
+    pub algorithm: String,
+    pub container: String,
+    pub format: String,
+}
+
+/// Підпис у Base64, зокрема з рядками `-----BEGIN ...-----`. `None` - це вже DER.
+pub fn from_base64(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.first() == Some(&0x30) {
+        return None;
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    let (mut out, mut buffer, mut bits) = (Vec::with_capacity(bytes.len() / 4 * 3), 0u32, 0);
+    for c in text.lines().filter(|l| !l.starts_with("-----")).flat_map(str::bytes) {
+        let value = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b' ' | b'\t' => continue,
+            _ => return None,
+        };
+        buffer = buffer << 6 | u32::from(value);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buffer >> bits) as u8);
+        }
+    }
+    Some(out)
 }
 
 /// Більше 32-бітному процесу однаково не обробити.
@@ -190,6 +228,14 @@ pub fn receive<T: DeserializeOwned>(input: &mut impl Read) -> io::Result<(T, Blo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn base64_signatures_are_decoded() {
+        assert_eq!(from_base64(&[0x30, 0x82, 1]), None);
+        assert_eq!(from_base64(b"MIIBAg==").unwrap(), [0x30, 0x82, 1, 2]);
+        assert_eq!(from_base64(b"-----BEGIN CMS-----\r\nMIIB\r\nAg==\r\n-----END CMS-----\r\n").unwrap(), [0x30, 0x82, 1, 2]);
+        assert_eq!(from_base64(&[0xFF, 0]), None);
+    }
 
     #[test]
     fn frames_round_trip() {

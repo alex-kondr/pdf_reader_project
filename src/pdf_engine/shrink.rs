@@ -604,6 +604,7 @@ impl Shrink {
         }
         let _ = files::remove(path);
         doc.write_draft(api, draft, path, pages.len(), locked)?;
+        doc.shift(api, pages, path, locked)?;
         files::stat(path).map(|(size, _)| size).map_err(|e| e.to_string())
     }
 }
@@ -1216,7 +1217,7 @@ mod tests {
         let extra = dir.write("extra.pdf", document(&pages, &extra));
         let added = [doc.attach_file(&api, 1, &extra).unwrap()];
         let mut pages = main_pages(3).to_vec();
-        pages.extend((0..4).map(|index| Page { source: added[0].0, index, turn: 0 }));
+        pages.extend((0..4).map(|index| Page::new(added[0].0, index)));
         let pages: Pages = pages.into();
 
         // Уже вміщається: копія без змін.

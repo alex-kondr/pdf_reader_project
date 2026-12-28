@@ -336,9 +336,11 @@ impl Thumbs {
     }
 }
 
-/// Запит підтвердження посередині вікна. Повертає номер натиснутої кнопки; `Esc` - остання.
-pub fn ask(ctx: &egui::Context, title: &str, text: &str, buttons: &[&str]) -> Option<usize> {
+/// Запит підтвердження посередині вікна. Повертає номер натиснутої кнопки; `Esc` - остання,
+/// а `Enter` - перша, якщо `enter` і клавішею `Tab` не вибрано іншої.
+pub fn ask(ctx: &egui::Context, title: &str, text: &str, buttons: &[&str], enter: bool) -> Option<usize> {
     let mut answer = None;
+    let mut chosen = false;
     let modal = egui::Modal::new(egui::Id::unique("question")).frame(look::modal(ctx)).show(ctx, |ui| {
         ui.set_max_width(440.0);
         ui.heading(title);
@@ -348,6 +350,7 @@ pub fn ask(ctx: &egui::Context, title: &str, text: &str, buttons: &[&str]) -> Op
         ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
             for (i, button) in buttons.iter().enumerate() {
                 let pressed = if i == 0 { let main = look::primary(ui, *button); ui.add(main) } else { ui.button(*button) };
+                chosen |= pressed.has_focus();
                 if pressed.clicked() {
                     answer = Some(i);
                 }
@@ -359,6 +362,9 @@ pub fn ask(ctx: &egui::Context, title: &str, text: &str, buttons: &[&str]) -> Op
     if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, egui::Key::Escape)) {
         answer = Some(buttons.len() - 1);
     }
+    if enter && !chosen && answer.is_none() && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, egui::Key::Enter)) {
+        answer = Some(0);
+    }
     answer
 }
 
@@ -366,6 +372,29 @@ pub fn ask(ctx: &egui::Context, title: &str, text: &str, buttons: &[&str]) -> Op
 mod tests {
     use super::*;
     use egui::Event;
+
+    #[test]
+    fn enter_saves_unless_another_button_is_chosen() {
+        let answer = |enter, keys: &[egui::Key]| {
+            let ctx = egui::Context::default();
+            let step = |events| {
+                let mut answer = None;
+                let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| answer = ask(ui.ctx(), "", "?", &["Зберегти", "Не зберігати", "Скасувати"], enter)); out.textures_delta.clear();
+                answer
+            };
+            assert_eq!((step(vec![]), step(vec![])), (None, None));
+            keys.iter().find_map(|key| {
+                let press = |pressed| Event::Key { key: *key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+                step(vec![press(true), press(false)]).or_else(|| step(vec![]))
+            })
+        };
+        use egui::Key::{Enter, Escape, Tab};
+        assert_eq!(answer(true, &[Enter]), Some(0));
+        assert_eq!(answer(true, &[Escape]), Some(2));
+        assert_eq!(answer(true, &[Tab, Tab, Enter]), Some(1));
+        // Небезпечне питання випадковий Enter не підтверджує.
+        assert_eq!(answer(false, &[Enter]), None);
+    }
 
     struct Panel {
         ctx: egui::Context,

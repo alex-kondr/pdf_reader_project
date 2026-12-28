@@ -1953,6 +1953,7 @@ dependencies = [
  "ttf-parser",
  "ureq",
  "windows",
+ "windows-core",
  "winresource",
  "zeroize",
  "zip",

@@ -26,6 +26,12 @@ impl Fonts {
         let bold = fs::read(font::system("timesbd.ttf")).ok().filter(|d| Face::parse(d, 0).is_ok());
         Ok(Self([regular.clone(), bold.unwrap_or(regular)]))
     }
+
+    /// Шрифт без зарубок; якщо його немає - звичайний.
+    pub fn sans() -> Result<Self, String> {
+        let file = |name| fs::read(font::system(name)).ok().filter(|d| Face::parse(d, 0).is_ok());
+        file("arial.ttf").map_or_else(Self::load, |d| Ok(Self([d.clone(), d])))
+    }
 }
 
 struct Typeface<'a> {

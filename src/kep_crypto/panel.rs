@@ -237,7 +237,7 @@ impl Panel {
         }
         let rect = draft.rect?;
         let warn = draft.ink.as_ref().is_some_and(|i| i.score(rect, 0.0) > TOLERANCE);
-        Some(Overlay { id: 0, page: draft.page, texture: draft.texture.as_ref()?.id(), rect: grid.to_view(rect), warn })
+        Some(Overlay { id: 0, page: draft.page, texture: draft.texture.as_ref()?.id(), rect: grid.to_view(rect), warn, standing: None })
     }
 
     /// Рушій перевірив сторінку: ставимо відмітку на вільне місце.
@@ -551,7 +551,7 @@ mod tests {
         panel.receive_page(page, A4, Some(Arc::new(Ink::new([595, 842], &gray))));
         let placed = panel.badge().unwrap().unwrap();
         assert!(placed.page == 1 && placed.at[1] > 130.0, "{:?}", placed.at);
-        panel.receive_badge(&ctx, Ok(Picture { rect: placed.look.rect, empty: 0.0, size: [1, 1], rgba: vec![255; 4] }));
+        panel.receive_badge(&ctx, Ok(Picture { rect: placed.look.rect, empty: 0.0, bare: false, size: [1, 1], rgba: vec![255; 4] }));
         let overlay = panel.layout(page, A4, 1.0, |_| {}).unwrap();
         assert!(overlay.page == 1 && !overlay.warn);
         panel.drag(A4, [40.0, 50.0]);

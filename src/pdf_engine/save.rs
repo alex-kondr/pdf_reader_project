@@ -95,13 +95,16 @@ impl SourceSet {
 
     pub(super) fn write(&mut self, api: &Pdfium, pages: &[Page], path: &Path, copy: bool) -> Result<(), String> {
         let main = self.sources.get(&0).ok_or(tr!("Документ закрито.", "The document is closed."))?;
-        if pages == &main_pages(main.sizes.len())[..] {
+        if pages.iter().map(|p| p.still()).eq(main_pages(main.sizes.len()).iter().copied()) {
             let file = files::create(path).map_err(|e| trf!("Не вдалося записати файл: {e}", "Could not write the file: {e}"))?;
             // Без змін - байт у байт, щоб не зламати вбудований підпис.
-            return copy_bytes(main.file(), main.file_size, file).map_err(|e| trf!("Не вдалося записати файл: {e}", "Could not write the file: {e}"));
+            copy_bytes(main.file(), main.file_size, file).map_err(|e| trf!("Не вдалося записати файл: {e}", "Could not write the file: {e}"))?;
+            return self.shift_or_rewrite(api, pages, path, true);
         }
         let draft = self.compose(api, pages, copy)?;
-        self.write_draft(api, draft, path, pages.len(), !copy)
+        let locked = matches!(draft, Draft::Copy(_));
+        self.write_draft(api, draft, path, pages.len(), !copy)?;
+        self.shift_or_rewrite(api, pages, path, locked)
     }
 
     /// Записує чернетку в новий файл і перевіряє, що він відкривається. `locked` - чернетка успадкувала пароль документа.

@@ -1,6 +1,7 @@
 //! Область перегляду: безперервна стрічка сторінок, зум, прокручування, кеш текстур.
 
 use crate::{
+    links::{self, Link},
     look,
     pdf_engine::{
         DocId, PageSize, RenderRequest, RenderedImage,
@@ -27,6 +28,8 @@ const BAR: f32 = 12.0;
 const MAX_WHOLE_PAGE: f64 = 3000.0;
 const DETAIL_GRID: f64 = 256.0;
 const PREFETCH: usize = 2;
+/// Стільки секунд курсор має побути над сторінкою, щоб її варто було розпізнати наперед.
+const REST: f64 = 0.3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Zoom {
@@ -48,23 +51,32 @@ pub struct Spot {
 /// Геометрія стрічки сторінок. Координати в точках інтерфейсу, f64: на великому
 /// зумі тисячі сторінок f32 уже втрачає цілі пікселі.
 struct Layout {
+    /// Справжні розміри.
     sizes: Arc<[PageSize]>,
-    /// Сума висот усіх попередніх сторінок у пунктах.
+    /// У скільки разів збільшити кожну сторінку, щоб усі були завширшки однакові.
+    factors: Vec<f64>,
+    /// Сума висот усіх попередніх сторінок у пунктах, уже зрівняних.
     offsets: Vec<f64>,
     max_width: f64,
 }
 
 impl Layout {
     fn new(sizes: Arc<[PageSize]>) -> Self {
+        let factors = even_out(&sizes);
         let mut sum = 0.0;
         let mut offsets = Vec::with_capacity(sizes.len() + 1);
-        for s in sizes.iter() {
+        for (s, f) in sizes.iter().zip(&factors) {
             offsets.push(sum);
-            sum += f64::from(s[1]);
+            sum += f64::from(s[1]) * f;
         }
         offsets.push(sum);
-        let max_width = sizes.iter().map(|s| f64::from(s[0])).fold(1.0, f64::max);
-        Self { sizes, offsets, max_width }
+        let max_width = sizes.iter().zip(&factors).map(|(s, f)| f64::from(s[0]) * f).fold(1.0, f64::max);
+        Self { sizes, factors, offsets, max_width }
+    }
+
+    /// Розмір, у якому сторінку показано.
+    fn size(&self, page: usize, scale: f64) -> [f64; 2] {
+        self.sizes[page].map(|v| f64::from(v) * self.factors[page] * scale)
     }
 
     fn top(&self, page: usize, scale: f64) -> f64 {
@@ -72,7 +84,7 @@ impl Layout {
     }
 
     fn height(&self, page: usize, scale: f64) -> f64 {
-        f64::from(self.sizes[page][1]) * scale
+        self.size(page, scale)[1]
     }
 
     fn total(&self, scale: f64) -> Vec2F64 {
@@ -91,6 +103,24 @@ impl Layout {
     }
 }
 
+/// Множники, з якими сторінки різного розміру виглядають однаковими: зразок - найчастіший аркуш документа.
+/// Книжкові сторінки мають ширину зразка, альбомні - його довшу сторону, як той самий аркуш на боці.
+fn even_out(sizes: &[PageSize]) -> Vec<f64> {
+    let sides = |s: &PageSize| [s[0].min(s[1]), s[0].max(s[1])];
+    // Розміри, що різняться частками пункта, - той самий аркуш.
+    let kind = |s: &PageSize| sides(s).map(|v| v.round() as i32);
+    let mut kinds: HashMap<[i32; 2], usize> = HashMap::new();
+    sizes.iter().for_each(|s| *kinds.entry(kind(s)).or_default() += 1);
+    // Порівну - ближчий до А4.
+    let far = |k: &[i32; 2]| (k[0] - 595).abs() + (k[1] - 842).abs();
+    let common = kinds.iter().max_by_key(|(k, n)| (**n, -far(k), **k)).map(|(k, _)| *k);
+    let factor = |s: &PageSize| match common {
+        Some(c) if c != kind(s) => f64::from(c[usize::from(s[0] > s[1])]) / f64::from(s[0]),
+        _ => 1.0,
+    };
+    sizes.iter().map(factor).collect()
+}
+
 #[derive(Clone, Copy, Default)]
 struct Vec2F64 {
     x: f64,
@@ -102,11 +132,18 @@ struct Vec2F64 {
 pub enum Action {
     LoadText(usize),
     LassoStarted,
-    Lasso { page: usize, rect: PtRect, ai: bool },
-    /// Користувач намагався виділити текст на сторінці без текстового шару.
+    Lasso { page: usize, rect: PtRect },
+    /// Користувач намагався виділити текст на сторінці, де його немає.
     NoText,
+    Copy,
+    CopyTable,
+    SelectAll,
     /// Штамп перетягнуто; `at` - лівий верхній кут у пунктах першої сторінки.
     StampMoved { id: usize, at: [f32; 2] },
+    /// Штамп відпустили.
+    StampDropped { id: usize },
+    /// Клацнули по посиланню; адресу вже перевірено.
+    OpenLink(String),
 }
 
 /// Штамп поверх першої сторінки, який можна перетягнути.
@@ -120,6 +157,8 @@ pub struct Overlay {
     pub rect: PtRect,
     /// Штамп закриває вміст сторінки.
     pub warn: bool,
+    /// Штамп уже є на сторінці, ось тут. Його малює сама сторінка, доки його не зрушили.
+    pub standing: Option<PtRect>,
 }
 
 #[derive(Clone, Copy)]
@@ -136,7 +175,7 @@ pub struct View {
     shown: Pages,
     layout: Layout,
     pub zoom: Zoom,
-    /// Точок інтерфейсу на пункт PDF; 0 до першого показу.
+    /// Точок інтерфейсу на пункт звичайної сторінки документа; 0 до першого показу.
     scale: f64,
     /// Сторінка, з якої почнеться перший показ.
     start: usize,
@@ -150,6 +189,10 @@ pub struct View {
     pub marks: Vec<(usize, PtRect, bool)>,
     /// Макет штампів; задається щокадру.
     pub overlays: Vec<Overlay>,
+    /// Посилання сторінок, текст яких уже прочитано.
+    links: HashMap<Page, Vec<Link>>,
+    /// Над якою сторінкою курсор, відколи і де тоді стояла стрічка.
+    rest: Option<(usize, f64, f64)>,
 }
 
 impl View {
@@ -170,6 +213,8 @@ impl View {
             actions: Vec::new(),
             marks: Vec::new(),
             overlays: Vec::new(),
+            links: HashMap::new(),
+            rest: None,
         }
     }
 
@@ -191,7 +236,19 @@ impl View {
             // Порядок той самий, змінилися лише джерела.
             self.shown = self.model.pages().clone();
         }
+        self.links.clear();
         self.relayout();
+    }
+
+    /// Адреси, які відкривати не можна, відкидаються.
+    pub fn set_links(&mut self, page: Page, links: Vec<Link>) {
+        let safe = links.into_iter().filter_map(|l| Some(Link { address: links::safe(&l.address)?, ..l }));
+        self.links.insert(page, safe.collect());
+    }
+
+    fn link_at(&self, Place { page, at: [x, y] }: Place) -> Option<&str> {
+        let hit = |r: PtRect| (r[0]..=r[2]).contains(&x) && (r[1]..=r[3]).contains(&y);
+        self.links.get(&self.shown[page])?.iter().rev().find(|l| hit(l.rect)).map(|l| &*l.address)
     }
 
     fn relayout(&mut self) {
@@ -200,12 +257,12 @@ impl View {
             return;
         }
         let page = self.current_page();
-        let inside = self.scroll.y - self.layout.top(page, self.scale);
+        let inside = (self.scroll.y - self.layout.top(page, self.scale)) / self.layout.factors[page];
         // Якщо поточну сторінку видалено, лишаємося біля найближчої попередньої.
         let place = |p: &Page| self.shown.iter().position(|s| s.is_same_sheet(p));
         let kept = old[..=page].iter().rev().find_map(place).unwrap_or(0);
         self.layout = Layout::new(self.model.sizes());
-        self.scroll.y = self.layout.top(kept, self.scale) + inside;
+        self.scroll.y = self.layout.top(kept, self.scale) + inside * self.layout.factors[kept];
         (self.selection, self.drag) = (Selection::default(), None);
     }
 
@@ -221,9 +278,18 @@ impl View {
         self.layout.sizes[page]
     }
 
-    /// Точок інтерфейсу на пункт сторінки; 0 до першого показу.
-    pub fn scale(&self) -> f64 {
-        self.scale
+    /// Сторінки, які зараз на екрані.
+    pub fn visible(&self) -> std::ops::Range<usize> {
+        if self.scale <= 0.0 {
+            return 0..0;
+        }
+        let page = |y| self.layout.page_at(y, self.scale);
+        page(self.scroll.y)..page(self.scroll.y + self.viewport.y) + 1
+    }
+
+    /// Точок інтерфейсу на справжній пункт сторінки; 0 до першого показу.
+    pub fn scale(&self, page: usize) -> f64 {
+        self.scale * self.layout.factors[page]
     }
 
     pub fn zoom_factor(&self) -> f64 {
@@ -275,7 +341,7 @@ impl View {
         if self.scale <= 0.0 {
             return self.go_to(page);
         }
-        let r = rect.map(|v| f64::from(v) * self.scale);
+        let r = rect.map(|v| f64::from(v) * self.scale(page));
         let top = self.layout.top(page, self.scale);
         let seen = top + r[1] >= self.scroll.y + MARGIN && top + r[3] <= self.scroll.y + self.viewport.y - MARGIN;
         if !seen {
@@ -311,7 +377,7 @@ impl View {
             Zoom::FitWidth => width / POINTS_PER_PT,
             Zoom::Auto => (width / POINTS_PER_PT).min(1.4),
             Zoom::FitPage => {
-                let [w, h] = self.layout.sizes[self.current_page()].map(f64::from);
+                let [w, h] = self.layout.size(self.current_page(), 1.0);
                 let fit = ((self.viewport.x - 2.0 * GAP) / w).min((self.viewport.y - 2.0 * GAP) / h);
                 fit / POINTS_PER_PT
             }
@@ -355,7 +421,7 @@ impl View {
     /// Лівий край сторінки відносно області перегляду.
     fn page_left(&self, page: usize) -> f64 {
         let center = self.viewport.x.max(self.layout.total(self.scale).x) / 2.0 - self.scroll.x;
-        center - f64::from(self.layout.sizes[page][0]) * self.scale / 2.0
+        center - self.layout.size(page, self.scale)[0] / 2.0
     }
 
     /// Точка екрана в координатах найближчої сторінки (або заданої).
@@ -363,7 +429,8 @@ impl View {
         let y = f64::from(p.y - area.min.y) + self.scroll.y;
         let page = page.unwrap_or_else(|| self.layout.page_at(y, self.scale));
         let x = f64::from(p.x - area.min.x) - self.page_left(page);
-        Place { page, at: [(x / self.scale) as f32, ((y - self.layout.top(page, self.scale)) / self.scale) as f32] }
+        let scale = self.scale(page);
+        Place { page, at: [(x / scale) as f32, ((y - self.layout.top(page, self.scale)) / scale) as f32] }
     }
 
     pub fn cancel_lasso(&mut self) -> bool {
@@ -380,8 +447,8 @@ impl View {
         self.overlays.iter().rev().find(|o| place.page == o.page && hit(o.rect))
     }
 
-    /// Виділення тексту (ліва кнопка) і ласо (права, Shift/Alt + ліва або ліва з увімкненим інструментом).
-    fn select_with_mouse(&mut self, ui: &Ui, area: Rect, response: &egui::Response, lasso_tool: bool, panning: bool) {
+    /// Виділення тексту (ліва кнопка) і рамка (Shift + ліва).
+    fn select_with_mouse(&mut self, ui: &Ui, area: Rect, response: &egui::Response, panning: bool) {
         let (pointer, origin, modifiers) =
             ui.input(|i| (i.pointer.interact_pos(), i.pointer.press_origin(), i.modifiers));
         if response.drag_started()
@@ -389,15 +456,15 @@ impl View {
         {
             let from = self.locate(area, origin, None);
             let left = response.drag_started_by(egui::PointerButton::Primary) && !panning;
-            let right = response.drag_started_by(egui::PointerButton::Secondary);
-            if right || (left && (lasso_tool || modifiers.shift || modifiers.alt)) {
-                self.drag = Some(Drag::Lasso(Lasso { from, to: from.at, ai: modifiers.alt }));
+            if left && modifiers.shift {
+                self.drag = Some(Drag::Lasso(Lasso { from, to: from.at }));
                 self.selection.clear();
                 self.actions.push(Action::LassoStarted);
             } else if let Some(o) = self.overlay_at(from).filter(|_| left) {
                 let grab = [from.at[0] - o.rect[0], from.at[1] - o.rect[1]];
                 self.drag = Some(Drag::Stamp { id: o.id, grab });
             } else if left {
+                self.selection.clear();
                 self.drag = Some(Drag::Select { from, unit: Unit::Char });
             }
         }
@@ -431,12 +498,13 @@ impl View {
                 Some(Drag::Lasso(lasso)) => {
                     let page = lasso.from.page;
                     if let Some(rect) = lasso.rect(self.page_size(page)) {
-                        self.actions.push(Action::Lasso { page, rect, ai: lasso.ai });
+                        self.actions.push(Action::Lasso { page, rect });
                     }
                 }
                 Some(Drag::Select { from, .. }) if self.selection.text(from.page).is_some_and(|t| t.is_empty()) => {
                     self.actions.push(Action::NoText);
                 }
+                Some(Drag::Stamp { id, .. }) => self.actions.push(Action::StampDropped { id }),
                 _ => {}
             }
         } else if self.drag.is_none()
@@ -444,7 +512,7 @@ impl View {
             && let Some(p) = pointer
         {
             let at = self.locate(area, p, None);
-            if self.overlay_at(at).is_some() {
+            if self.overlay_at(at).is_some_and(|o| o.standing.is_none()) {
                 // Клацання по штампу текст під ним не чіпає.
             } else if response.triple_clicked() {
                 self.selection.select(at, at, Unit::Line);
@@ -452,11 +520,62 @@ impl View {
                 self.selection.select(at, at, Unit::Word);
             } else {
                 self.selection.clear();
+                // Друге клацання поспіль виділяє слово і посилання вдруге не відкриває.
+                if let Some(address) = self.link_at(at).filter(|_| !panning) {
+                    self.actions.push(Action::OpenLink(address.into()));
+                }
             }
         }
         for page in self.selection.pending_pages() {
             self.request_text(page);
         }
+    }
+
+    /// Меню правої кнопки.
+    fn menu(&mut self, response: &egui::Response) {
+        let range = self.selection.range();
+        response.context_menu(|ui| {
+            ui.set_min_width(210.0);
+            let mut item = |ui: &mut Ui, enabled, text: &str, keys: &str, hint: &str, action| {
+                let button = ui.add_enabled(enabled, egui::Button::new(text).shortcut_text(keys));
+                let button = if hint.is_empty() { button } else { button.on_hover_text(hint).on_disabled_hover_text(hint) };
+                if button.clicked() {
+                    self.actions.push(action);
+                    ui.close();
+                }
+            };
+            item(ui, range.is_some(), tr!("Копіювати", "Copy"), "Ctrl+C", "", Action::Copy);
+            let hint = tr!("Виділіть таблицю на одній сторінці. Вона вставиться у Word таблицею.", "Select a table on one page. It will be pasted into Word as a table.");
+            let single = range.is_some_and(|(a, b)| a.0 == b.0);
+            item(ui, single, tr!("Копіювати як таблицю", "Copy as a table"), "", hint, Action::CopyTable);
+            ui.separator();
+            item(ui, true, tr!("Виділити все", "Select all"), "Ctrl+A", "", Action::SelectAll);
+        });
+    }
+
+    /// Місце виділення, якщо все воно на одній сторінці.
+    pub fn selected_area(&self) -> Option<(usize, PtRect)> {
+        /// Рамка таблиці стоїть трохи далі від її тексту.
+        const MARGIN: f32 = 8.0;
+        let ((page, from), (last, to)) = self.selection.range()?;
+        let rects = self.selection.text(page).filter(|_| page == last)?.rects(from..to);
+        let all = rects.into_iter().reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])])?;
+        let [w, h] = self.page_size(page);
+        Some((page, [(all[0] - MARGIN).max(0.0), (all[1] - MARGIN).max(0.0), (all[2] + MARGIN).min(w), (all[3] + MARGIN).min(h)]))
+    }
+
+    /// Сторінки, які варто розпізнати, якщо це скани; `true` - виділення вже чекає на їхній текст.
+    pub fn waiting(&self, now: f64) -> Vec<(usize, bool)> {
+        let mut pages: Vec<_> = self.selection.pending_pages().into_iter().map(|p| (p, true)).collect();
+        let rested = self.rest.filter(|(_, since, _)| now - since >= REST).map(|r| r.0);
+        let selected = self.shown_pages().filter(|p| self.selection.on_page(*p).is_some());
+        pages.extend(rested.into_iter().chain(selected).map(|p| (p, false)));
+        pages
+    }
+
+    /// Чи користувач саме зараз веде мишею виділення.
+    pub fn is_selecting(&self) -> bool {
+        matches!(self.drag, Some(Drag::Select { .. }))
     }
 
     fn request_text(&mut self, page: usize) {
@@ -473,11 +592,12 @@ impl View {
         doc: &DocId,
         cache: &mut TextureCache,
         wanted: &mut Vec<RenderRequest>,
-        lasso_tool: bool,
     ) -> bool {
         let outer = ui.available_rect_before_wrap();
         let area = Rect::from_min_max(outer.min, outer.max - vec2(BAR, BAR));
         let response = ui.interact(area, ui.scope_id().with("pages"), Sense::click_and_drag());
+        let before = (self.scale, self.viewport.x);
+        let fresh = self.scale <= 0.0 && self.start_at.is_none();
         self.viewport = Vec2F64 { x: f64::from(area.width()), y: f64::from(area.height()) };
 
         let hover = ui.input(|i| i.pointer.hover_pos()).filter(|p| response.contains_pointer() && area.contains(*p));
@@ -503,18 +623,35 @@ impl View {
 
         let target = self.target_scale();
         self.apply_scale(target, anchor);
+        // Стрічка буває ширша за вікно через одну альбомну сторінку, а решта сторінок стоїть посередині.
+        if fresh || self.zoom == Zoom::FitPage && before != (self.scale, self.viewport.x) {
+            self.scroll.x = (self.layout.total(self.scale).x - self.viewport.x) / 2.0;
+        }
         self.clamp_scroll();
-        self.select_with_mouse(ui, area, &response, lasso_tool, space);
+        self.select_with_mouse(ui, area, &response, space);
+        self.menu(&response);
         self.clamp_scroll();
         self.scrollbars(ui, outer, area);
         let hovered = hover.map(|p| self.locate(area, p, None));
+        let now = ui.input(|i| i.time);
+        self.rest = hovered.map(|h| match self.rest {
+            Some(rest) if (rest.0, rest.2) == (h.page, self.scroll.y) => rest,
+            _ => {
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(REST + 0.02));
+                (h.page, now, self.scroll.y)
+            }
+        });
         if !space && hover.is_some() && !response.dragged_by(egui::PointerButton::Middle) {
             if matches!(self.drag, Some(Drag::Stamp { .. })) {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-            } else if lasso_tool || matches!(self.drag, Some(Drag::Lasso(_))) {
+            } else if matches!(self.drag, Some(Drag::Lasso(_))) {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
             } else if self.drag.is_none() && hovered.is_some_and(|h| self.overlay_at(h).is_some()) {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+            } else if let (None, Some(address)) = (self.drag, hovered.and_then(|h| self.link_at(h))) {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                // Напис на сторінці може обіцяти одне, а вести посилання - деінде.
+                response.clone().on_hover_text_at_pointer(address);
             } else if matches!(self.drag, Some(Drag::Select { .. }))
                 || hovered.is_some_and(|h| self.selection.text(h.page).is_some_and(|t| t.is_over(h.at)))
             {
@@ -528,6 +665,7 @@ impl View {
         let mut last = first;
         let mut details = Vec::new();
         let mut painted_first = false;
+        let touched = hovered.and_then(|h| Some(self.overlay_at(h)?.id));
 
         for page in first..self.page_count() {
             let top = self.layout.top(page, self.scale) - self.scroll.y;
@@ -535,8 +673,7 @@ impl View {
                 break;
             }
             last = page;
-            let w = f64::from(self.layout.sizes[page][0]) * self.scale;
-            let h = self.layout.height(page, self.scale);
+            let [w, h] = self.layout.size(page, self.scale);
             // Прив'язка до фізичних пікселів, щоб текст не розмивався.
             let snap = |v: f64| (v * ppp).round() / ppp;
             let min = pos2(
@@ -583,7 +720,7 @@ impl View {
                 wanted.push(whole);
             }
             let to_screen = |r: PtRect| {
-                let v = r.map(|v| (f64::from(v) * self.scale) as f32);
+                let v = r.map(|v| (f64::from(v) * self.scale(page)) as f32);
                 Rect::from_min_max(rect.min + vec2(v[0], v[1]), rect.min + vec2(v[2], v[3]))
             };
             if let (Some(range), Some(text)) = (self.selection.on_page(page), self.selection.text(page)) {
@@ -602,6 +739,18 @@ impl View {
             for o in self.overlays.iter().filter(|o| page == o.page) {
                 let at = to_screen(o.rect);
                 let color = if o.warn { Color32::from_rgb(220, 90, 0) } else { Color32::from_rgb(20, 110, 230) };
+                if let Some(from) = o.standing {
+                    let held = matches!(self.drag, Some(Drag::Stamp { id, .. }) if id == o.id);
+                    if from != o.rect {
+                        // Старе місце блідне, а не зникає: під штампом міг бути текст.
+                        painter.rect_filled(to_screen(from), 0.0, Color32::from_white_alpha(200));
+                        painter.image(o.texture, at, UNIT_UV, Color32::WHITE);
+                    }
+                    if held || self.drag.is_none() && touched == Some(o.id) {
+                        painter.rect_stroke(at, 0.0, Stroke::new(1.0, color), StrokeKind::Outside);
+                    }
+                    continue;
+                }
                 painter.image(o.texture, at, UNIT_UV, Color32::from_white_alpha(220));
                 painter.rect_stroke(at, 0.0, Stroke::new(1.0, color), StrokeKind::Outside);
             }
@@ -609,7 +758,7 @@ impl View {
                 && lasso.from.page == page
                 && let Some(r) = lasso.rect(self.layout.sizes[page])
             {
-                let color = if lasso.ai { Color32::from_rgb(150, 70, 220) } else { Color32::from_rgb(20, 110, 230) };
+                let color = Color32::from_rgb(20, 110, 230);
                 painter.rect_filled(to_screen(r), 0.0, color.gamma_multiply(0.12));
                 painter.rect_stroke(to_screen(r), 0.0, Stroke::new(1.5, color), StrokeKind::Inside);
             }
@@ -620,7 +769,7 @@ impl View {
         for distance in 1..=PREFETCH {
             for page in [last.checked_add(distance), first.checked_sub(distance)].into_iter().flatten() {
                 if page < self.page_count() {
-                    let [w, h] = self.layout.sizes[page].map(|v| (f64::from(v) * self.scale * ppp).round().max(1.0));
+                    let [w, h] = self.layout.size(page, self.scale * ppp).map(|v| v.round().max(1.0));
                     let request = whole_page_request(doc, self.shown[page], [w, h]);
                     if cache.touch(doc, self.shown[page]).whole.as_ref().is_none_or(|t| t.request != request) {
                         wanted.push(request);
@@ -765,6 +914,21 @@ impl TextureCache {
         }
     }
 
+    /// Сторінка `new` - це `old` з іншим місцем штампа: доки її не намальовано, показуємо стару картинку.
+    pub fn follow(&mut self, doc: &DocId, old: Page, new: Page) {
+        let Some(shown) = self.pages.get(&(doc.clone(), old)).and_then(|p| p.whole.as_ref()) else { return };
+        let request = RenderRequest { page: new, full: [0, 0], ..shown.request.clone() };
+        let copy = Texture { handle: shown.handle.clone(), request, bytes: shown.bytes };
+        let entry = self.pages.entry((doc.clone(), new)).or_default();
+        entry.whole.get_or_insert(copy);
+        entry.last_used = self.frame;
+    }
+
+    /// Чи намальовано сторінку такою, якою вона є тепер.
+    pub fn is_fresh(&self, doc: &DocId, page: Page) -> bool {
+        self.pages.get(&(doc.clone(), page)).and_then(|p| p.whole.as_ref()).is_some_and(|t| t.request.full != [0, 0])
+    }
+
     /// Вміст сторінки змінився: стара картинка лишається на екрані, доки не буде нової.
     pub fn expire(&mut self, doc: &DocId, page: Page) {
         if let Some(textures) = self.pages.get_mut(&(doc.clone(), page)) {
@@ -800,12 +964,12 @@ pub fn first_request(doc: &DocId, sizes: Arc<[PageSize]>, outer: [f32; 2], ppp: 
     let [x, y] = outer.map(|v| f64::from(v - BAR));
     view.viewport = Vec2F64 { x, y };
     let scale = view.target_scale() * f64::from(ppp);
-    whole_page_request(doc, view.page(0), view.page_size(0).map(|v| (f64::from(v) * scale).round().max(1.0)))
+    whole_page_request(doc, view.page(0), view.layout.size(0, scale).map(|v| v.round().max(1.0)))
 }
 
 /// Невеликий рендер першої сторінки для вкладки, яку ще не показували.
 pub fn background_request(doc: &DocId, view: &View) -> RenderRequest {
-    whole_page_request(doc, view.page(0), view.page_size(0).map(|v| (f64::from(v) * POINTS_PER_PT).round().max(1.0)))
+    whole_page_request(doc, view.page(0), view.layout.size(0, POINTS_PER_PT).map(|v| v.round().max(1.0)))
 }
 
 #[cfg(test)]
@@ -901,7 +1065,7 @@ mod tests {
         let mut wanted = Vec::new();
         cache.begin_frame();
         let mut output = ctx.run_ui(input, |ui| {
-            v.show(ui, &"d".into(), cache, &mut wanted, false);
+            v.show(ui, &"d".into(), cache, &mut wanted);
         });
         output.textures_delta.clear();
         cache.end_frame();
@@ -954,7 +1118,7 @@ mod tests {
             hidden: false,
             rect: [100.0 + i as f32 * 20.0, 100.0, 120.0 + i as f32 * 20.0, 120.0],
         });
-        v.selection.set_text(0, std::sync::Arc::new(PageText::new(chars.collect())));
+        v.selection.set_text(0, std::sync::Arc::new(PageText::new(chars.collect())), true);
 
         let scale = v.scale;
         let left = v.page_left(0);
@@ -970,7 +1134,7 @@ mod tests {
                 };
                 cache.begin_frame();
                 let _ = ctx.run_ui(input, |ui| {
-                    v.show(ui, &"d".into(), &mut cache, &mut wanted, false);
+                    v.show(ui, &"d".into(), &mut cache, &mut wanted);
                 });
             };
             step(vec![egui::Event::PointerMoved(a)]);
@@ -985,28 +1149,118 @@ mod tests {
         drag(&mut v, egui::PointerButton::Primary, egui::Modifiers::NONE, a, b);
         assert_eq!(v.selection.range(), Some(((0, 2), (0, 7))));
 
-        for (button, modifiers, ai) in [
-            (egui::PointerButton::Secondary, egui::Modifiers::NONE, false),
-            (egui::PointerButton::Primary, egui::Modifiers::SHIFT, false),
-            (egui::PointerButton::Primary, egui::Modifiers::ALT, true),
-        ] {
-            let actions = drag(&mut v, button, modifiers, screen(300.0, 200.0), screen(50.0, 90.0));
-            assert_eq!(actions[0], Action::LassoStarted);
-            let Action::Lasso { page: 0, rect, ai: got } = actions[1] else { panic!("{actions:?}") };
-            assert_eq!(got, ai);
-            let expected = [50.0, 90.0, 300.0, 200.0];
-            assert!(rect.iter().zip(expected).all(|(a, b)| (a - b).abs() < 0.1), "{rect:?}");
-            assert_eq!(v.selection.range(), None);
-        }
+        let Some((0, area)) = v.selected_area() else { panic!() };
+        assert_eq!(area, [132.0, 92.0, 248.0, 128.0]);
+        // Права кнопка виділення не змінює: вона для меню.
+        assert!(drag(&mut v, egui::PointerButton::Secondary, egui::Modifiers::NONE, a, screen(50.0, 300.0)).is_empty());
+        assert_eq!(v.selection.range(), Some(((0, 2), (0, 7))));
 
-        // Штамп перехоплює ліву кнопку раніше за виділення, а права й далі обводить ласо.
-        v.overlays = vec![Overlay { id: 1, page: 0, texture: egui::TextureId::default(), rect: [130.0, 100.0, 250.0, 130.0], warn: false }];
+        let actions = drag(&mut v, egui::PointerButton::Primary, egui::Modifiers::SHIFT, screen(300.0, 200.0), screen(50.0, 90.0));
+        assert_eq!(actions[0], Action::LassoStarted);
+        let Action::Lasso { page: 0, rect } = actions[1] else { panic!("{actions:?}") };
+        let expected = [50.0, 90.0, 300.0, 200.0];
+        assert!(rect.iter().zip(expected).all(|(a, b)| (a - b).abs() < 0.1), "{rect:?}");
+        assert_eq!(v.selection.range(), None);
+
+        // Штамп перехоплює ліву кнопку раніше за виділення.
+        v.overlays = vec![Overlay { id: 1, page: 0, texture: egui::TextureId::default(), rect: [130.0, 100.0, 250.0, 130.0], warn: false, standing: None }];
         let actions = drag(&mut v, egui::PointerButton::Primary, egui::Modifiers::NONE, a, screen(181.0, 310.0));
-        let Some(Action::StampMoved { id: 1, at }) = actions.last() else { panic!("{actions:?}") };
+        let [.., Action::StampMoved { id: 1, at }, Action::StampDropped { id: 1 }] = &actions[..] else { panic!("{actions:?}") };
         assert!((at[0] - 170.0).abs() < 0.1 && (at[1] - 300.0).abs() < 0.1, "{at:?}");
         assert_eq!(v.selection.range(), None);
-        let actions = drag(&mut v, egui::PointerButton::Secondary, egui::Modifiers::NONE, a, screen(300.0, 200.0));
-        assert_eq!(actions[0], Action::LassoStarted);
+    }
+
+    #[test]
+    fn whole_page_is_shown_next_to_a_wider_one() {
+        let ctx = egui::Context::default();
+        let mut cache = TextureCache::new(256);
+        let mut v = View::new([[600.0, 800.0], [2400.0, 800.0]].into());
+        v.zoom = Zoom::FitPage;
+        frame(&ctx, &mut v, &mut cache, vec![]);
+        let (left, width) = (v.page_left(0), 600.0 * v.scale);
+        assert!(left >= 0.0 && left + width <= v.viewport.x && (left * 2.0 + width - v.viewport.x).abs() < 1.0, "{left} {width}");
+    }
+
+    #[test]
+    fn pages_of_any_size_look_the_same() {
+        // Скан на 1700 пунктів, далі А4, його трохи інший двійник, А4 боком і чек.
+        let sizes = [[1700.0, 2338.0], [595.44, 842.4], [595.2, 841.92], [595.44, 842.4], [842.0, 595.0], [200.0, 900.0]];
+        let mut v = View::new(sizes.into());
+        v.viewport = Vec2F64 { x: 1000.0, y: 700.0 };
+        v.scale = v.target_scale();
+        let widths: Vec<_> = (0..6).map(|p| v.layout.size(p, 1.0)[0].round()).collect();
+        assert_eq!(widths, [595.0, 595.0, 595.0, 595.0, 842.0, 595.0]);
+        assert_eq!(v.page_size(0), [1700.0, 2338.0]);
+        // Точка на екрані лишається тією самою точкою справжньої сторінки.
+        let area = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 700.0));
+        let at = pos2((v.page_left(0) + 850.0 * v.scale(0)) as f32, (GAP + 500.0 * v.scale(0)) as f32);
+        let place = v.locate(area, at, None);
+        assert!(place.page == 0 && (place.at[0] - 850.0).abs() < 0.1 && (place.at[1] - 500.0).abs() < 0.1, "{place:?}");
+        // Звичайний документ показано як раніше, повернутий аркуш - той самий аркуш.
+        assert_eq!(even_out(&[[842.0, 595.0], [595.0, 842.0]]), [1.0, 1.0]);
+        assert_eq!(even_out(&[[300.0, 400.0]; 3]), [1.0; 3]);
+        // Порівну - зразком стає А4.
+        assert_eq!(even_out(&[[1190.0, 1684.0], [595.0, 842.0]]), [0.5, 1.0]);
+    }
+
+    #[test]
+    fn click_opens_a_link_and_drag_does_not() {
+        let ctx = egui::Context::default();
+        let mut cache = TextureCache::new(256);
+        let mut v = View::new([[1200.0, 1600.0], [600.0, 800.0], [600.0, 800.0]].into());
+        frame(&ctx, &mut v, &mut cache, vec![]);
+        let link = |address: &str, y| Link { rect: [200.0, y, 600.0, y + 40.0], address: address.into() };
+        v.set_links(Page::main(0), vec![link("https://site.ua", 100.0), link("file:///C:/a.exe", 200.0)]);
+        let screen = |v: &View, y: f64| pos2((v.page_left(0) + 400.0 * v.scale(0)) as f32, (GAP + y * v.scale(0)) as f32);
+        let mut time = 0.0;
+        let mut press = |v: &mut View, from: Pos2, to: Pos2| {
+            v.actions.clear();
+            // Окремі клацання, а не подвійне.
+            time += 5.0;
+            let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            for event in [egui::Event::PointerMoved(from), button(from, true), egui::Event::PointerMoved(to), button(to, false)] {
+                time += 0.05;
+                let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 700.0)));
+                let input = egui::RawInput { screen_rect, time: Some(time), events: vec![event], ..Default::default() };
+                cache.begin_frame();
+                ctx.run_ui(input, |ui| _ = v.show(ui, &"d".into(), &mut cache, &mut Vec::new())).textures_delta.clear();
+            }
+            v.actions.iter().filter(|a| matches!(a, Action::OpenLink(_))).count()
+        };
+        let (on, off, file) = (screen(&v, 120.0), screen(&v, 170.0), screen(&v, 220.0));
+        assert_eq!(press(&mut v, on, on), 1);
+        assert_eq!(v.actions.last(), Some(&Action::OpenLink("https://site.ua".into())));
+        assert_eq!((press(&mut v, off, off), press(&mut v, file, file)), (0, 0));
+        assert_eq!(press(&mut v, on, on + vec2(60.0, 0.0)), 0, "це виділення тексту");
+    }
+
+    #[test]
+    fn right_click_opens_a_menu_with_copy() {
+        use crate::pdf_engine::text_layer::PageText;
+        let ctx = egui::Context::default();
+        let mut cache = TextureCache::new(256);
+        let mut v = View::new(vec![[600.0, 800.0]; 3].into());
+        frame(&ctx, &mut v, &mut cache, vec![]);
+        let words = PageText::from_words(&[vec![("Наказ".into(), [100.0, 100.0, 200.0, 120.0])]]);
+        v.selection.set_text(0, Arc::new(words), true);
+        v.selection.select_all(3);
+        let click = |v: &mut View, cache: &mut TextureCache, pos, button| {
+            let press = |pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() };
+            for event in [egui::Event::PointerMoved(pos), press(true), press(false)] {
+                let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 700.0)));
+                let input = egui::RawInput { screen_rect, events: vec![event], ..Default::default() };
+                cache.begin_frame();
+                ctx.run_ui(input, |ui| _ = v.show(ui, &"d".into(), cache, &mut Vec::new())).textures_delta.clear();
+            }
+        };
+        let at = pos2(500.0, 350.0);
+        click(&mut v, &mut cache, at, egui::PointerButton::Secondary);
+        frame(&ctx, &mut v, &mut cache, vec![]);
+        assert!(egui::Popup::is_any_open(&ctx) && v.selection.range().is_some());
+        v.actions.clear();
+        click(&mut v, &mut cache, at + vec2(30.0, 16.0), egui::PointerButton::Primary);
+        assert_eq!(v.actions, [Action::Copy]);
+        assert!(v.selection.range().is_some(), "вибір у меню виділення не знімає");
     }
 
     #[test]

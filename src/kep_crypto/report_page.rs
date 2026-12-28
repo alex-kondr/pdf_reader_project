@@ -1,19 +1,16 @@
-//! Сторінка протоколу перевірки КЕП: вектор, А4.
+//! Сторінка протоколу перевірки КЕП: вектор, А4. Поля, їхній порядок і формулювання - як у звичному протоколі
+//! онлайн-сервісу. Його назви тут немає: перевіряла ця програма, а не він.
 
 use super::Checked;
-use crate::{
-    branding,
-    pdf_writer::{A4, BLACK, Canvas, Color, Fonts, Style},
-};
+use crate::pdf_writer::{A4, BLACK, Canvas, Fonts, Style};
 use kep_helper::{Moment, Signer, Status, TimeSource};
 
-const LEFT: f32 = 50.0;
-const RIGHT: f32 = A4[0] - 40.0;
-const VALUES: f32 = 205.0;
-const BOTTOM: f32 = A4[1] - 50.0;
-const SIZE: f32 = 10.0;
-const STEP: f32 = 13.0;
-const GRAY: Color = [0.4; 3];
+const LEFT: f32 = 20.0;
+const WIDTH: f32 = A4[0] - 2.0 * LEFT;
+const TOP: f32 = 34.0;
+const BOTTOM: f32 = A4[1] - 30.0;
+const SIZE: f32 = 10.5;
+const STEP: f32 = 12.5;
 
 pub fn moment_text(m: &Moment) -> String {
     let [year, month, day, hour, minute, second] = m;
@@ -24,52 +21,61 @@ pub fn date_text(m: &Moment) -> String {
     moment_text(m)[..10].to_owned()
 }
 
-fn status(s: Status) -> (&'static str, Color) {
-    match s {
-        Status::Valid => ("ПІДПИС ВІРНИЙ", [0.0, 0.45, 0.15]),
-        Status::Unconfirmed => ("ПОПЕРЕДЖЕННЯ", [0.75, 0.4, 0.0]),
-        Status::Invalid => ("ПІДПИС НЕВІРНИЙ", [0.75, 0.05, 0.05]),
+/// `11:08:19 28.12.2026`
+fn time_first(m: &Moment) -> String {
+    let text = moment_text(m);
+    format!("{} {}", &text[11..], &text[..10])
+}
+
+fn size(bytes: usize) -> String {
+    let kb = bytes as f64 / 1024.0;
+    match bytes {
+        0..1024 => format!("{bytes} Б"),
+        _ if kb < 1024.0 => format!("{kb:.1} КБ"),
+        _ => format!("{:.1} МБ", kb / 1024.0),
     }
+}
+
+fn result(s: &Signer) -> String {
+    let text = match s.status {
+        Status::Valid => return "Підпис створено та перевірено успішно. Цілісність даних підтверджено".into(),
+        Status::Unconfirmed => "Підпис не підтверджено.",
+        Status::Invalid => "Підпис невірний.",
+    };
+    format!("{text} {}", s.note).trim_end().into()
 }
 
 /// Кваліфікований підпис - це кваліфікований сертифікат і ключ у захищеному носії.
-fn kind(s: &Signer) -> &'static str {
-    match (s.qualified, s.protected_key) {
-        (true, true) => "Кваліфікований електронний підпис (КЕП)",
-        (true, false) => "Удосконалений електронний підпис на кваліфікованому сертифікаті (УЕП)",
-        _ => "Удосконалений електронний підпис (УЕП)",
-    }
-}
-
 fn rows(s: &Signer) -> Vec<(&'static str, String)> {
-    let time = match (&s.time, s.time_source) {
-        (Some(t), TimeSource::Tsp) => format!("{} (позначка часу)", moment_text(t)),
-        (Some(t), _) => format!("{} (за годинником підписувача)", moment_text(t)),
-        (None, _) => "не вказано".into(),
+    let time = match s.time_source {
+        TimeSource::Tsp => "Час підпису (підтверджено кваліфікованою позначкою часу для підпису від Надавача)",
+        TimeSource::Data => "Час підпису (підтверджено кваліфікованою позначкою часу для даних від Надавача)",
+        TimeSource::Local | TimeSource::None => "Час підпису (не підтверджено кваліфікованою позначкою часу)",
     };
-    let term = |m: &Moment| if m[0] == 0 { "-".into() } else { moment_text(m) };
+    let country = if s.country.eq_ignore_ascii_case("UA") { "Україна" } else { &s.country };
     let known = !s.serial.is_empty();
-    let mut rows = vec![("Тип підпису:", if known { kind(s).into() } else { String::new() }), ("Підписувач:", s.name.clone())];
-    rows.extend([
-        ("Організація:", s.organization.clone()),
-        ("Підрозділ:", s.unit.clone()),
-        ("Посада:", s.title.clone()),
-        ("РНОКПП:", s.drfo.clone()),
-        ("ЄДРПОУ:", s.edrpou.clone()),
-        ("Надавач (КНЕДП/АЦСК):", s.issuer.clone()),
-        ("Серійний номер сертифіката:", s.serial.clone()),
-    ]);
-    if known {
-        rows.push(("Сертифікат чинний:", format!("від {} до {}", term(&s.valid_from), term(&s.valid_to))));
-    }
-    rows.push(("Час підпису:", time));
-    if known {
-        rows.push(("Носій ключа:", if s.protected_key { "захищений носій" } else { "файловий або незахищений носій" }.into()));
-    }
-    if s.partial {
-        rows.push(("Обсяг:", "підпис охоплює не всі файли контейнера".into()));
-    }
-    rows.push(("Примітка:", s.note.clone()));
+    let of_known = |text: &str| if known { text.to_owned() } else { String::new() };
+    let mut rows = vec![
+        ("Підписувач", if s.common_name.is_empty() { s.name.clone() } else { s.common_name.clone() }),
+        ("П.І.Б.", s.name.clone()),
+        ("Країна", country.into()),
+        ("РНОКПП", s.drfo.clone()),
+        ("Організація (установа)", s.organization.clone()),
+        ("Підрозділ", s.unit.clone()),
+        ("Посада", s.title.clone()),
+        ("Код ЄДРПОУ", s.edrpou.clone()),
+        (time, s.time.as_ref().map_or("Не визначено".into(), time_first)),
+        ("Сертифікат виданий", s.issuer.clone()),
+        ("Серійний номер", s.serial.clone()),
+        ("Тип носія особистого ключа", of_known(if s.protected_key { "Захищений (ЗНКІ)" } else { "Незахищений" })),
+        ("Серійний номер носія особистого ключа", of_known("Не визначено")),
+        ("Алгоритм підпису", s.algorithm.clone()),
+        ("Тип підпису", of_known(if s.qualified && s.protected_key { "Кваліфікований" } else { "Удосконалений" })),
+        ("Тип контейнера", s.container.clone()),
+        ("Формат підпису", s.format.clone()),
+        ("Сертифікат", of_known(if s.qualified { "Кваліфікований" } else { "Некваліфікований" })),
+        ("Обсяг", if s.partial { "Підпис охоплює не всі файли контейнера".into() } else { String::new() }),
+    ];
     rows.retain(|(_, value)| !value.is_empty());
     rows
 }
@@ -80,77 +86,67 @@ struct Sheet<'a> {
 }
 
 impl Sheet<'_> {
-    /// Рядки пари «назва - значення».
-    fn lines(&self, value: &str) -> Vec<String> {
-        self.canvas.wrap(value, Style::Regular, SIZE, RIGHT - VALUES)
+    fn lines(&self, text: &str) -> Vec<String> {
+        self.canvas.wrap(text, Style::Regular, SIZE, WIDTH)
+    }
+
+    /// Довгі назви й примітки переносяться, а за потреби переходять на нову сторінку.
+    fn line(&mut self, text: &str) {
+        for line in self.lines(text) {
+            self.need(STEP);
+            self.canvas.text([LEFT, self.y], &line, Style::Regular, SIZE, BLACK);
+            self.y += STEP;
+        }
     }
 
     fn row(&mut self, name: &str, value: &str) {
-        let lines = self.lines(value);
-        // Дуже довгі значення (примітки, назви файлів) можуть перейти на нову сторінку.
-        for (i, line) in lines.iter().enumerate() {
-            self.need(STEP);
-            if i == 0 {
-                self.canvas.text([LEFT, self.y], name, Style::Regular, SIZE, GRAY);
-            }
-            self.canvas.text([VALUES, self.y], line, Style::Regular, SIZE, BLACK);
-            self.y += STEP;
-        }
+        self.line(&format!("{name}: {value}"));
+    }
+
+    fn centered(&mut self, text: &str) {
+        let width = self.canvas.width(text, Style::Regular, SIZE);
+        self.canvas.text([LEFT + (WIDTH - width) / 2.0, self.y], text, Style::Regular, SIZE, BLACK);
+        self.y += STEP;
     }
 
     fn need(&mut self, height: f32) {
         if self.y + height > BOTTOM {
             self.canvas.new_page();
-            self.y = 60.0;
+            self.y = TOP;
         }
     }
 }
 
 pub fn render(fonts: &Fonts, checked: &Checked) -> Result<Vec<u8>, String> {
-    let mut sheet = Sheet { canvas: Canvas::new(fonts, A4)?, y: 60.0 };
-    for line in [
-        "ПРОТОКОЛ СТВОРЕННЯ ТА ПЕРЕВІРКИ",
-        "КВАЛІФІКОВАНОГО ТА УДОСКОНАЛЕНОГО",
-        "ЕЛЕКТРОННОГО ПІДПИСУ",
-    ] {
-        let width = sheet.canvas.width(line, Style::Bold, 13.0);
-        sheet.canvas.text([(LEFT + RIGHT - width) / 2.0, sheet.y], line, Style::Bold, 13.0, BLACK);
-        sheet.y += 17.0;
-    }
-    sheet.y += 8.0;
-    sheet.row("Дата і час перевірки:", &moment_text(&checked.time));
-    sheet.row("Перевірений файл:", &checked.name);
+    let mut sheet = Sheet { canvas: Canvas::new(fonts, A4)?, y: TOP };
+    sheet.centered("ПРОТОКОЛ");
+    sheet.centered("створення та перевірки кваліфікованого та удосконаленого електронного підпису");
+    sheet.y += STEP;
+    sheet.row("Дата та час", &time_first(&checked.time));
+    sheet.y += STEP;
+    sheet.row("Назва файлу з підписом", &checked.name);
+    sheet.row("Розмір файлу з підписом", &size(checked.size));
     for file in &checked.files {
-        if checked.files.len() > 1 || file.name != checked.name {
-            sheet.row("Підписаний документ:", &file.name);
-        }
-        sheet.row("Контрольна сума SHA-256:", &file.sha256);
+        sheet.y += STEP;
+        sheet.row("Назва файлу без підпису", &file.name);
+        sheet.row("Розмір файлу без підпису", &size(file.size));
         if !file.shown {
-            sheet.row("", "Файл такого типу не вдалося показати на сторінках документа.");
+            sheet.line("Файл такого типу не вдалося показати на сторінках документа.");
         }
     }
-    sheet.row("Кількість підписів:", &checked.signers.len().to_string());
-
     for (i, signer) in checked.signers.iter().enumerate() {
         let rows = rows(signer);
-        let height: f32 = rows.iter().map(|(_, v)| sheet.lines(v).len() as f32 * STEP).sum();
-        sheet.y += 8.0;
-        sheet.need((height + 26.0).min(BOTTOM - 80.0));
-        let (text, color) = status(signer.status);
-        let title = format!("Підпис {}", i + 1);
-        let band = [LEFT - 6.0, sheet.y - 4.0, RIGHT + 6.0, sheet.y + 14.0];
-        sheet.canvas.fill(band, [0.94; 3]);
-        sheet.canvas.text([LEFT, sheet.y + 9.0], &title, Style::Bold, 11.0, BLACK);
-        let width = sheet.canvas.width(text, Style::Bold, 11.0);
-        sheet.canvas.text([RIGHT - width, sheet.y + 9.0], text, Style::Bold, 11.0, color);
-        sheet.y += 28.0;
+        let height = rows.iter().map(|(name, v)| sheet.lines(&format!("{name}: {v}")).len()).sum::<usize>() as f32 * STEP;
+        sheet.y += 2.0 * STEP;
+        sheet.need((height + 5.0 * STEP).min(BOTTOM - TOP));
+        if checked.signers.len() > 1 {
+            sheet.line(&format!("Підпис {} з {}", i + 1, checked.signers.len()));
+        }
+        sheet.row("Результат перевірки підпису", &result(signer));
+        sheet.y += STEP;
         for (name, value) in rows {
             sheet.row(name, &value);
         }
     }
-    sheet.y += 8.0;
-    sheet.need(STEP);
-    let footer = format!("Сформовано програмою {} {}, бібліотека підпису АТ «ІІТ». Час київський.", branding::APP_NAME, branding::VERSION);
-    sheet.canvas.text([LEFT, sheet.y], &footer, Style::Regular, 8.0, GRAY);
     sheet.canvas.finish()
 }

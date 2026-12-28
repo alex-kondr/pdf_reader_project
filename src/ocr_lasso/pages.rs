@@ -1,4 +1,4 @@
-//! Розпізнавання цілих сторінок для пошуку: кілька потоків, кожен зі своїм рушієм.
+//! Розпізнавання цілих сторінок для пошуку й виділення тексту: кілька потоків, кожен зі своїм рушієм.
 //!
 //! Потоки з'являються лише за потреби й зникають, коли роботи немає: разом вони займають помітну пам'ять.
 
@@ -48,11 +48,11 @@ impl Pool {
         Self { dir, shared: Arc::default() }
     }
 
-    /// `size` - розмір сторінки в пунктах. `done` викликається в іншому потоці.
-    pub fn read(&self, image: &Snapshot, size: PageSize, done: impl FnOnce(Result<Reading, String>) + Send + 'static) {
+    /// `size` - розмір сторінки в пунктах, `urgent` - поза чергою. `done` викликається в іншому потоці.
+    pub fn read(&self, image: &Snapshot, size: PageSize, urgent: bool, done: impl FnOnce(Result<Reading, String>) + Send + 'static) {
         let job = Job { image: to_gray(image), size, done: Box::new(done) };
         let mut state = self.shared.0.lock().unwrap();
-        state.jobs.push_back(job);
+        if urgent { state.jobs.push_front(job) } else { state.jobs.push_back(job) }
         if state.jobs.len() > state.idle && state.threads < workers() {
             state.threads += 1;
             let (dir, shared) = (self.dir.clone(), self.shared.clone());
@@ -164,7 +164,7 @@ mod tests {
         let file = libs.join("../tests/fixtures/text_and_scan.pdf");
         engine.open("d".into(), Input { path: file, temporary: false }, None);
         // Останньої сторінки немає, але відповідь усе одно має бути.
-        (0..4).for_each(|i| engine.look_up("d".into(), Page::main(i), 7, None));
+        (0..4).for_each(|i| engine.look_up("d".into(), Page::main(i), 7, None, false));
         let mut scans = Vec::new();
         while scans.len() < 4 {
             if let EngineEvent::Searchable { scan, token: 7, .. } = received.recv().unwrap() {
@@ -175,7 +175,7 @@ mod tests {
         assert_eq!(scans.iter().map(Option::is_some).collect::<Vec<_>>(), [false, true, true, false]);
         assert_ne!(scans[1], scans[2]);
 
-        engine.look_up("d".into(), Page::main(2), 8, scans[2]);
+        engine.look_up("d".into(), Page::main(2), 8, scans[2], false);
         let (image, size) = loop {
             if let EngineEvent::Pictured { image, size, token: 8, .. } = received.recv().unwrap() {
                 break (image.unwrap(), size);
@@ -183,7 +183,7 @@ mod tests {
         };
         engine.stop();
         let (done, result) = channel();
-        Pool::new(libs).read(&image, size, move |r| drop(done.send(r)));
+        Pool::new(libs).read(&image, size, false, move |r| drop(done.send(r)));
         let reading = result.recv().unwrap().unwrap();
         assert!(reading.sure && reading.turn == 0);
         let text = reading.text();

@@ -65,8 +65,7 @@ pub enum Order {
     Clean { from: Handed, to: Handed },
     Stamp(StampRequest),
     Close { id: DocId },
-    Text { id: DocId, page: Page },
-    LookUp { id: DocId, page: Page, token: u64, picture: Option<ScanPage> },
+    LookUp { id: DocId, page: Page, token: u64, picture: Option<ScanPage>, thorough: bool },
     Extract { id: DocId, pages: Pages, source: Source, token: u64, mode: Mode },
     Shrink { id: DocId, token: u64, request: shrink::Request },
     Draw(Drawing),
@@ -157,7 +156,7 @@ pub fn is_valid(event: &EngineEvent) -> bool {
         EngineEvent::Rendered(image) => {
             image.rgba.is_empty() || fits([image.request.crop[2], image.request.crop[3]], &image.rgba)
         }
-        EngineEvent::Text { text, .. } | EngineEvent::Searchable { text, .. } => text.is_valid(),
+        EngineEvent::Searchable { text, links, .. } => text.is_valid() && links.iter().flat_map(|l| l.rect).all(f32::is_finite),
         EngineEvent::Extracted(e) => e.parts.iter().all(|p| match p {
             Part::Text(_) => true,
             Part::Image(image) => whole(image),
@@ -165,6 +164,9 @@ pub fn is_valid(event: &EngineEvent) -> bool {
         EngineEvent::Pictured { image, size, .. } => image.as_ref().is_none_or(whole) && sane(&[*size]),
         EngineEvent::Stamp(StampReply::Look { picture: Ok(Some(p)), .. } | StampReply::Badge(Ok(p))) => {
             fits(p.size, &p.rgba) && p.rect.iter().all(|v| v.is_finite()) && p.empty.is_finite()
+        }
+        EngineEvent::Stamp(StampReply::Standing { stamps, turn, .. }) => {
+            *turn < 4 && stamps.iter().all(|s| s.number > 0 && fits(s.size, &s.rgba) && s.rect.iter().all(|v| v.is_finite()))
         }
         _ => true,
     }

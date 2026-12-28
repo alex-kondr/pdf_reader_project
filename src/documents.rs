@@ -7,12 +7,15 @@
 use crate::{
     config::{self, KepSettings, Settings, WindowMode},
     context,
+    drops::{self, Borrowed},
     lang::Language,
     ipc_server::{DocInfo, Handler, Node, now_ms},
+    links::Link,
     kep_crypto::{self, Refusal, Summary, auto_pair::{self, Targets}, client},
     modules::{self, Module},
-    ocr_lasso::{self, Gemini, Outcome},
+    ocr_lasso::{self, Outcome},
     page_editor::converters,
+    page_reader,
     pdf_engine::{
         self, DocId, Drawing, Engine, EngineEvent, Extracted, Input, Isolation, Mode, OpenError, PageSize, Part, RenderRequest,
         RenderedImage, ScanPage, Source,
@@ -23,6 +26,7 @@ use crate::{
         text_layer::PageText,
     },
     printing::{self, Failure, Options, Paper, Sheet},
+    search,
     scanner::{self, Device, Driver, Profile, Scan},
     stamps::Stamping,
     threats::{Findings, antivirus},
@@ -90,12 +94,11 @@ pub enum UiMessage {
     Cleaned(Result<PathBuf, String>),
     Closed(DocId),
     Rendered(RenderedImage),
-    Text { id: DocId, page: Page, text: Arc<PageText> },
-    /// Сторінка для пошуку; `scan` - текст треба ще розпізнати, `known` - його розпізнано раніше.
+    /// Текст сторінки; `scan` - текст треба ще розпізнати, `known` - його розпізнано раніше.
     /// `token` - з `Documents::look_up`.
-    Searchable { id: DocId, page: Page, token: u64, text: Arc<PageText>, scan: Option<ScanPage>, known: Option<Reading> },
+    Searchable { id: DocId, page: Page, token: u64, text: Arc<PageText>, scan: Option<ScanPage>, known: Option<Reading>, links: Vec<Link> },
     /// Розпізнана сторінка.
-    Recognized { id: DocId, page: Page, token: u64, result: Result<Reading, String> },
+    Recognized { id: DocId, page: Page, token: u64, scan: ScanPage, result: Result<Reading, String> },
     /// Текст або таблиця для буфера обміну; `token` - з `Documents::extract`.
     Copied { token: u64, result: Outcome },
     /// Файли готові до вставлення; `token` - з `Documents::attach`.
@@ -163,6 +166,8 @@ struct Entry {
     current: PathBuf,
     /// Відкрито тимчасовий PDF, отриманий з Word або зображення.
     converted: bool,
+    /// Файл узято з архіву: він лежить у тимчасовій папці, а `path` - де його запропонують зберегти.
+    borrowed: Option<Borrowed>,
     /// Документ із підписаного файлу або під паролем: доки його не збережено, тексту на диск не пишемо.
     private: bool,
     dirty: bool,
@@ -187,6 +192,7 @@ impl Entry {
             path: path.into(),
             current: path.into(),
             converted: false,
+            borrowed: None,
             private: false,
             dirty: false,
             pages: Arc::new([]),
@@ -198,6 +204,16 @@ impl Entry {
             kep: None,
             printing: 0,
         }
+    }
+
+    /// Файл, з якого читати.
+    fn file(&self) -> &Path {
+        self.borrowed.as_ref().map_or(&self.path, Borrowed::path)
+    }
+
+    /// Чи живе документ у файлі `path`.
+    fn lives_in(&self, path: &Path) -> bool {
+        self.borrowed.is_none() && same_path(&self.current, path)
     }
 }
 
@@ -222,10 +238,19 @@ pub struct Documents {
     viewport: Mutex<Option<([f32; 2], f32)>>,
 }
 
-/// Конверт А6 (105 x 148 мм) у будь-якій орієнтації.
+/// Друкується на конверті: сам А6 (105 x 148 мм) у будь-якій орієнтації або поштова наклейка 100 x 100 мм.
 pub fn is_a6([w, h]: PageSize) -> bool {
     let mm = |pt: f32| pt * 25.4 / 72.0;
-    (97.0..=115.0).contains(&mm(w.min(h))) && (140.0..=165.0).contains(&mm(w.max(h)))
+    let (short, long) = (mm(w.min(h)), mm(w.max(h)));
+    (97.0..=115.0).contains(&short) && ((140.0..=165.0).contains(&long) || (97.0..=103.0).contains(&long))
+}
+
+/// Файли з архіву, які додають до документа: PDF видалить рушій, щойно відкриє, решту вже перетворено.
+fn given_away(files: &[PathBuf], mut inputs: Vec<Result<Input, String>>) -> Vec<Result<Input, String>> {
+    inputs.iter_mut().flatten().filter(|i| files.contains(&i.path)).for_each(|i| i.temporary |= drops::is_borrowed(&i.path));
+    let used = |f: &&PathBuf| inputs.iter().flatten().any(|i| i.path == **f);
+    files.iter().filter(|f| !used(f)).for_each(|f| drops::discard(f));
+    inputs
 }
 
 /// Аргумент запуску: файл відкривають із самого застосунку, тож про друк А6 не питаємо.
@@ -389,17 +414,22 @@ impl Documents {
 
     /// Відкриває документ у цьому процесі або показує вже відкритий.
     pub fn open(&self, path: &Path) -> DocId {
-        let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
-        let beside = auto_pair::signature_beside(&path);
+        let file = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+        let beside = auto_pair::signature_beside(&file);
+        let borrowed = Borrowed::new(&file);
+        let path = match (&borrowed, file.file_name()) {
+            (Some(_), Some(name)) => config::documents_dir().join(name),
+            _ => file.clone(),
+        };
         let id: DocId = {
             let mut entries = self.entries.lock().unwrap();
-            if let Some(e) = entries.iter().find(|e| !e.closing && same_path(&e.current, &path)) {
+            if let Some(e) = entries.iter().find(|e| borrowed.is_none() && !e.closing && e.lives_in(&path)) {
                 let id = e.id.clone();
                 drop(entries);
                 self.notify(UiMessage::Activate(id.clone()));
                 return id;
             }
-            let entry = Entry { checking: beside.is_some(), ..Entry::new(&path) };
+            let entry = Entry { checking: beside.is_some(), converted: borrowed.is_some(), borrowed, ..Entry::new(&path) };
             let id = entry.id.clone();
             entries.push(entry);
             id
@@ -408,11 +438,16 @@ impl Documents {
         if auto_pair::without_signature(&path) != path {
             self.kep.run(client::Client::warm);
         }
-        self.engine().open(id.clone(), Input { path: path.clone(), temporary: false }, None);
+        self.engine().open(id.clone(), Input { path: file.clone(), temporary: false }, None);
         if let (Some(sign), Some(docs)) = (beside, self.me.get().and_then(Weak::upgrade)) {
-            docs.check_beside(id.clone(), path, sign);
+            docs.check_beside(id.clone(), file, sign);
         }
         id
+    }
+
+    /// Чи взято документ з архіву і ще нікуди не збережено.
+    pub fn is_borrowed(&self, id: &DocId) -> bool {
+        self.entries.lock().unwrap().iter().any(|e| e.id == *id && e.borrowed.is_some())
     }
 
     fn announce(&self, id: &DocId, path: &Path) {
@@ -501,7 +536,7 @@ impl Documents {
             let mut entries = self.entries.lock().unwrap();
             let Some(e) = entries.iter_mut().find(|e| e.id == id && !e.closing) else { return };
             (e.converted, e.private, e.checking) = (true, true, true);
-            e.path.clone()
+            e.file().to_owned()
         };
         self.notify(UiMessage::Checking(id.clone()));
         let docs = self.clone();
@@ -652,7 +687,7 @@ impl Documents {
     pub fn retry_with_password(&self, id: &DocId, password: String) {
         let path = self.entries.lock().unwrap().iter_mut().find(|e| e.id == *id).map(|e| {
             e.private = true;
-            e.path.clone()
+            e.file().to_owned()
         });
         if let Some(path) = path {
             self.engine().open(id.clone(), Input { path, temporary: false }, Some(password));
@@ -683,7 +718,7 @@ impl Documents {
             let mut entries = self.entries.lock().unwrap();
             let Some(e) = entries.iter_mut().find(|e| e.id == id && !e.closing) else { return };
             e.converted = true;
-            e.path.clone()
+            e.file().to_owned()
         };
         self.notify(UiMessage::Converting(id.clone()));
         let docs = self.clone();
@@ -710,9 +745,10 @@ impl Documents {
             matches!(kind, Ok(FileKind::Cms | FileKind::Asic))
         };
         if !files.iter().any(is_signed) {
-            return self.converter.convert(files, move |inputs| docs.engine().attach(id, token, inputs));
+            return self.converter.convert(files.clone(), move |inputs| docs.engine().attach(id, token, given_away(&files, inputs)));
         }
         // Підписані файли додаються разом зі своїми протоколами.
+        let taken = files.clone();
         self.kep.run(move |client| {
             let mut plain = Vec::new();
             let parts: Vec<Option<Vec<Result<Input, String>>>> = files
@@ -734,7 +770,7 @@ impl Documents {
             service.converter.convert(plain, move |converted| {
                 let mut converted = converted.into_iter();
                 let inputs = parts.into_iter().flat_map(|p| p.unwrap_or_else(|| converted.next().into_iter().collect()));
-                docs.engine().attach(id, token, inputs.collect());
+                docs.engine().attach(id, token, given_away(&taken, inputs.collect()));
             });
         });
     }
@@ -743,7 +779,7 @@ impl Documents {
     pub fn save(&self, id: &DocId, pages: Pages, target: PathBuf, copy: bool, stamping: Option<Stamping>) {
         let error = {
             let entries = self.entries.lock().unwrap();
-            if entries.iter().any(|e| e.id != *id && same_path(&e.current, &target)) {
+            if entries.iter().any(|e| e.id != *id && e.lives_in(&target)) {
                 Some(tr!("Цей файл відкрито в іншій вкладці. Оберіть іншу назву.", "This file is open in another tab. Choose another name."))
             } else if !copy && entries.iter().any(|e| e.id == *id && e.printing > 0) {
                 // Після збереження сторінки мають інші номери, а друк ще йде за старими.
@@ -766,7 +802,7 @@ impl Documents {
     /// Стискає сторінки в новий файл; результат - `UiMessage::Shrunk` із тим самим `token`.
     pub fn shrink(&self, id: &DocId, token: u64, request: shrink::Request) {
         let busy = request.goal != shrink::Goal::Forecast
-            && self.entries.lock().unwrap().iter().any(|e| same_path(&e.current, &request.target));
+            && self.entries.lock().unwrap().iter().any(|e| e.lives_in(&request.target));
         if busy {
             let outcome = shrink::Outcome::Failed(tr!("Цей файл зараз відкрито. Оберіть іншу назву.", "This file is open right now. Choose another name.").into());
             return self.notify(UiMessage::Shrunk { token, outcome });
@@ -823,13 +859,9 @@ impl Documents {
         self.engine().set_wanted(wanted);
     }
 
-    pub fn load_text(&self, id: &DocId, page: Page) {
-        self.engine().load_text(id.clone(), page);
-    }
-
-    /// Текст сторінки для пошуку (`UiMessage::Searchable`), а з `picture` - розпізнаний зі скану (`Recognized`).
-    pub fn look_up(&self, id: &DocId, page: Page, token: u64, picture: Option<ScanPage>) {
-        self.engine().look_up(id.clone(), page, token, picture);
+    /// Текст сторінки (`UiMessage::Searchable`), а з `picture` - розпізнаний зі скану (`Recognized`).
+    pub fn look_up(&self, id: &DocId, search::Request { page, token, picture }: search::Request) {
+        self.engine().look_up(id.clone(), page, token, picture, page_reader::is_mine(token));
     }
 
     /// Робота для пошуку за змістом; відповідь - `UiMessage::Context`.
@@ -861,13 +893,6 @@ impl Documents {
                 let result = ocr_lasso::join(parts, |_| Err(tr!("OCR недоступний.", "OCR is not available.").into()));
                 self.notify(UiMessage::Copied { token, result });
             }
-            Some(ocr) if mode == Mode::Ai => match config::gemini_key() {
-                Some(key) => ocr.recognize_with_ai(token, parts, Gemini { key, model: Settings::load().gemini_model }),
-                None => {
-                    let text = tr!("Для ШІ-OCR додайте ключ Gemini в «Налаштування».", "To use AI recognition, add a Gemini key in “Settings”.").to_owned();
-                    self.notify(UiMessage::Copied { token, result: Err(text) });
-                }
-            },
             Some(ocr) => ocr.recognize(token, parts, mode),
         }
     }
@@ -968,10 +993,9 @@ impl Documents {
                 self.notify(UiMessage::Closed(id));
             }
             EngineEvent::Rendered(image) => self.notify(UiMessage::Rendered(image)),
-            EngineEvent::Text { id, page, text } => self.notify(UiMessage::Text { id, page, text }),
-            EngineEvent::Searchable { id, page, token, text, scan } => {
+            EngineEvent::Searchable { id, page, token, text, scan, links } => {
                 let known = scan.and_then(|scan| self.texts.load(&scan));
-                self.notify(UiMessage::Searchable { id, page, token, text, scan, known });
+                self.notify(UiMessage::Searchable { id, page, token, text, scan, known, links });
             }
             EngineEvent::Pictured { id, page, token, scan, image, size } => {
                 let docs = self.me.get().cloned().unwrap_or_default();
@@ -984,11 +1008,11 @@ impl Documents {
                         texts.save(&scan, reading);
                     }
                     if let Some(docs) = docs.upgrade() {
-                        docs.notify(UiMessage::Recognized { id, page, token, result });
+                        docs.notify(UiMessage::Recognized { id, page, token, scan, result });
                     }
                 };
                 match image {
-                    Some(image) => self.page_ocr.read(&image, size, done),
+                    Some(image) => self.page_ocr.read(&image, size, page_reader::is_mine(token), done),
                     None => done(Err(tr!("Сторінку не вдалося намалювати.", "The page could not be drawn.").into())),
                 }
             }
@@ -1011,6 +1035,7 @@ impl Documents {
                     e.private &= !e.converted;
                     (e.pages, e.dirty, e.converted) = (info.sizes.clone(), false, false);
                     e.current = path.clone();
+                    e.borrowed = None;
                 }
                 if let Some(number) = &stamped {
                     let opened = self.entries.lock().unwrap().iter().find(|e| e.id == id).map(|e| e.path.clone());
@@ -1167,6 +1192,9 @@ mod tests {
     fn a6_detection() {
         assert!(is_a6([297.6, 419.5]));
         assert!(is_a6([419.5, 297.6]));
+        // Наклейки «Укрпошти».
+        assert!(is_a6([282.96, 282.96]) && is_a6([283.56, 283.56]));
+        assert!(!is_a6([340.0, 340.0]) && !is_a6([283.0, 360.0]) && !is_a6([226.0, 226.0]));
         assert!(!is_a6([595.2, 841.9])); // A4
         assert!(!is_a6([419.5, 595.2])); // A5
         // Допуски з плану охоплюють і конверт C6 (114 x 162 мм).

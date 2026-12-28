@@ -76,7 +76,8 @@ impl PageText {
         self.hidden.push(false);
     }
 
-    /// Розпізнаний текст сторінки разом із її власним: власний точніший, тому там, де він є, лишається він.
+    /// Розпізнаний текст сторінки після її власного: власний точніший, тому там, де він є, лишається він.
+    /// Номери символів власного тексту не змінюються.
     pub fn over(&self, recognized: &Self) -> Self {
         if self.is_broken(0..usize::MAX) {
             return recognized.clone();
@@ -86,14 +87,14 @@ impl PageText {
             let (x, y) = (f32::midpoint(r[0], r[2]), f32::midpoint(r[1], r[3]));
             own.iter().any(|o| (o[0]..=o[2]).contains(&x) && (o[1]..=o[3]).contains(&y))
         };
-        let mut text = Self { sideways: recognized.sideways, ..Self::default() };
+        let mut text = self.clone();
+        text.sideways = recognized.sideways;
+        if text.chars.last().is_some_and(|c| *c != '\n') {
+            text.push('\n', [0.0; 4]);
+        }
         for i in (0..recognized.chars.len()).filter(|i| !recognized.visible(*i) || !covered(&recognized.rects[*i])) {
             text.push(recognized.chars[i], recognized.rects[i]);
         }
-        text.chars.extend(&self.chars);
-        text.rects.extend(&self.rects);
-        text.broken.extend(&self.broken);
-        text.hidden.extend(&self.hidden);
         text
     }
 
@@ -142,6 +143,15 @@ impl PageText {
         self.nearest([x, y]).is_some_and(|i| {
             let r = self.rects[i];
             x >= r[0] && x <= r[2] && y >= r[1] && y <= r[3]
+        })
+    }
+
+    /// Чи є текст так близько, що користувач показує саме на нього.
+    pub fn is_near(&self, [x, y]: [f32; 2]) -> bool {
+        self.nearest([x, y]).is_some_and(|i| {
+            let r = self.rects[i];
+            let reach = (r[3] - r[1]).clamp(6.0, 20.0);
+            x >= r[0] - reach * 2.0 && x <= r[2] + reach * 2.0 && y >= r[1] - reach * 0.6 && y <= r[3] + reach * 0.6
         })
     }
 

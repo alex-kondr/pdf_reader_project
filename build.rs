@@ -29,9 +29,15 @@ fn main() {
     println!("cargo:rerun-if-changed=assets");
     println!("cargo:rerun-if-changed=kep_helper");
 
+    // Windows пам'ятає значок за номером у файлі, тож нова картинка має отримати новий номер (див. `shortcuts`).
+    let picture = fs::read("assets/icon.ico").unwrap();
+    let hash = picture.iter().fold(0x811c_9dc5_u32, |h, b| (h ^ u32::from(*b)).wrapping_mul(0x0100_0193));
+    let icon = (100 + hash % 30_000).to_string();
+    println!("cargo:rustc-env=ICON_ID={icon}");
+
     winresource::WindowsResource::new()
         .set_manifest(MANIFEST)
-        .set_icon("assets/icon.ico")
+        .set_icon_with_id("assets/icon.ico", &icon)
         // Цю назву Windows показує у «Відкрити за допомогою» й диспетчері завдань.
         .set("FileDescription", env!("CARGO_PKG_DESCRIPTION"))
         .set("ProductName", env!("CARGO_PKG_DESCRIPTION"))

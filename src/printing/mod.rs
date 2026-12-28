@@ -1,6 +1,8 @@
-//! Друк напряму через драйвер принтера: двосторонній, з підгонкою до А4, на конвертах А6.
+//! Друк напряму через драйвер принтера: двосторонній, з підгонкою до А4, кілька сторінок на аркуші, на конвертах А6.
 
 pub mod dialog_ui;
+mod grid;
+mod preview;
 
 use crate::{
     branding,
@@ -48,7 +50,7 @@ const PAPER_CUSTOM: i16 = 256;
 pub enum Paper {
     /// А4, сторінку вписано в поле друку.
     FitA4,
-    /// Конверт або картка А6 у справжньому розмірі.
+    /// Конверт або картка А6 у справжньому розмірі, вміст - біля верхнього краю.
     A6,
     /// Без зміни розміру, папір за форматом сторінки.
     Actual,
@@ -69,6 +71,8 @@ pub struct Options {
     /// Код лотка драйвера; `None` - на розсуд принтера.
     pub tray: Option<i16>,
     pub copies: u16,
+    /// Скільки сторінок на одному боці аркуша. Більше ніж одна - завжди на А4.
+    pub per_side: usize,
     /// Друкувати у файл, не питаючи; лише для віртуальних принтерів.
     pub output: Option<PathBuf>,
 }
@@ -78,6 +82,8 @@ pub struct Sheet {
     pub page: Page,
     /// Розмір із урахуванням повороту.
     pub size: PageSize,
+    /// Місце в документі.
+    pub number: usize,
 }
 
 /// Одна сторінка на папері: `rect` у точках принтера, `page` уже повернуто.
@@ -243,6 +249,8 @@ fn place(size: PageSize, area: &Area, paper: Paper) -> ([i32; 4], u8) {
         let side = s[i] / 72.0 * area.dpi[i] * scale;
         let start = match paper {
             Paper::FitA4 => (area.printable[i] - side) / 2.0,
+            // Конверт подають верхнім краєм, тож менша за нього наклейка має стояти якнайвище.
+            Paper::A6 if i == 1 => 0.0,
             Paper::A6 => {
                 ((area.physical[i] - side) / 2.0 - area.offset[i]).min(area.printable[i] - side).max(0.0)
             }
@@ -251,6 +259,25 @@ fn place(size: PageSize, area: &Area, paper: Paper) -> ([i32; 4], u8) {
         (rect[i], rect[i + 2]) = (start.round() as i32, side.round() as i32);
     }
     (rect, turn)
+}
+
+/// Поле друку А4 в пунктах, поки справжнього ще не знаємо.
+const FIELD: PageSize = [595.0 - 2.0 * MARGIN, 842.0 - 2.0 * MARGIN];
+const MARGIN: f32 = 12.0;
+
+/// Місця всіх сторінок завдання в точках принтера.
+fn place_all(sheets: &[Sheet], area: &Area, options: &Options) -> Vec<([i32; 4], u8)> {
+    if options.per_side <= 1 {
+        return sheets.iter().map(|s| place(s.size, area, options.paper)).collect();
+    }
+    let field = [0, 1].map(|i| area.printable[i] / area.dpi[i] * 72.0);
+    let dots = |c: grid::Cell| ([0, 1, 2, 3].map(|i| (c.rect[i] / 72.0 * area.dpi[i % 2]).round() as i32), c.turn);
+    sides(sheets, options.per_side, field, options.paper == Paper::FitA4).iter().flat_map(|s| s.on_paper(field)).map(dots).collect()
+}
+
+fn sides(sheets: &[Sheet], per_side: usize, field: PageSize, fit: bool) -> Vec<grid::Side> {
+    let sizes: Vec<_> = sheets.iter().map(|s| s.size).collect();
+    grid::arrange(&sizes, per_side, field, fit)
 }
 
 /// Стандартний папір для сторінки в справжньому розмірі.
@@ -342,6 +369,7 @@ fn devmode(name: &HSTRING, options: &Options, first: PageSize, known: &Capabilit
         }
         let m = &mut *mode;
         let code = match options.paper {
+            _ if options.per_side > 1 => PAPER_A4,
             Paper::FitA4 => PAPER_A4,
             Paper::A6 => PAPER_A6,
             Paper::Actual => paper_code(first),
@@ -382,7 +410,7 @@ fn devmode(name: &HSTRING, options: &Options, first: PageSize, known: &Capabilit
     }
 }
 
-/// Друкує аркуші по черзі. `draw` малює сторінку й повертає `false`, якщо не вдалося.
+/// Друкує аркуші по черзі, на кожному боці - `options.per_side` сторінок. `draw` малює сторінку й повертає `false`, якщо не вдалося.
 /// `progress` отримує кількість готових сторінок і загальну.
 pub fn run(
     title: &str,
@@ -394,6 +422,8 @@ pub fn run(
 ) -> Result<(), Failure> {
     let failed = |text: String| Failure::Failed(text);
     let first = sheets.first().ok_or_else(|| failed(tr!("Немає сторінок для друку.", "There are no pages to print.").into()))?.size;
+    let per_side = options.per_side.max(1);
+    let first = if per_side == 1 { first } else { sides(sheets, per_side, FIELD, options.paper == Paper::FitA4)[0].size };
     let known = capabilities(&options.printer);
     let copies = options.copies.clamp(1, 999);
     // Копії робить драйвер, якщо вміє складати їх по порядку; інакше повторюємо сторінки самі.
@@ -414,6 +444,7 @@ pub fn run(
         physical: [get(PHYSICALWIDTH), get(PHYSICALHEIGHT)],
         offset: [get(PHYSICALOFFSETX), get(PHYSICALOFFSETY)],
     };
+    let places = place_all(sheets, &area, options);
     let title = HSTRING::from(format!("{title} - {}", branding::app_name()));
     let output = options.output.as_ref().map(|f| HSTRING::from(f.as_os_str()));
     let info = DOCINFOW {
@@ -438,25 +469,27 @@ pub fn run(
         let rounds = if by_driver { 1 } else { copies as usize };
         let total = rounds * sheets.len();
         for round in 0..rounds {
-            for (i, sheet) in sheets.iter().enumerate() {
-                progress(round * sheets.len() + i, total);
-                if cancel.load(Ordering::Relaxed) {
-                    return Err(Failure::Cancelled);
-                }
-                let (rect, turn) = place(sheet.size, &area, options.paper);
-                let page = Page { turn: (sheet.page.turn + turn) % 4, ..sheet.page };
-                if StartPage(dc) <= 0 {
-                    return Err(broken());
-                }
-                if !draw(Spot { page, dc: dc.0 as isize, dpi: area.dpi[0], rect }) {
-                    return Err(failed(trf!("Не вдалося надрукувати сторінку {}.", "Could not print page {}.", i + 1)));
+            for (side, (pages, places)) in sheets.chunks(per_side).zip(places.chunks(per_side)).enumerate() {
+                for (i, (sheet, &(rect, turn))) in pages.iter().zip(places).enumerate() {
+                    let done = side * per_side + i;
+                    progress(round * sheets.len() + done, total);
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(Failure::Cancelled);
+                    }
+                    if i == 0 && StartPage(dc) <= 0 {
+                        return Err(broken());
+                    }
+                    let page = Page { turn: (sheet.page.turn + turn) % 4, ..sheet.page };
+                    if !draw(Spot { page, dc: dc.0 as isize, dpi: area.dpi[0], rect }) {
+                        return Err(failed(trf!("Не вдалося надрукувати сторінку {}.", "Could not print page {}.", done + 1)));
+                    }
                 }
                 if EndPage(dc) <= 0 {
                     return Err(broken());
                 }
             }
             // Наступна копія має початися з нового аркуша.
-            if options.duplex != Duplex::Off && sheets.len() % 2 == 1 && round + 1 < rounds {
+            if options.duplex != Duplex::Off && sheets.len().div_ceil(per_side) % 2 == 1 && round + 1 < rounds {
                 StartPage(dc);
                 EndPage(dc);
             }
@@ -512,7 +545,12 @@ mod tests {
             let (rect, turn) = place(size, &a6, Paper::A6);
             assert!(inside(rect, &a6) && (turn == 3) == (size[0] > size[1]), "{rect:?} {turn}");
         }
+        // Поштова наклейка 100 x 100 мм: угорі, посередині за шириною.
+        let (rect, turn) = place([283.0, 283.0], &a6, Paper::A6);
+        assert!(inside(rect, &a6) && turn == 0 && rect[1] == 0 && rect[2] == rect[3], "{rect:?}");
+        assert!(((2 * rect[0] + rect[2]) as f32 - a6.printable[0]).abs() < 3.0, "{rect:?}");
         let (rect, _) = place(A6, &a4, Paper::A6);
+        assert_eq!(rect[1], 0);
         assert!((rect[2] as f32 / 600.0 * 72.0 - 298.0).abs() < 0.2);
     }
 
@@ -552,15 +590,17 @@ mod tests {
             }
         };
         // Форма (друкується картинкою) та звичайний текст (вектором); у першій 2-га сторінка альбомна.
-        for (name, password) in [("locked_form.pdf", Some("пароль1")), ("text_and_scan.pdf", None)] {
+        // Останнє - скільки сторінок на боці аркуша.
+        for (name, password, per_side) in [("locked_form.pdf", Some("пароль1"), 1), ("text_and_scan.pdf", None, 1), ("text_and_scan.pdf", None, 2)] {
             let sizes = open(&engine, name, &root.join("tests/fixtures").join(name), password);
-            let sheets: Vec<_> = sizes.iter().enumerate().map(|(i, s)| Sheet { page: Page::main(i), size: *s }).collect();
+            let sheets: Vec<_> = sizes.iter().enumerate().map(|(i, s)| Sheet { page: Page::main(i), size: *s, number: i }).collect();
             let options = Options {
                 printer: VIRTUAL.into(),
                 paper: Paper::FitA4,
                 duplex: Duplex::Off,
                 tray: None,
                 copies: 1,
+                per_side,
                 output: Some(output.clone()),
             };
             let draw = |s: Spot| engine.draw(Drawing { doc: name.into(), page: s.page, dc: s.dc, dpi: s.dpi, rect: s.rect, picture: false });
@@ -574,15 +614,17 @@ mod tests {
                 thread::sleep(Duration::from_millis(20));
             }
             let printed = open(&engine, "out", &output, None);
-            assert_eq!(printed.len(), sheets.len());
-            assert!(printed.iter().all(|[w, h]| (w - 595.0).abs() < 3.0 && (h - 842.0).abs() < 3.0), "{printed:?}");
+            assert_eq!(printed.len(), sheets.len().div_ceil(per_side));
+            let upright = |[w, h]: &PageSize| [w.min(*h), w.max(*h)];
+            assert!(printed.iter().map(upright).all(|[w, h]| (w - 595.0).abs() < 3.0 && (h - 842.0).abs() < 3.0), "{printed:?}");
             // На кожному аркуші щось надруковано.
             for index in 0..printed.len() {
+                let full = printed[index].map(|v| v.round() as u32);
                 let request = crate::pdf_engine::RenderRequest {
                     doc: "out".into(),
                     page: Page::main(index),
-                    full: [298, 421],
-                    crop: [0, 0, 298, 421],
+                    full,
+                    crop: [0, 0, full[0], full[1]],
                     thumb: false,
                 };
                 engine.set_wanted(vec![request]);
@@ -590,8 +632,10 @@ mod tests {
                 let dark = image.rgba.chunks_exact(4).filter(|p| p[0] < 128).count();
                 assert!(dark > 30, "{name}, сторінка {index}: {dark} темних точок");
             }
-            engine.close("out".into());
-            assert!(matches!(events.recv_timeout(Duration::from_secs(10)), Ok(EngineEvent::Closed { .. })));
+            for doc in ["out", name] {
+                engine.close(doc.into());
+                assert!(matches!(events.recv_timeout(Duration::from_secs(10)), Ok(EngineEvent::Closed { .. })));
+            }
             std::fs::remove_file(&output).unwrap();
         }
         // Після зупинки в тому ж процесі працює новий рушій.

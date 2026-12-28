@@ -54,8 +54,7 @@ enum Command {
     Clean { from: PathBuf, target: PathBuf, done: Finished },
     Stamp(StampRequest),
     Close { id: DocId },
-    Text { id: DocId, page: Page },
-    LookUp { id: DocId, page: Page, token: u64, picture: Option<ScanPage> },
+    LookUp { id: DocId, page: Page, token: u64, picture: Option<ScanPage>, thorough: bool },
     Extract { id: DocId, pages: Pages, source: Source, token: u64, mode: Mode },
     Shrink { id: DocId, token: u64, request: shrink::Request },
     Draw { drawing: Drawing, reply: Sender<Option<Print>> },
@@ -70,11 +69,10 @@ impl Command {
             | Self::Save { id, .. }
             | Self::Export { id, .. }
             | Self::Close { id }
-            | Self::Text { id, .. }
             | Self::LookUp { id, .. }
             | Self::Extract { id, .. }
             | Self::Shrink { id, .. }
-            | Self::Stamp(StampRequest::Page { doc: id, .. }) => Some(id),
+            | Self::Stamp(StampRequest::Page { doc: id, .. } | StampRequest::Standing { doc: id, .. }) => Some(id),
             Self::Draw { drawing, .. } => Some(&drawing.doc),
             Self::Clean { .. } | Self::Stamp(_) => None,
         }
@@ -267,8 +265,9 @@ impl State {
             }
             Command::Stamp(request) => Order::Stamp(request.clone()),
             Command::Close { id } => Order::Close { id: id.clone() },
-            Command::Text { id, page } => Order::Text { id: id.clone(), page: *page },
-            Command::LookUp { id, page, token, picture } => Order::LookUp { id: id.clone(), page: *page, token: *token, picture: *picture },
+            Command::LookUp { id, page, token, picture, thorough } => {
+                Order::LookUp { id: id.clone(), page: *page, token: *token, picture: *picture, thorough: *thorough }
+            }
             Command::Extract { id, pages, source, token, mode } => {
                 Order::Extract { id: id.clone(), pages: pages.clone(), source: source.clone(), token: *token, mode: *mode }
             }
@@ -457,14 +456,14 @@ fn fail(command: Command, text: &str, on_event: &impl Fn(EngineEvent)) {
                 StampReply::Installed { slot, name, result: Err(error()) }
             }
             StampRequest::Page { doc, page } => StampReply::Page { doc, page, ink: None, stamped: false },
+            StampRequest::Standing { doc, page } => StampReply::Standing { doc, page, turn: 0, stamps: Vec::new() },
             StampRequest::Badge { .. } => StampReply::Badge(Err(error())),
         }),
         Command::Close { id } => EngineEvent::Closed { id },
-        Command::Text { id, page } => EngineEvent::Text { id, page, text: Arc::default() },
-        Command::LookUp { id, page, token, picture: None } => {
-            EngineEvent::Searchable { id, page, token, text: Arc::default(), scan: None }
+        Command::LookUp { id, page, token, picture: None, .. } => {
+            EngineEvent::Searchable { id, page, token, text: Arc::default(), scan: None, links: Vec::new() }
         }
-        Command::LookUp { id, page, token, picture: Some(scan) } => {
+        Command::LookUp { id, page, token, picture: Some(scan), .. } => {
             EngineEvent::Pictured { id, page, token, scan, image: None, size: A4 }
         }
         Command::Extract { token, mode, .. } => EngineEvent::Extracted(Extracted { token, mode, parts: Vec::new(), skipped: 1 }),
@@ -570,14 +569,10 @@ impl Engine {
         self.push(Command::Close { id });
     }
 
-    /// Текстовий шар сторінки; відповідь - `EngineEvent::Text`.
-    pub fn load_text(&self, id: DocId, page: Page) {
-        self.push(Command::Text { id, page });
-    }
-
-    /// Сторінка для пошуку: відповідь - `EngineEvent::Searchable`, а з `picture` - `EngineEvent::Pictured`.
-    pub fn look_up(&self, id: DocId, page: Page, token: u64, picture: Option<ScanPage>) {
-        self.push(Command::LookUp { id, page, token, picture });
+    /// Текст сторінки: відповідь - `EngineEvent::Searchable`, а з `picture` - `EngineEvent::Pictured`.
+    /// `thorough` - вважати сканом і сторінку з текстом, на якій є помітна картинка.
+    pub fn look_up(&self, id: DocId, page: Page, token: u64, picture: Option<ScanPage>, thorough: bool) {
+        self.push(Command::LookUp { id, page, token, picture, thorough });
     }
 
     /// Відповідь - `EngineEvent::Extracted` із тим самим `token`.
@@ -614,6 +609,10 @@ impl Engine {
     /// Обриває процес рушія, як це зробила б помилка в ньому.
     #[cfg(test)]
     pub fn crash(&self) {
+        // Відповідь на завдання приходить трохи раніше за позначку, що його зроблено.
+        while !self.state.lock().unwrap().pending.is_empty() {
+            thread::sleep(Duration::from_millis(1));
+        }
         let state = self.state.lock().unwrap();
         let process = state.link.as_ref().unwrap().process.as_ref().unwrap();
         process.kill();
@@ -935,7 +934,7 @@ mod tests {
 
         for _ in 0..2 {
             engine.crash();
-            let page = Page { source: sources[0].0, index: 0, turn: 0 };
+            let page = Page::new(sources[0].0, 0);
             let request = RenderRequest { doc: id.clone(), page, full: [60, 80], crop: [0, 0, 60, 80], thumb: true };
             engine.set_wanted(vec![request.clone()]);
             let EngineEvent::Rendered(image) = next(&events) else { panic!("про збій застосунок не мав дізнатися") };
@@ -943,7 +942,7 @@ mod tests {
         }
 
         // Збереження поверх себе: дескриптори застосунку не заважають, а після нового збою береться новий файл.
-        let pages: Pages = [Page { source: sources[0].0, index: 0, turn: 0 }, Page::main(1)].into();
+        let pages: Pages = [Page::new(sources[0].0, 0), Page::main(1)].into();
         engine.save(id.clone(), pages, main.clone(), false, None);
         let EngineEvent::Saved { info: Some(info), path, .. } = next(&events) else { panic!("не збережено") };
         assert_eq!((info.sizes.len(), path), (2, main.clone()));
@@ -1032,13 +1031,13 @@ mod tests {
             isolation: Isolation::On,
         };
         for index in 0..3 {
-            state.accept(Command::Text { id: "a".into(), page: Page::main(index) });
+            state.accept(Command::LookUp { id: "a".into(), page: Page::main(index), token: 0, picture: None, thorough: false });
         }
         state.accept(Command::Close { id: "b".into() });
         state.doing = Some((Doing::Order(2), Instant::now()));
         let (lost, render) = state.crash();
         // Закриття документа виконувати вже нема над чим.
-        assert!(matches!(&lost[..], [Pending { command: Command::Text { page, .. }, .. }, Pending { command: Command::Close { .. }, .. }] if page.index == 1));
+        assert!(matches!(&lost[..], [Pending { command: Command::LookUp { page, .. }, .. }, Pending { command: Command::Close { .. }, .. }] if page.index == 1));
         assert!(render.is_none() && state.pending.keys().eq(&[1, 3]) && state.docs.len() == 1);
 
         // Сторінку, на якій рушій упав, удруге не малюємо.

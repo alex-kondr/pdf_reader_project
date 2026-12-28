@@ -5,6 +5,7 @@ use super::{
     font::{Line, add_stream},
     moved, union,
 };
+use crate::pdf_engine::page_model::Shifts;
 use lopdf::{Dictionary, Document, IncrementalDocument, LoadOptions, Object, ObjectId, dictionary};
 use std::collections::HashMap;
 
@@ -26,7 +27,12 @@ pub struct Template {
     rect: Rect,
     /// Переводить вигляд штампа у `rect`.
     fit: Matrix,
+    /// Файл - сам штамп, а не аркуш: місце вибрала програма.
+    pub bare: bool,
 }
+
+/// Аркуш, менший за це, - сам штамп у натуральну величину (штампи користувача - 170 x 85 і 170 x 99 пт).
+const BARE: [f32; 2] = [360.0, 250.0];
 
 fn real(v: f32) -> Object {
     Object::Real(v.into())
@@ -161,7 +167,7 @@ impl Template {
             let look = &doc.get_object(form).and_then(Object::as_stream).map_err(|e| e.to_string())?.dict;
             let fit = fit(&doc, look, place).ok_or(no_stamp())?;
             let stamp = annotation.clone();
-            return Ok(Self { doc, stamp, popup, form, rect: place, fit });
+            return Ok(Self { doc, stamp, popup, form, rect: place, fit, bare: false });
         }
 
         // Штамп намальовано просто на сторінці: робимо з неї вигляд анотації.
@@ -174,11 +180,18 @@ impl Template {
             look.set("Group", group.clone());
         }
         let content = doc.get_page_content(page_id);
-        let place = to_a4(bounds);
+        let [w, h] = [page_box[2] - page_box[0], page_box[3] - page_box[1]];
+        let bare = w <= BARE[0] && h <= BARE[1];
+        let place = if bare {
+            let [x, y] = slot.corner();
+            moved(bounds, [x - page_box[0], y - page_box[3]])
+        } else {
+            to_a4(bounds)
+        };
         let fit = fit(&doc, &look, place).ok_or(no_stamp())?;
         let form = add_stream(&mut doc, look, content);
         let stamp = dictionary! { "Type" => "Annot", "Subtype" => "Stamp", "Name" => "Draft" };
-        Ok(Self { doc, stamp, popup: None, form, rect: place, fit })
+        Ok(Self { doc, stamp, popup: None, form, rect: place, fit, bare })
     }
 
     /// Місце штампа разом із рядком номера на базовій А4.
@@ -358,6 +371,133 @@ fn without_images(id: ObjectId, object: &mut Object) -> Option<(ObjectId, Object
     Some((id, object.clone()))
 }
 
+/// Читає документ, щоб дописати щось у його кінець.
+fn load(pdf: &[u8], password: Option<&str>) -> Result<Document, String> {
+    let options = LoadOptions {
+        password: password.map(str::to_owned),
+        filter: Some(without_images),
+        ..Default::default()
+    };
+    let doc = Document::load_mem_with_options(pdf, options).map_err(|e| trf!("Не вдалося додати штамп до документа: {e}", "Could not add the stamp to the document: {e}"))?;
+    if doc.xref_start == 0 || doc.is_encrypted() {
+        return Err(trf!("Не вдалося додати штамп до документа: пошкоджена структура файлу.", "Could not add the stamp to the document: the file structure is damaged."));
+    }
+    Ok(doc)
+}
+
+/// Штамп, який уже є на сторінці.
+pub struct Standing {
+    /// Номер серед штампів сторінки, від одиниці.
+    pub number: u8,
+    /// Місце на видимій сторінці, вісь Y згори вниз.
+    pub rect: Rect,
+    /// Самий штамп на прозорому аркуші його розміру.
+    pub pdf: Vec<u8>,
+}
+
+/// Штампи, які можна перетягнути, і повний поворот сторінки. `pdf` - одна сторінка, `turn` - її додатковий поворот.
+pub fn standing(pdf: &[u8], turn: u8) -> Option<(u8, Vec<Standing>)> {
+    /// Приховано, лише для читання або закріплено.
+    const FIXED: i64 = 1 | 2 | 32 | 64 | 128;
+    /// Більша за таку частку сторінки анотація - це сам її вміст, наприклад вставлений скан.
+    const LARGEST: f32 = 0.35;
+    let doc = Document::load_mem(pdf).ok()?;
+    let (id, page) = first_page(&doc)?;
+    let area = page_box(&doc, page);
+    let own = inherited(&doc, page, b"Rotate").and_then(|r| r.as_i64().ok()).unwrap_or(0) / 90;
+    let turn = (own + i64::from(turn)).rem_euclid(4);
+    let [w, h] = [area[2] - area[0], area[3] - area[1]];
+    let mut found = Vec::new();
+    let mut base: Option<Document> = None;
+    for (number, (_, stamp)) in (1..=u8::MAX).zip(annotations(&doc, page).into_iter().filter(|(_, a)| is_subtype(a, b"Stamp"))) {
+        let flags = stamp.get_deref(b"F", &doc).and_then(Object::as_i64).unwrap_or(0);
+        let Some(place) = rect(&doc, stamp, b"Rect").filter(|_| flags & FIXED == 0 && appearance(&doc, stamp).is_some()) else { continue };
+        let r = moved(place, [-area[0], -area[1]]);
+        let size = [r[2] - r[0], r[3] - r[1]];
+        if size[0] * size[1] > w * h * LARGEST || r[2] <= 0.0 || r[3] <= 0.0 || r[0] >= w || r[1] >= h {
+            continue;
+        }
+        let view = match turn {
+            0 => [r[0], h - r[3], r[2], h - r[1]],
+            1 => [r[1], r[0], r[3], r[2]],
+            2 => [w - r[2], r[1], w - r[0], r[3]],
+            _ => [h - r[3], w - r[2], h - r[1], w - r[0]],
+        };
+        // Вміст самої сторінки для малюнка штампа зайвий, а це часто мегабайти скану.
+        let mut alone = base
+            .get_or_insert_with(|| {
+                let mut base = doc.clone();
+                if let Ok(page) = base.get_dictionary_mut(id) {
+                    page.remove(b"Contents");
+                    page.set("Resources", Dictionary::new());
+                }
+                base
+            })
+            .clone();
+        let mut stamp = stamp.clone();
+        for key in [b"Popup".as_slice(), b"P", b"Parent"] {
+            stamp.remove(key);
+        }
+        let sheet = alone.get_dictionary_mut(id).ok()?;
+        sheet.set("Annots", vec![stamp.into()]);
+        sheet.set("MediaBox", place.map(real).to_vec());
+        sheet.remove(b"CropBox");
+        sheet.set("Rotate", turn * 90);
+        alone.prune_objects();
+        let mut pdf = Vec::new();
+        alone.save_to(&mut pdf).ok()?;
+        found.push(Standing { number, rect: view, pdf });
+    }
+    Some((turn as u8, found))
+}
+
+/// Пересуває штампи вказаних сторінок разом із їхніми спливними вікнами. Наявні байти файлу не змінюються.
+pub fn shift(pdf: Vec<u8>, password: Option<&str>, pages: &[(usize, Shifts)], out: &mut impl std::io::Write) -> Result<(), String> {
+    let lost = || tr!("Не вдалося пересунути штамп.", "Could not move the stamp.").to_owned();
+    let old = load(&pdf, password)?;
+    let mut changed: Vec<(ObjectId, Dictionary)> = Vec::new();
+    for (index, shifts) in pages {
+        let (id, page) = nth_page(&old, *index).ok_or_else(lost)?;
+        let mut list = page.get_deref(b"Annots", &old).and_then(Object::as_array).cloned().map_err(|_| lost())?;
+        let (mut number, mut inside) = (0u8, false);
+        let mut left: Vec<_> = shifts.iter().filter(|s| s.stamp != 0).collect();
+        for item in &mut list {
+            let Ok((own, Object::Dictionary(stamp))) = old.dereference(item) else { continue };
+            if !is_subtype(stamp, b"Stamp") {
+                continue;
+            }
+            number = number.saturating_add(1);
+            let Some(at) = left.iter().position(|s| s.stamp == number) else { continue };
+            let by = left.remove(at).by.map(|v| f32::from(v) / 10.0);
+            let place = |dict: &Dictionary| {
+                let mut new = dict.clone();
+                new.set("Rect", moved(rect(&old, dict, b"Rect")?, by).map(real).to_vec());
+                Some(new)
+            };
+            let popup = stamp.get(b"Popup").and_then(Object::as_reference).ok();
+            if let Some(new) = popup.and_then(|id| place(old.get_dictionary(id).ok()?)) {
+                changed.extend(popup.map(|id| (id, new)));
+            }
+            let new = place(stamp).ok_or_else(lost)?;
+            match own {
+                Some(id) => changed.push((id, new)),
+                None => (*item, inside) = (new.into(), true),
+            }
+        }
+        if !left.is_empty() {
+            return Err(lost());
+        }
+        if inside {
+            let mut page = page.clone();
+            page.set("Annots", list);
+            changed.push((id, page));
+        }
+    }
+    let mut file = IncrementalDocument::create_from(pdf, old);
+    changed.into_iter().for_each(|(id, dict)| file.new_document.set_object(id, dict));
+    file.save_to(out).map_err(|e| format!("{} {e}", lost()))
+}
+
 /// Дописує штампи на сторінку `index`. Наявні байти файлу не змінюються.
 pub fn embed(
     pdf: Vec<u8>,
@@ -367,15 +507,7 @@ pub fn embed(
     font: &[u8],
     out: &mut impl std::io::Write,
 ) -> Result<(), String> {
-    let options = LoadOptions {
-        password: password.map(str::to_owned),
-        filter: Some(without_images),
-        ..Default::default()
-    };
-    let old = Document::load_mem_with_options(&pdf, options).map_err(|e| trf!("Не вдалося додати штамп до документа: {e}", "Could not add the stamp to the document: {e}"))?;
-    if old.xref_start == 0 || old.is_encrypted() {
-        return Err(trf!("Не вдалося додати штамп до документа: пошкоджена структура файлу.", "Could not add the stamp to the document: the file structure is damaged."));
-    }
+    let old = load(&pdf, password)?;
     let (id, page) = nth_page(&old, index).ok_or_else(|| trf!("Не вдалося додати штамп до документа: немає сторінок.", "Could not add the stamp to the document: there are no pages."))?;
     let turn = inherited(&old, page, b"Rotate").and_then(|r| r.as_i64().ok()).unwrap_or(0);
     let turn = (turn / 90).rem_euclid(4);

@@ -2,9 +2,9 @@
 
 pub mod icons;
 
-use crate::config::Theme;
+use crate::{config::Theme, lang::Language};
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, FontFamily, FontId, Frame, Margin, Painter, Pos2, Rect, Response, RichText, Sense,
+    self, Color32, CornerRadius, FontFamily, FontId, Frame, Margin, Painter, Pos2, Rect, Response, RichText, Sense,
     Shadow, Stroke, StrokeKind, TextStyle, Ui, WidgetInfo, Role, pos2, vec2,
 };
 use icons::Icon;
@@ -274,6 +274,75 @@ pub fn tool(ui: &mut Ui, picture: Icon, text: Option<&str>, hint: &str) -> Respo
     response.on_hover_text(hint)
 }
 
+/// Випадний список мов; показує поточну. Повертає вибрану.
+pub fn language(ui: &mut Ui, current: Language) -> Option<Language> {
+    let c = colors(ui);
+    // Обидві назви: перемикач має впізнати й той, хто не розуміє решти вікна.
+    let hint = "Мова / Language";
+    let galley = ui.painter().layout_no_wrap(current.code().to_owned(), TextStyle::Button.resolve(ui.style()), c.text);
+    let (rect, response) = ui.allocate_exact_size(vec2(galley.size().x + 64.0, TOOL), Sense::click());
+    name(&response, ui.is_enabled(), hint);
+    let open = egui::Popup::menu(&response).is_open();
+    if response.hovered() || open {
+        ui.painter().rect_filled(rect, 8, c.hover);
+    }
+    icon(ui.painter(), pos2(rect.min.x + 18.0, rect.center().y), 18.0, icons::GLOBE, c.text);
+    ui.painter().galley(pos2(rect.min.x + 33.0, rect.center().y - galley.size().y / 2.0), galley, c.text);
+    icon(ui.painter(), pos2(rect.max.x - 14.0, rect.center().y), 14.0, icons::DOWN, c.weak);
+    focus(ui, &response, 8);
+    let mut chosen = None;
+    egui::Popup::menu(&response).align(egui::RectAlign::BOTTOM_END).show(|ui| {
+        ui.set_min_width(150.0);
+        for language in Language::ALL {
+            if ui.selectable_label(language == current, language.name()).clicked() {
+                chosen = Some(language).filter(|l| *l != current);
+                ui.close();
+            }
+        }
+    });
+    if !open {
+        response.on_hover_text(hint);
+    }
+    chosen
+}
+
+/// Непримітна кнопка на всю ширину рейки.
+pub fn handle(ui: &mut Ui, picture: Icon, hint: &str) -> Response {
+    let c = colors(ui);
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::click());
+    name(&response, ui.is_enabled(), hint);
+    if response.hovered() {
+        ui.painter().rect_filled(rect, 6, c.hover);
+    }
+    icon(ui.painter(), rect.center(), 14.0, picture, if response.hovered() { c.text } else { c.weak.gamma_multiply(0.7) });
+    focus(ui, &response, 6);
+    response.on_hover_text(hint)
+}
+
+/// Перемикач із двох значків; `second` - вибрано другий.
+pub fn switch(ui: &mut Ui, second: &mut bool, [first, other]: [(Icon, &str); 2]) {
+    const SIDE: f32 = 32.0;
+    let c = colors(ui);
+    let (rect, _) = ui.allocate_exact_size(vec2(SIDE * 2.0 + 4.0, SIDE + 4.0), Sense::hover());
+    ui.painter().rect(rect, 9, c.field, Stroke::new(1.0, c.line), egui::StrokeKind::Inside);
+    for (i, (picture, hint)) in [first, other].into_iter().enumerate() {
+        let at = Rect::from_min_size(rect.min + vec2(2.0 + SIDE * i as f32, 2.0), vec2(SIDE, SIDE));
+        let mut response = ui.interact(at, ui.scope_id().with(("switch", hint)), Sense::click());
+        response.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, *second == (i == 1), hint));
+        if response.clicked() {
+            *second = i == 1;
+            response.mark_changed();
+        }
+        let selected = *second == (i == 1);
+        if selected || response.hovered() {
+            ui.painter().rect_filled(at, 7, if selected { c.accent_soft } else { c.hover });
+        }
+        icon(ui.painter(), at.center(), 18.0, picture, if selected { c.accent_text } else { c.weak });
+        focus(ui, &response, 7);
+        response.on_hover_text(hint);
+    }
+}
+
 /// Маленький хрестик.
 pub fn close(ui: &mut Ui, color: Color32, hint: &str) -> Response {
     let (rect, response) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
@@ -385,11 +454,6 @@ pub fn card(ui: &mut Ui, size: egui::Vec2, tint: Tint, picture: Icon, title: &st
 pub fn picture(ui: &mut Ui, size: f32, picture: Icon, color: Color32) {
     let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
     icon(ui.painter(), rect.center(), size, picture, color);
-}
-
-/// Підпис праворуч у рядку.
-pub fn note(painter: &Painter, at: Pos2, text: &str, color: Color32) {
-    painter.text(at, Align2::RIGHT_CENTER, text, FontId::proportional(13.0), color);
 }
 
 #[cfg(test)]

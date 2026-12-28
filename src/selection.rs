@@ -1,4 +1,4 @@
-//! Виділення тексту й рамка ласо поверх сторінок. Координати - пункти сторінки.
+//! Виділення тексту й рамка поверх сторінок. Координати - пункти сторінки.
 
 use crate::pdf_engine::{
     TextPos,
@@ -24,7 +24,6 @@ pub enum Unit {
 pub struct Lasso {
     pub from: Place,
     pub to: [f32; 2],
-    pub ai: bool,
 }
 
 /// Менша рамка - випадковий рух миші.
@@ -48,8 +47,8 @@ const KEEP_AROUND: usize = 20;
 
 #[derive(Default)]
 pub struct Selection {
-    /// `None` - запит уже надіслано.
-    texts: HashMap<usize, Option<Arc<PageText>>>,
+    /// `None` - запит уже надіслано; `true` - картинки на сторінці теж прочитано.
+    texts: HashMap<usize, Option<(Arc<PageText>, bool)>>,
     range: Option<(TextPos, TextPos)>,
     /// Точки, з яких рахується `range`; чекають, доки завантажиться текст обох сторінок.
     points: Option<(Place, Place, Unit)>,
@@ -66,13 +65,19 @@ impl Selection {
         true
     }
 
-    pub fn set_text(&mut self, page: usize, text: Arc<PageText>) {
-        self.texts.insert(page, Some(text));
+    /// `last` - іншого тексту в цієї сторінки вже не буде. Місця символів, відомих раніше, у ньому ті самі.
+    pub fn set_text(&mut self, page: usize, text: Arc<PageText>, last: bool) {
+        self.texts.insert(page, Some((text, last)));
         self.resolve();
     }
 
-    pub fn text(&self, page: usize) -> Option<&PageText> {
-        self.texts.get(&page)?.as_deref()
+    pub fn text(&self, page: usize) -> Option<&Arc<PageText>> {
+        self.texts.get(&page)?.as_ref().map(|(text, _)| text)
+    }
+
+    /// Прочитати текст сторінок знову: документ збережено.
+    pub fn reload(&mut self) {
+        self.texts.clear();
     }
 
     pub fn clear(&mut self) {
@@ -94,9 +99,15 @@ impl Selection {
         self.points.map_or(Vec::new(), |(a, b, _)| vec![a.page, b.page])
     }
 
+    /// Текст, за яким уже можна визначити місце. Точка на ще не розпізнаній картинці чекає.
+    fn ready(&self, place: Place) -> Option<&PageText> {
+        let (text, last) = self.texts.get(&place.page)?.as_ref()?;
+        (*last || text.is_near(place.at)).then_some(text)
+    }
+
     fn resolve(&mut self) {
         let Some((from, to, unit)) = self.points else { return };
-        let (Some(a), Some(b)) = (self.text(from.page), self.text(to.page)) else { return };
+        let (Some(a), Some(b)) = (self.ready(from), self.ready(to)) else { return };
         let span = |text: &PageText, place: Place| match unit {
             Unit::Char => {
                 let caret = text.caret_at(place.at);
@@ -150,13 +161,13 @@ mod tests {
         s.select(place(2, 21.0), place(0, 11.0), Unit::Char);
         assert_eq!((s.range(), s.pending_pages()), (None, vec![2, 0]));
         assert!(s.need_text(2) && !s.need_text(2));
-        s.set_text(2, text("третя"));
-        s.set_text(0, text("перша"));
+        s.set_text(2, text("третя"), true);
+        s.set_text(0, text("перша"), true);
         assert_eq!(s.range(), Some(((0, 1), (2, 2))));
         assert_eq!((s.on_page(0), s.on_page(1), s.on_page(2)), (Some(1..usize::MAX), Some(0..usize::MAX), Some(0..2)));
         assert_eq!(s.on_page(3), None);
 
-        s.set_text(0, text("два слова"));
+        s.set_text(0, text("два слова"), true);
         s.select(place(0, 55.0), place(0, 55.0), Unit::Word);
         assert_eq!(s.range(), Some(((0, 4), (0, 9))));
         s.select(place(0, 11.0), place(0, 12.0), Unit::Char);
@@ -164,8 +175,24 @@ mod tests {
     }
 
     #[test]
+    fn picture_waits_for_recognition() {
+        let mut s = Selection::default();
+        let place = |x, y| Place { page: 0, at: [x, y] };
+        s.set_text(0, text("текст"), false);
+        s.select(place(1.0, 10.0), place(29.0, 10.0), Unit::Char);
+        assert_eq!(s.range(), Some(((0, 0), (0, 3))));
+        s.clear();
+        // Нижче - картинка, яку ще не прочитано: найближчий рядок тексту не підходить.
+        s.select(place(1.0, 200.0), place(29.0, 200.0), Unit::Char);
+        assert_eq!((s.range(), s.pending_pages()), (None, vec![0, 0]));
+        let words = PageText::from_words(&[vec![("скан".into(), [0.0, 190.0, 40.0, 210.0])]]);
+        s.set_text(0, Arc::new(text("текст").over(&words)), true);
+        assert_eq!(s.range(), Some(((0, 6), (0, 9))));
+    }
+
+    #[test]
     fn lasso_is_clamped_to_page() {
-        let lasso = |to| Lasso { from: Place { page: 0, at: [100.0, 50.0] }, to, ai: false };
+        let lasso = |to| Lasso { from: Place { page: 0, at: [100.0, 50.0] }, to };
         assert_eq!(lasso([-20.0, 900.0]).rect([595.0, 842.0]), Some([0.0, 50.0, 100.0, 842.0]));
         assert_eq!(lasso([101.0, 300.0]).rect([595.0, 842.0]), None);
     }

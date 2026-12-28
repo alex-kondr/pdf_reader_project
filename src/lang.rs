@@ -32,8 +32,11 @@ impl Language {
         }
     }
 
-    pub fn other(self) -> Self {
-        if self == Self::English { Self::Ukrainian } else { Self::English }
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Ukrainian => "UA",
+            Self::English => "EN",
+        }
     }
 
     /// Для першого запуску: мова, вибрана в інсталяторі, інакше - за налаштуваннями Windows.

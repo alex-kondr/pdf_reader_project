@@ -1,7 +1,7 @@
 //! Додаткові модулі, яких немає в дистрибутиві: сканування (NAPS2) і бібліотека КЕП (ІІТ).
 //! Завантажує їх сама програма на прохання користувача або інсталятор, який передає сюди готовий файл.
 
-use crate::{config, context, download, file_types, kep_crypto::client, scanner::naps2};
+use crate::{config, context, download, file_types, kep_crypto::client, scanner::naps2, shortcuts};
 use eframe::egui::{self, RichText, Ui};
 use std::{
     env,
@@ -57,6 +57,7 @@ const INSTALL_KEP: &str = "--install-kep";
 /// Далі - папка з файлами модуля.
 const INSTALL_CONTEXT: &str = "--install-context-module";
 const REGISTER: &str = "--register";
+const REFRESH_ICONS: &str = "--refresh-icons";
 const UNREGISTER: &str = "--unregister";
 
 impl Module {
@@ -213,6 +214,7 @@ pub fn command(args: &[OsString]) -> Option<i32> {
         (INSTALL_KEP, Some(file)) => run_kep_installer(file),
         (INSTALL_CONTEXT, Some(dir)) => context::install_files(dir),
         (REGISTER, _) => file_types::register(),
+        (REFRESH_ICONS, _) => shortcuts::refresh_icons(),
         // Реєстрацію іншої копії програми не чіпаємо.
         (UNREGISTER, _) => {
             crate::pdf_engine::sandbox::forget();

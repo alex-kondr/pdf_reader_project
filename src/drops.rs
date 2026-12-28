@@ -3,7 +3,7 @@
 //! Бібліотека вікна приймає лише файли, що вже лежать на диску. Відкритий архів віддає не файл, а його вміст,
 //! тому приймач тут власний: вміст записується в тимчасову папку, звідки його й відкривають.
 
-use crate::branding;
+use crate::{branding, config::real_path};
 use eframe::egui;
 use std::{
     fs::{self, File},
@@ -298,11 +298,11 @@ fn receive(data: &IDataObject) -> (Vec<PathBuf>, Vec<String>) {
         Err(e) => errors.push(format!("{name}: {e}")),
     };
     let ready = on_disk(data);
-    let temp = std::env::temp_dir();
+    let temp = real_path(&std::env::temp_dir());
     for path in &ready {
         // 7-Zip видаляє свої тимчасові файли, щойно їх кинули: беремо копію.
         let name = path.file_name().and_then(|n| safe_name(&n.to_string_lossy()));
-        match name.filter(|_| path.starts_with(&temp) && path.is_file()) {
+        match name.filter(|_| path.is_file() && real_path(path).starts_with(&temp)) {
             Some(name) => add(&name, File::open(path).and_then(|mut f| batch.save(&name, |out| io::copy(&mut f, out).map(drop)))),
             None => add("", Ok(path.clone())),
         }

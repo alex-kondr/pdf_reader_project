@@ -235,6 +235,12 @@ pub fn user_dir() -> PathBuf {
     env::var_os("APPDATA").map_or_else(env::temp_dir, PathBuf::from).join(branding::APP_DATA_DIR)
 }
 
+/// Шлях, придатний для порівняння. Тимчасова папка буває записана коротким ім'ям (`C:\Users\OLEKSA~1`),
+/// а оболонка Windows повертає довге.
+pub fn real_path(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.into())
+}
+
 /// Папка «Документи», зокрема перенесена в OneDrive.
 pub fn documents_dir() -> PathBuf {
     // SAFETY: рядок від Windows звільняється після копіювання.

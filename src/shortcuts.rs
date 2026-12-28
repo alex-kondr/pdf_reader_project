@@ -4,7 +4,7 @@
 //! шляхом, і ярлик далі показує стару картинку; сповіщення оболонці й перезапис ярлика цього не змінюють.
 //! Тому номер значка рахує `build.rs` із самої картинки, а програма вписує його у свої ярлики.
 
-use crate::file_types;
+use crate::{config::real_path, file_types};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -53,7 +53,9 @@ fn text(buffer: &[u16]) -> String {
 /// Вписує в ярлик номер теперішнього значка. Чужі ярлики й ті, для яких користувач вибрав власний значок, не чіпає.
 fn refresh(link: &Path, exe: &str, index: i32) -> Result<bool> {
     let path = HSTRING::from(link);
-    let same = |other: &str| other.to_lowercase() == exe.to_lowercase();
+    // До чужих файлів не звертаємося: ярлик може вести на вимкнений мережевий диск.
+    let name = |p: &str| Path::new(p).file_name().map(|n| n.to_string_lossy().to_lowercase());
+    let same = |other: &str| name(other) == name(exe) && real_path(Path::new(other)) == real_path(Path::new(exe));
     // SAFETY: COM потоку ініціалізовано, буфери й рядки живуть до кінця викликів.
     unsafe {
         let shell: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
@@ -151,9 +153,9 @@ mod tests {
         assert_eq!(refresh_in(&folders, &name, -42), 2);
         for path in [&plain, &old] {
             let (icon, index, arguments) = read(path);
-            assert_eq!((icon.to_lowercase(), index, arguments.as_str()), (exe.to_string_lossy().to_lowercase(), -42, "--own"));
+            assert_eq!((real_path(Path::new(&icon)), index, arguments.as_str()), (real_path(&exe), -42, "--own"));
         }
-        assert_eq!(read(&own).0, picture.to_string_lossy());
+        assert_eq!(real_path(Path::new(&read(&own).0)), real_path(&picture));
         assert_eq!(read(&foreign).0, "");
         assert_eq!(refresh_in(&folders, &name, -42), 0, "удруге писати нічого");
         assert_eq!(refresh_in(&folders, &name, -43), 2, "наступна зміна значка");

@@ -153,6 +153,9 @@ impl Tesseract {
 
     fn run(&mut self, regions: &[Region]) -> Result<Vec<String>, String> {
         let (set_image, set_dpi, get_text, free_text) = (self.set_image, self.set_dpi, self.get_text, self.free_text);
+        // `words` перемикає рушій на цілу сторінку, а в такому режимі самотня цифра в комірці губиться.
+        // SAFETY: рушій живий, інших потоків ще немає.
+        self.workers.iter().for_each(|w| unsafe { (self.set_mode)(w.0, PSM_SINGLE_BLOCK) });
         let next = AtomicUsize::new(0);
         let read = |worker: &mut Worker, r: &Region| {
             // SAFETY: розміри відповідають буферу; Tesseract копіює його в SetImage.

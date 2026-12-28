@@ -111,7 +111,7 @@ impl Quality {
 
 /// Читає сторінку, як би вона не лежала. Рушій сам упорається з одним із боків,
 /// тому погано прочитану сторінку досить перевернути догори дриґом і прочитати ще раз.
-fn read(engine: &mut Tesseract, mut image: Gray, size: PageSize) -> Result<Reading, String> {
+pub(super) fn read(engine: &mut Tesseract, mut image: Gray, size: PageSize) -> Result<Reading, String> {
     let (lines, first) = engine.words(&image)?;
     let (mut best, mut turn, mut quality) = (lines, first.turn(), first);
     if !first.is_good() {
@@ -134,7 +134,7 @@ fn read(engine: &mut Tesseract, mut image: Gray, size: PageSize) -> Result<Readi
     Ok(Reading { lines, size: upright, turn, sure })
 }
 
-fn to_points(mut lines: Lines, image: &Gray, size: PageSize) -> Lines {
+pub(super) fn to_points(mut lines: Lines, image: &Gray, size: PageSize) -> Lines {
     let (x, y) = (size[0] / image.width.max(1) as f32, size[1] / image.height.max(1) as f32);
     for line in &mut lines {
         // Знак № модель читає хибно; у рядку це видно за числом після нього.

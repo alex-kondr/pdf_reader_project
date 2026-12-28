@@ -1,6 +1,7 @@
 //! Розпізнавання фрагментів сторінки у фоновому потоці.
 
 pub mod pages;
+pub mod sheet;
 mod table;
 mod tesseract;
 

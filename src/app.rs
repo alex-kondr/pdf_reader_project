@@ -164,6 +164,10 @@ enum ToastState {
     /// Щойно встановлено нову версію.
     Updated,
     Printing { done: usize, total: usize, cancel: Arc<AtomicBool> },
+    /// Збереження у Word.
+    Exporting { done: usize, total: usize, cancel: Arc<AtomicBool> },
+    /// Файл Word записано; `unread` - стільки сторінок прочитати не вдалося.
+    Exported { path: PathBuf, unread: usize },
 }
 
 /// Плашка біля курсора про результат дії.
@@ -553,6 +557,22 @@ impl App {
                         Err(Failure::Failed(e)) => self.show_message(ctx, &e, 12.0),
                     }
                 }
+                UiMessage::Exporting { token, done, total } => {
+                    if let Some(toast) = self.toast.as_mut().filter(|t| t.token == token)
+                        && let ToastState::Exporting { done: d, total: t, .. } = &mut toast.state
+                    {
+                        // Сторінки читають кілька потоків, тому звістки приходять і не по черзі.
+                        (*d, *t) = (done.max(*d), total);
+                    }
+                }
+                UiMessage::Exported { token, path, result } => {
+                    self.toast.take_if(|t| t.token == token);
+                    match result {
+                        Ok(unread) => self.show_toast_for(ctx, ToastState::Exported { path, unread }, if unread > 0 { 20.0 } else { 10.0 }),
+                        Err(Failure::Cancelled) => self.show_message(ctx, tr!("Збереження у Word скасовано.", "Saving as Word was cancelled."), 3.0),
+                        Err(Failure::Failed(e)) => self.show_message(ctx, &e, 12.0),
+                    }
+                }
                 UiMessage::Skipped { token, pages } => {
                     if let Some(toast) = self.toast.as_mut().filter(|t| t.token == token) {
                         toast.skipped = pages;
@@ -843,7 +863,7 @@ impl App {
             self.toast = None;
             return;
         }
-        let (mut again, mut stop) = (None, false);
+        let (mut again, mut stop, mut open_file) = (None, false, None);
         let area = egui::Area::new(egui::Id::unique("copy-toast"))
             .order(egui::Order::Tooltip)
             .fixed_pos(toast.position + egui::vec2(12.0, 16.0))
@@ -913,6 +933,29 @@ impl App {
                             }
                         });
                     }
+                    ToastState::Exporting { done, total, cancel } => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(match total {
+                                0 | 1 => tr!("Збереження у Word...", "Saving as Word...").into(),
+                                _ => trf!("Збереження у Word: {done} з {total} сторінок", "Saving as Word: {done} of {total} pages"),
+                            });
+                            if ui.small_button(tr!("Скасувати", "Cancel")).clicked() {
+                                cancel.store(true, Ordering::Relaxed);
+                            }
+                        });
+                    }
+                    ToastState::Exported { path, unread } => {
+                        ui.horizontal(|ui| {
+                            let name = path.file_name().unwrap_or_default().to_string_lossy();
+                            ui.label(trf!("Збережено у Word: {name}", "Saved as Word: {name}"));
+                            open_file = ui.small_button(tr!("Відкрити", "Open")).clicked().then(|| path.clone());
+                        });
+                        if *unread > 0 {
+                            let text = trf!("Не вдалося прочитати сторінок: {unread}", "Pages that could not be read: {unread}");
+                            ui.colored_label(ui.visuals().warn_fg_color, text);
+                        }
+                    }
                 }
             });
         });
@@ -925,6 +968,13 @@ impl App {
         }
         if stop {
             self.toast = None;
+            return;
+        }
+        if let Some(path) = open_file {
+            self.toast = None;
+            if !links::open(&path.to_string_lossy()) {
+                self.show_message(ctx, tr!("Не знайдено програми, яка відкриває файли Word.", "No program that opens Word files was found."), 8.0);
+            }
             return;
         }
         if let Some(mode) = again
@@ -1380,7 +1430,8 @@ impl App {
         let Some(tab) = self.tabs.get(index).filter(|t| !t.saving && t.view().is_some()) else { return false };
         let target = if choose || tab.converted {
             let name = tab.save_name();
-            pick_target(frame, tr!("Зберегти як", "Save as"), &tab.path, &name)
+            // Ctrl+S і закриття зберігають сам документ, а файл Word - це лише його текст.
+            pick_file(frame, tr!("Зберегти як", "Save as"), &tab.path, &name, choose)
         } else if tab.is_dirty() {
             Some(tab.path.clone())
         } else {
@@ -1388,11 +1439,22 @@ impl App {
         };
         let (id, breaks_signature) = (tab.id.clone(), tab.signed && tab.is_dirty());
         match target {
+            Some(target) if choose && is_word(&target) => self.export_word(ctx, index, target),
             Some(target) if breaks_signature => self.prompt = Some(Prompt::Signed(id, target)),
             Some(target) => self.start_save(ctx, &id, target),
             None => return false,
         }
         true
+    }
+
+    /// Текст документа - у новий файл Word. Сам документ лишається, яким був.
+    fn export_word(&mut self, ctx: &egui::Context, index: usize, target: PathBuf) {
+        let Some(tab) = self.tabs.get(index) else { return };
+        let Some(pages) = tab.view().map(|v| v.model().pages().clone()) else { return };
+        let (id, known) = (tab.id.clone(), tab.reader.readings().clone());
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.show_toast_for(ctx, ToastState::Exporting { done: 0, total: 0, cancel: cancel.clone() }, f64::MAX);
+        self.docs.export_word(&id, pages, target, known, self.last_token, cancel);
     }
 
     fn start_save(&mut self, ctx: &egui::Context, id: &DocId, target: PathBuf) {
@@ -2415,7 +2477,7 @@ impl App {
         ui.horizontal(|ui| {
             let text = |t| wide.then_some(t);
             let save = ui.add_enabled_ui(changed && !saving, |ui| look::tool(ui, icons::SAVE, text(tr!("Зберегти", "Save")), tr!("Зберегти (Ctrl+S)", "Save (Ctrl+S)")));
-            let hint = tr!("Зберегти як (Ctrl+Shift+S)", "Save as (Ctrl+Shift+S)");
+            let hint = tr!("Зберегти як PDF або Word (Ctrl+Shift+S)", "Save as PDF or Word (Ctrl+Shift+S)");
             let save_as = ui.add_enabled_ui(!saving, |ui| look::tool(ui, icons::SAVE_AS, text(tr!("Зберегти як", "Save as")), hint));
             if save.inner.clicked() || save_as.inner.clicked() {
                 save_to = Some(save_as.inner.clicked());
@@ -3214,8 +3276,20 @@ fn documents_dialog(frame: &eframe::Frame, title: &str) -> rfd::FileDialog {
 }
 
 fn pick_target(frame: &eframe::Frame, title: &str, near: &Path, name: &str) -> Option<PathBuf> {
-    let dialog = rfd::FileDialog::new().set_parent(frame).set_title(title).add_filter("PDF", &["pdf"]).set_file_name(name);
+    pick_file(frame, title, near, name, false)
+}
+
+/// `word` - дозволити й тип файлу Word: обраний тип видно з розширення.
+fn pick_file(frame: &eframe::Frame, title: &str, near: &Path, name: &str, word: bool) -> Option<PathBuf> {
+    let mut dialog = rfd::FileDialog::new().set_parent(frame).set_title(title).add_filter("PDF", &["pdf"]).set_file_name(name);
+    if word {
+        dialog = dialog.add_filter(tr!("Word: лише текст, скани розпізнаються", "Word: text only, scans are recognized"), &["docx"]);
+    }
     near.parent().map_or(dialog.clone(), |dir| dialog.set_directory(dir)).save_file()
+}
+
+fn is_word(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("docx"))
 }
 
 fn format_name(size: [f32; 2]) -> String {

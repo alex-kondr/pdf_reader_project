@@ -12,6 +12,8 @@ pub struct RawChar {
     /// Невидимий шар поверх скану.
     pub hidden: bool,
     pub rect: PtRect,
+    /// Кегль у пунктах.
+    pub size: f32,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -20,6 +22,8 @@ pub struct PageText {
     rects: Vec<PtRect>,
     broken: Vec<bool>,
     hidden: Vec<bool>,
+    /// Кегль; 0 - невідомо.
+    sizes: Vec<f32>,
     /// Рядки стоять сторчма: сторінка лежить на боці.
     sideways: bool,
 }
@@ -39,6 +43,7 @@ impl PageText {
             text.chars.push(char);
             text.rects.push(c.rect);
             text.hidden.push(c.hidden);
+            text.sizes.push(if c.size.is_finite() { c.size } else { 0.0 });
         }
         text
     }
@@ -74,6 +79,7 @@ impl PageText {
         self.rects.push(rect);
         self.broken.push(false);
         self.hidden.push(false);
+        self.sizes.push(0.0);
     }
 
     /// Розпізнаний текст сторінки після її власного: власний точніший, тому там, де він є, лишається він.
@@ -106,7 +112,7 @@ impl PageText {
 
     /// Усі стовпці однакової довжини, місця літер - справжні числа.
     pub fn is_valid(&self) -> bool {
-        [self.rects.len(), self.broken.len(), self.hidden.len()] == [self.chars.len(); 3]
+        [self.rects.len(), self.broken.len(), self.hidden.len(), self.sizes.len()] == [self.chars.len(); 4]
             && self.rects.iter().flatten().all(|v| v.is_finite())
     }
 
@@ -217,6 +223,11 @@ impl PageText {
         if broken > 0 { Vec::new() } else { out }
     }
 
+    /// Придатні для читання символи з місцями й кеглем, у порядку файлу.
+    pub fn placed(&self) -> impl Iterator<Item = (char, PtRect, f32)> + '_ {
+        (0..self.chars.len()).filter(|i| !self.broken[*i]).map(|i| (self.chars[i], self.rects[i], self.sizes[i]))
+    }
+
     pub fn text(&self, range: Range<usize>) -> String {
         self.clamp(range).filter(|i| !self.broken[*i]).map(|i| self.chars[i]).collect()
     }
@@ -276,7 +287,7 @@ mod tests {
                     if c == '\n' {
                         (x, y) = (0.0, y + 30.0);
                     }
-                    RawChar { unicode: c.into(), map_error: false, hidden: false, rect }
+                    RawChar { unicode: c.into(), map_error: false, hidden: false, rect, size: 0.0 }
                 })
                 .collect(),
         )

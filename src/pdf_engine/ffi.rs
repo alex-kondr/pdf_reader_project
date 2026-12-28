@@ -233,6 +233,8 @@ pdfium_api! {
     fn FPDFText_GetUnicode(TextPage, c_int) -> c_uint;
     fn FPDFText_HasUnicodeMapError(TextPage, c_int) -> c_int;
     fn FPDFText_GetLooseCharBox(TextPage, c_int, *mut RectF) -> c_int;
+    fn FPDFText_GetFontSize(TextPage, c_int) -> f64;
+    fn FPDFText_GetMatrix(TextPage, c_int, *mut Matrix) -> c_int;
     fn FPDFText_GetTextObject(TextPage, c_int) -> PageObject;
     fn FPDFTextObj_GetTextRenderMode(PageObject) -> c_int;
     fn FPDFTextObj_GetText(PageObject, TextPage, *mut u16, c_ulong) -> c_ulong;

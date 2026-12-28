@@ -134,6 +134,11 @@ impl Reader {
         self.readings.get(picture)
     }
 
+    /// Усе розпізнане досі.
+    pub fn readings(&self) -> &HashMap<ScanPage, Reading> {
+        &self.readings
+    }
+
     fn finish(&mut self, page: Page, text: Arc<PageText>, recognized: bool) -> Ready {
         self.pages.remove(&page);
         if recognized {

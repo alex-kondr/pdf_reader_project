@@ -33,19 +33,20 @@ use crate::{
     text_store::{Reading, Store},
     viewer,
     win_pipe::BrokerLock,
+    word_export::{self, Unread},
 };
 use eframe::egui;
 use kep_helper::{Failure as KepFailure, Format, Signer, Trouble};
 use serde_json::{Value, json};
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     fs::{self, File},
     hash::{BuildHasher, RandomState},
     path::{Path, PathBuf},
     process::{Child, Command},
     sync::{
         Arc, Condvar, Mutex, OnceLock, Weak,
-        atomic::{AtomicBool, AtomicIsize, Ordering},
+        atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering},
         mpsc::{Receiver, Sender, channel},
     },
     time::Duration,
@@ -116,6 +117,9 @@ pub enum UiMessage {
     /// Хід друку; `token` - з `Documents::print`.
     Printing { token: u64, done: usize, total: usize },
     Printed { token: u64, result: Result<(), Failure> },
+    /// Хід збереження у Word; `token` - з `Documents::export_word`.
+    Exporting { token: u64, done: usize, total: usize },
+    Exported { token: u64, path: PathBuf, result: Result<Unread, Failure> },
     /// Відповідь драйвера сканерів.
     Scanners { driver: Driver, result: Result<Vec<Device>, String> },
     /// Хід сканування; `token` - з `Documents::scan`.
@@ -158,6 +162,13 @@ pub struct SignJob {
 /// Позначає сторінки протоколу серед доданих файлів; звичайні токени починаються з 1.
 const REPORT_TOKEN: u64 = 0;
 
+/// Запити сторінок для збереження у Word. Старші два біти позначають виділення тексту й друк.
+const EXPORT_TOKEN: u64 = 1 << 61;
+
+fn is_export(token: u64) -> bool {
+    token >> 61 == 1
+}
+
 struct Entry {
     id: DocId,
     /// Шлях, з яким документ відкрили: за ним його знає зовнішня програма.
@@ -181,7 +192,7 @@ struct Entry {
     painted: Option<bool>,
     pending: Option<Pending>,
     kep: Option<Summary>,
-    /// Завдань друку, які ще малюють сторінки: до їх кінця файл не закривається.
+    /// Завдань друку й збереження у Word, які ще читають сторінки: до їх кінця файл не закривається.
     printing: usize,
 }
 
@@ -230,6 +241,9 @@ pub struct Documents {
     node: OnceLock<Arc<Node>>,
     entries: Mutex<Vec<Entry>>,
     entries_changed: Condvar,
+    /// Хто чекає на сторінку для збереження у Word: ключ - номер запиту.
+    exports: Mutex<HashMap<u64, Sender<EngineEvent>>>,
+    export_requests: AtomicU64,
     ui: Mutex<Sender<UiMessage>>,
     ctx: OnceLock<egui::Context>,
     hwnd: AtomicIsize,
@@ -288,6 +302,8 @@ impl Documents {
             node: OnceLock::new(),
             entries: Mutex::default(),
             entries_changed: Condvar::new(),
+            exports: Mutex::default(),
+            export_requests: AtomicU64::new(0),
             ui: Mutex::new(tx),
             ctx: OnceLock::new(),
             hwnd: AtomicIsize::new(0),
@@ -783,7 +799,10 @@ impl Documents {
                 Some(tr!("Цей файл відкрито в іншій вкладці. Оберіть іншу назву.", "This file is open in another tab. Choose another name."))
             } else if !copy && entries.iter().any(|e| e.id == *id && e.printing > 0) {
                 // Після збереження сторінки мають інші номери, а друк ще йде за старими.
-                Some(tr!("Документ друкується. Збережіть його, щойно друк завершиться.", "The document is being printed. Save it as soon as printing is finished."))
+                Some(tr!(
+                    "Документ ще друкується або зберігається у Word. Збережіть його, щойно це завершиться.",
+                    "The document is still being printed or saved as Word. Save it as soon as that is finished."
+                ))
             } else {
                 None
             }
@@ -830,18 +849,74 @@ impl Documents {
                 docs.emit(printed_event(&id, &path, &options));
             }
             docs.notify(UiMessage::Printed { token, result });
-            let close = {
-                let mut entries = docs.entries.lock().unwrap();
-                entries.iter_mut().find(|e| e.id == id).is_some_and(|e| {
-                    e.printing -= 1;
-                    e.printing == 0 && e.closing
-                })
-            };
-            docs.entries_changed.notify_all();
-            if close {
-                docs.engine().close(id);
-            }
+            docs.pages_read(id);
         });
+    }
+
+    /// Друк або збереження у Word більше не потребує сторінок документа.
+    fn pages_read(&self, id: DocId) {
+        let close = {
+            let mut entries = self.entries.lock().unwrap();
+            entries.iter_mut().find(|e| e.id == id).is_some_and(|e| {
+                e.printing -= 1;
+                e.printing == 0 && e.closing
+            })
+        };
+        self.entries_changed.notify_all();
+        if close {
+            self.engine().close(id);
+        }
+    }
+
+    /// Зберігає текст сторінок у файл Word; результат - `UiMessage::Exported` із тим самим `token`.
+    /// `known` - уже розпізнані скани.
+    pub fn export_word(self: &Arc<Self>, id: &DocId, pages: Pages, target: PathBuf, known: HashMap<ScanPage, Reading>, token: u64, cancel: Arc<AtomicBool>) {
+        let (id, private) = {
+            let mut entries = self.entries.lock().unwrap();
+            // Файл Word міг бути джерелом відкритого документа: розпізнаний текст його не замінить.
+            if entries.iter().any(|e| same_path(&e.path, &target) || e.lives_in(&target)) {
+                let error = tr!("Цей файл зараз відкрито. Оберіть іншу назву.", "This file is open right now. Choose another name.");
+                return self.notify(UiMessage::Exported { token, path: target, result: Err(Failure::Failed(error.into())) });
+            }
+            let Some(e) = entries.iter_mut().find(|e| e.id == *id && !e.closing) else { return };
+            e.printing += 1;
+            (e.id.clone(), e.private)
+        };
+        let docs = self.clone();
+        std::thread::spawn(move || {
+            let source = word_export::Source {
+                ask: |page, picture| docs.page_for_word(&id, page, picture, &cancel),
+                known: |scan: &ScanPage| known.get(scan).cloned().or_else(|| docs.texts.load(scan)),
+                learn: |scan: &ScanPage, reading: &Reading| {
+                    if !private {
+                        docs.texts.save(scan, reading);
+                    }
+                },
+            };
+            let progress = |done, total| docs.notify(UiMessage::Exporting { token, done, total });
+            let dir = config::exe_dir().unwrap_or_default();
+            let result = word_export::run(&pages, &target, &dir, &source, &cancel, progress);
+            docs.notify(UiMessage::Exported { token, path: target, result });
+            docs.pages_read(id.clone());
+        });
+    }
+
+    /// Чекає на текст або зображення сторінки.
+    fn page_for_word(&self, id: &DocId, page: Page, picture: Option<ScanPage>, cancel: &AtomicBool) -> Result<EngineEvent, Failure> {
+        let token = EXPORT_TOKEN | self.export_requests.fetch_add(1, Ordering::Relaxed);
+        let (answer, answered) = channel();
+        self.exports.lock().unwrap().insert(token, answer);
+        self.engine().look_up(id.clone(), page, token, picture, true);
+        loop {
+            match answered.recv_timeout(Duration::from_millis(200)) {
+                Ok(event) => return Ok(event),
+                Err(_) if cancel.load(Ordering::Relaxed) => {
+                    self.exports.lock().unwrap().remove(&token);
+                    return Err(Failure::Cancelled);
+                }
+                Err(_) => {}
+            }
+        }
     }
 
     /// Користувач змінив сторінки: зовнішня програма має бачити поточний стан.
@@ -993,6 +1068,12 @@ impl Documents {
                 self.notify(UiMessage::Closed(id));
             }
             EngineEvent::Rendered(image) => self.notify(UiMessage::Rendered(image)),
+            EngineEvent::Searchable { token, .. } | EngineEvent::Pictured { token, .. } if is_export(token) => {
+                // Немає - збереження скасовано.
+                if let Some(waiting) = self.exports.lock().unwrap().remove(&token) {
+                    let _ = waiting.send(event);
+                }
+            }
             EngineEvent::Searchable { id, page, token, text, scan, links } => {
                 let known = scan.and_then(|scan| self.texts.load(&scan));
                 self.notify(UiMessage::Searchable { id, page, token, text, scan, known, links });

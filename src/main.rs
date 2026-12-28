@@ -39,6 +39,7 @@ mod threats;
 mod updater;
 mod viewer;
 mod win_pipe;
+mod word_export;
 
 use config::{Settings, WindowMode};
 use documents::Documents;

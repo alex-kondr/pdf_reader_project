@@ -8,7 +8,7 @@ pub fn clean(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut previous_len = 0;
     for line in text.split('\n') {
-        let line = fix_number_sign(&collapse_spaces(&join_spaced_letters(line)));
+        let line = clean_line(line);
         let len = line.chars().count();
         if !append_wrapped(&mut out, &line, previous_len) {
             if !out.is_empty() {
@@ -58,7 +58,7 @@ fn collapse_spaces(line: &str) -> String {
 
 /// Модель `ukr` не має знака `№` і стабільно читає його одним із цих способів.
 pub fn fix_number_sign(line: &str) -> String {
-    const MISREAD: [&str; 10] = ["М»", "Ле", "Ме", "Мо", "Л»", "N9", "Nо", "No", "Ne", "Nе"];
+    const MISREAD: [&str; 12] = ["Хо", "Хе", "М»", "Ле", "Ме", "Мо", "Л»", "N9", "Nо", "No", "Ne", "Nе"];
     let words: Vec<&str> = line.split(' ').collect();
     let fixed: Vec<&str> = words
         .iter()
@@ -78,19 +78,7 @@ fn append_wrapped(out: &mut String, line: &str, previous_len: usize) -> bool {
     }
     let Some(last) = out.chars().next_back() else { return false };
     if matches!(last, '-' | '\u{2}' | '\u{ad}') {
-        let stem = &out[..out.len() - last.len_utf8()];
-        if !stem.ends_with(char::is_alphabetic) {
-            return false;
-        }
-        if keeps_hyphen(stem, line) {
-            let stem = stem.len();
-            out.truncate(stem);
-            out.push('-');
-        } else {
-            out.pop();
-        }
-        out.push_str(line);
-        return true;
+        return join_hyphen(out, line);
     }
     if previous_len >= WRAPPED_LINE && (last.is_alphanumeric() || matches!(last, ',' | '»' | ')' | '"')) {
         out.push(' ');
@@ -98,6 +86,37 @@ fn append_wrapped(out: &mut String, line: &str, previous_len: usize) -> bool {
         return true;
     }
     false
+}
+
+/// З'єднує слово, перенесене з кінця `out` на початок `line`.
+fn join_hyphen(out: &mut String, line: &str) -> bool {
+    let stem = out.trim_end_matches(['-', '\u{2}', '\u{ad}']);
+    if out.len() == stem.len() || !stem.ends_with(char::is_alphabetic) {
+        return false;
+    }
+    // «Івано-» і «Франківськ» - теж одне слово, але дефіс у ньому свій.
+    let keeps = keeps_hyphen(stem, line) || !line.starts_with(char::is_lowercase);
+    out.truncate(stem.len());
+    if keeps {
+        out.push('-');
+    }
+    out.push_str(line);
+    true
+}
+
+/// Продовжує абзац наступним рядком.
+pub fn continue_paragraph(out: &mut String, line: &str) {
+    if !join_hyphen(out, line) {
+        if !out.is_empty() && !out.ends_with(' ') {
+            out.push(' ');
+        }
+        out.push_str(line);
+    }
+}
+
+/// Рядок без зайвих пробілів і зі знаком `№` там, де розпізнавання його не впізнало.
+pub fn clean_line(line: &str) -> String {
+    fix_number_sign(&collapse_spaces(&join_spaced_letters(line)))
 }
 
 /// Дефіс у `будь-який` чи `хто-небудь` належить слову, а не переносу.
@@ -133,6 +152,7 @@ mod tests {
     #[test]
     fn number_sign_and_blank_lines() {
         assert_eq!(clean("справи М» 157/26-Вх"), "справи № 157/26-Вх");
+        assert_eq!(clean("від 14.12.2026 Хо 27"), "від 14.12.2026 № 27");
         assert_eq!(clean("Ме добре"), "Ме добре");
         assert_eq!(clean("  а \n\n\n\n б\n"), "а\n\nб");
     }

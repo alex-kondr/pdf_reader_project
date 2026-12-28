@@ -1015,7 +1015,10 @@ impl OpenDocument {
                     let mut r = ffi::RectF::default();
                     (api.FPDFText_GetLooseCharBox)(text, i, &mut r);
                     let object = (api.FPDFText_GetTextObject)(text, i);
+                    let mut m = ffi::Matrix::default();
+                    let scale = if (api.FPDFText_GetMatrix)(text, i, &mut m) == 0 { 1.0 } else { m.c.hypot(m.d) };
                     RawChar {
+                        size: (api.FPDFText_GetFontSize)(text, i) as f32 * scale,
                         hidden: !object.is_null()
                             && (api.FPDFTextObj_GetTextRenderMode)(object) == ffi::TEXT_INVISIBLE,
                         unicode: (api.FPDFText_GetUnicode)(text, i),

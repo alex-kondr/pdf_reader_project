@@ -1116,6 +1116,7 @@ mod tests {
             unicode: 'а' as u32 + i,
             map_error: false,
             hidden: false,
+            size: 0.0,
             rect: [100.0 + i as f32 * 20.0, 100.0, 120.0 + i as f32 * 20.0, 120.0],
         });
         v.selection.set_text(0, std::sync::Arc::new(PageText::new(chars.collect())), true);

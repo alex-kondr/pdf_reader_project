@@ -1,4 +1,5 @@
 ## 0.1.5 (28.12.2026)
+- “Save as…” can save to Word: the text of the pages, paragraphs and tables, scans are recognized. Pictures, seals and signatures are not carried over to the Word file.
 - Text on scans is selected with the left mouse button, as in an ordinary document. The separate “Lasso” button is gone, the frame is still there on Shift + left button.
 - Printing: the sheets that will come out of the printer are shown on the right. Blank pages are skipped, and a sheet can hold 2, 4, 6, 8 or 16 pages.
 - A6 envelopes are printed at the top edge. Ukrposhta labels of 100 × 100 mm are recognised and printed the same way.

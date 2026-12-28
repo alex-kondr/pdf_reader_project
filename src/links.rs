@@ -46,7 +46,8 @@ pub fn safe(address: &str) -> Option<String> {
     (out.len() <= MAX_LENGTH).then_some(out)
 }
 
-/// Відкриває адресу, перевірену `safe`, у браузері чи поштовій програмі. `false` - відкрити нічим.
+/// Відкриває адресу, перевірену `safe`, у браузері чи поштовій програмі, а власний файл - у його програмі.
+/// `false` - відкрити нічим.
 pub fn open(address: &str) -> bool {
     // SAFETY: звичайний виклик із рядками, що живуть до його кінця.
     let code = unsafe { ShellExecuteW(None, h!("open"), &HSTRING::from(address), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };

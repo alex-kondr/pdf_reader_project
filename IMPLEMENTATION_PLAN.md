@@ -78,6 +78,7 @@ pdf_reader_project/
     │   ├── mod.rs                # Менеджер 4 слотів PDF-шаблонів + живий макет Drag & Drop
     │   ├── ink_finder.rs         # 2D Integral Image пошук вільного місця без перекриття тексту
     │   └── ap_embedder.rs        # Вшивання Form XObject /EntryText у /AP/N анотації /Stamp
+    ├── word_export/              # «Зберегти як...» у Word: розкладка сторінки, запис docx
     ├── ocr_lasso/
     │   ├── mod.rs                # Інструмент виділення рамкою Ласо-OCR на полотні PDF
     │   ├── winrt_ocr.rs          # Офлайн Windows.Media.Ocr (uk) + базове очищення тексту

@@ -1,3 +1,18 @@
+## 0.1.5 (28.12.2026)
+- Text on scans is selected with the left mouse button, as in an ordinary document. The separate “Lasso” button is gone, the frame is still there on Shift + left button.
+- Printing: the sheets that will come out of the printer are shown on the right. Blank pages are skipped, and a sheet can hold 2, 4, 6, 8 or 16 pages.
+- A6 envelopes are printed at the top edge. Ukrposhta labels of 100 × 100 mm are recognised and printed the same way.
+- New stamp “Сформовано в ЕС”. Stamps that are already in the document can be dragged.
+- Pages of different sizes are shown with the same width.
+- Links in a document open with a click.
+- Files can be dragged straight from a ZIP archive.
+- New signature verification report.
+- Recent documents: a list or cards, removing from the history and clearing it.
+- A pages button on the left panel, and the panel itself can be collapsed.
+- Enter in the question about saving presses “Save”.
+- Recognition of handwriting through Gemini is removed: pages are no longer sent to the internet for recognition.
+- After an update the shortcut icon changes to the new one.
+
 ## 0.1.4 (27.12.2026)
 - English interface. You can switch the language on the start screen or in “Settings”.
 - After you click “Update”, the program restarts and returns to the same place: the same tabs, page, zoom and window position.

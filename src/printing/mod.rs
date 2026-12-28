@@ -581,7 +581,7 @@ mod tests {
             Engine::start(root.join("libs/pdfium.dll"), move |e| drop(tx.send(e)))
         };
         let engine = start(tx.clone());
-        let output = std::env::temp_dir().join(format!("pdfws-print-{}.pdf", std::process::id()));
+        let output = std::env::temp_dir().join(format!("pdfws-spool-{}.pdf", std::process::id()));
         let open = |engine: &Engine, id: &str, path: &Path, password: Option<&str>| {
             engine.open(id.into(), Input { path: path.into(), temporary: false }, password.map(Into::into));
             match events.recv_timeout(Duration::from_secs(10)).unwrap() {

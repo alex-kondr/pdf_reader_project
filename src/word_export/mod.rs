@@ -204,7 +204,7 @@ mod tests {
             engine.look_up("d".into(), page, 5, picture, true);
             Ok(received.iter().find(|e| matches!(e, EngineEvent::Searchable { token: 5, .. } | EngineEvent::Pictured { token: 5, .. })).unwrap())
         };
-        let dir = std::env::temp_dir().join(format!("pdfws-word-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("pdfws-export-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let target = dir.join("лист.docx");
         let learned = AtomicUsize::new(0);
